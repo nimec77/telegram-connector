@@ -144,6 +144,8 @@ Open `/account` and sign in via `/auth/start`. The callback establishes a Secure
 
 Use the account page's joined-channel list to find IDs. The page loads the registered client's grant with `GET /v1/account/grants/{client}` before replacing it with `PUT` on the same path. A new generation starts with empty grants at revision 0. Copy the opaque `generation` and map the returned `revision` to `expected_revision`. Include the owner cookie, HTTPS Origin and `X-CSRF-Token` on the `PUT`. A stale generation with a newer active link or a concurrent edit returns HTTP 409. Reload the grant and review the account or permissions before applying changes.
 
+To read posts on the account page, open **Account settings**, load the browser registration's client ID, and grant it read access to the intended channels. The registration must have `telegram.read`, and the deployment must include the channels in `hosted.eligible_channels`. Open **Channel messages** and select one or more channels. This selection filters your view. Each post shows its source, UTC timestamp, text and attachment type when present. **Load older messages** uses each channel's own history cursor. If a request times out or returns a partial page, the reader identifies the affected channel and lets you continue.
+
 ```json
 {"generation":"COPY_FROM_GRANT_RESPONSE","expected_revision":0,"read":{"kind":"channels","channel_ids":["42","73"]},"send_enabled":false}
 ```

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A responsive hosted account page with client permission summaries and a channel
+  message reader. Owners can combine posts from selected readable channels and
+  page through older messages.
+
 ## [0.28.0] - 2026-11-21
 
 ### Added

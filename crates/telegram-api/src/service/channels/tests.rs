@@ -104,15 +104,14 @@ async fn channel_metadata_routes_apply_scope_before_opening_a_telegram_session()
         .update_grant(&generation, "read-client", grant(1, ReadGrant::None))
         .await
         .expect("clear read grant");
-    let page: Value = request(Method::GET, "/v1/channels?offset=5&limit=2")
+    let response = request(Method::GET, "/v1/channels?offset=5&limit=2")
         .send()
         .await
         .expect("list")
         .error_for_status()
-        .expect("empty page")
-        .json()
-        .await
-        .expect("JSON page");
+        .expect("empty page");
+    assert!(!response.headers().contains_key("x-telegram-read-version"));
+    let page: Value = response.json().await.expect("JSON page");
     assert_eq!(page, json!({"channels":[],"total":0}));
     let resolution: Value = request(Method::POST, "/v1/channels/resolve")
         .json(&json!({"identifiers":["42","@example","Channel"]}))

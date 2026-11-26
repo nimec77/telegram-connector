@@ -1,6 +1,8 @@
 //! Real loopback API and issuer sockets, with disposable signing keys.
 
-use crate::contracts::{ErrorCode, ErrorResponse, SessionInfo, SessionKind};
+use crate::contracts::{
+    ErrorCode, ErrorResponse, GrantUpdate, ReadGrant, SessionInfo, SessionKind,
+};
 use crate::identity::{Audience, AuthorityConfig, CredentialVerifier, SigningAlgorithm, unix_now};
 use crate::service::{BrowserConfig, account_router_fixture, router};
 use axum::extract::{Form, Query, State};
@@ -59,7 +61,7 @@ struct Issuer {
     active: AtomicUsize,
     key_reads: AtomicUsize,
     code_count: AtomicUsize,
-    codes: Mutex<HashMap<String, (String, String)>>,
+    codes: Mutex<HashMap<String, (String, String, String)>>,
     bad_nonce: AtomicBool,
 }
 
@@ -295,7 +297,11 @@ async fn authorize(
     );
     issuer.codes.lock().expect("issuer state").insert(
         code.clone(),
-        (values["nonce"].clone(), values["code_challenge"].clone()),
+        (
+            values["nonce"].clone(),
+            values["code_challenge"].clone(),
+            values["scope"].trim_start_matches("openid ").to_owned(),
+        ),
     );
     let mut url = Url::parse(CALLBACK).expect("public callback");
     url.query_pairs_mut().extend_pairs([
@@ -330,7 +336,7 @@ async fn redeem(
         .lock()
         .expect("issuer state")
         .remove(&values["code"]);
-    let Some((nonce, challenge)) = grant else {
+    let Some((nonce, challenge, scope)) = grant else {
         return IssuerStatus::BAD_REQUEST.into_response();
     };
     if URL_SAFE_NO_PAD.encode(Sha256::digest(values["code_verifier"].as_bytes())) != challenge {
@@ -344,9 +350,10 @@ async fn redeem(
     });
     Json(json!({
         "id_token": token(1, "1", "JWT", &id),
-        "access_token": token(1, "1", "at+jwt", &access_claims(&issuer.base, API, BROWSER, "telegram.link")),
+        "access_token": token(1, "1", "at+jwt", &access_claims(&issuer.base, API, BROWSER, &scope)),
         "token_type": "Bearer"
-    })).into_response()
+    }))
+    .into_response()
 }
 
 fn get_cookie(response: &reqwest::Response, name: &str) -> String {
@@ -638,6 +645,28 @@ async fn browser_flow_binds_cookie_state_pkce_nonce_and_csrf() {
     );
 }
 
+async fn browser_read_version(
+    fixture: &Fixture,
+    cookie: &str,
+    path: &str,
+) -> reqwest::header::HeaderValue {
+    let response = fixture
+        .http
+        .get(format!("{}{path}", fixture.api.base))
+        .header(header::COOKIE, cookie)
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .expect("browser read")
+        .error_for_status()
+        .expect("authorized read");
+    response
+        .headers()
+        .get("x-telegram-read-version")
+        .expect("read version")
+        .clone()
+}
+
 #[tokio::test]
 async fn browser_grant_update_rejects_prior_generation_at_the_same_revision() {
     let root = tempfile::tempdir().expect("private account root");
@@ -684,6 +713,7 @@ async fn browser_grant_update_rejects_prior_generation_at_the_same_revision() {
         .await
         .expect("first account generation");
     store.activate(&first, 1).await.expect("first active link");
+    let first_version = browser_read_version(&fixture, &session, "/v1/channels").await;
 
     let url = format!("{}/v1/account/grants/reader", fixture.api.base);
     let get = || async {
@@ -702,6 +732,17 @@ async fn browser_grant_update_rejects_prior_generation_at_the_same_revision() {
     };
     let first_grant = get().await;
     assert_eq!(first_grant["revision"], 0);
+    let account: Value = fixture
+        .http
+        .get(format!("{}/v1/account", fixture.api.base))
+        .header(header::COOKIE, &session)
+        .send()
+        .await
+        .expect("account status")
+        .json()
+        .await
+        .expect("account status JSON");
+    assert_eq!(account["generation"], first_grant["generation"]);
     let proposal = json!({
         "expected_revision":0,"read":{"kind":"channels","channel_ids":["42"]},
         "send_enabled":false
@@ -727,6 +768,8 @@ async fn browser_grant_update_rejects_prior_generation_at_the_same_revision() {
         .await
         .expect("replacement generation");
     store.activate(&second, 1).await.expect("replacement link");
+    let second_version = browser_read_version(&fixture, &session, "/v1/channels").await;
+    assert_ne!(first_version, second_version);
     let second_grant = get().await;
     assert_eq!(second_grant["revision"], 0);
 
@@ -768,6 +811,25 @@ async fn browser_grant_update_rejects_prior_generation_at_the_same_revision() {
     assert_eq!(updated["generation"], second_grant["generation"]);
     assert_eq!(updated["revision"], 1);
     assert_eq!(updated["read"], current["read"]);
+    store
+        .update_grant(
+            &second,
+            BROWSER,
+            GrantUpdate {
+                expected_revision: 0,
+                read: ReadGrant::Channels(vec!["42".into()]),
+                send_enabled: false,
+            },
+        )
+        .await
+        .expect("browser read grant");
+    let empty_range = "/v1/channels/42/messages?after_id=7&through_id=7";
+    let revised = browser_read_version(&fixture, &session, empty_range).await;
+    assert_ne!(revised, second_version);
+    assert_eq!(
+        revised,
+        browser_read_version(&fixture, &session, empty_range).await
+    );
     expect_error(
         put(&current).await.expect("stale revision"),
         StatusCode::CONFLICT,

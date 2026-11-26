@@ -83,7 +83,7 @@ these commands from the workspace root.
 ```bash
 cargo test --locked --offline -p telegram-api --features service
 cargo test --locked --offline -p telegram-mcp-http --test mcp_http
-node --test crates/telegram-api/tests/account_page.cjs
+node --test crates/telegram-api/tests/account_*.cjs
 ```
 
 The [operator guide](hosted-services.md) describes production configuration.

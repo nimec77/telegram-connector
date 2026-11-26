@@ -5,7 +5,8 @@ use super::registry::AccountLease;
 use super::{AccountGeneration, ApiError, ServiceState};
 use crate::contracts::{ErrorCode, GrantSnapshot, ReadGrant, Scope};
 use crate::identity::{CredentialKind, VerifiedIdentity, unix_now};
-use axum::http::{HeaderMap, HeaderName, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
+use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use telegram_core::operations::OperationContext;
@@ -194,6 +195,24 @@ impl ReadAccess {
             return Err(ApiError::new(ErrorCode::UnavailableResource));
         }
         Ok(())
+    }
+
+    /// Allows the account page to combine channel lists and history from one read grant.
+    pub(super) async fn reader_response(
+        &self,
+        value: impl IntoResponse,
+    ) -> Result<Response, ApiError> {
+        self.revalidate().await?;
+        let mut response = value.into_response();
+        if self.browser_headers.is_some() {
+            let version = format!("{}:{}", self.generation.id(), self.grant.revision);
+            let version = HeaderValue::from_str(&version)
+                .map_err(|_| ApiError::new(ErrorCode::Unavailable))?;
+            response
+                .headers_mut()
+                .insert("x-telegram-read-version", version);
+        }
+        Ok(response)
     }
 
     pub(super) fn any_reads(&self) -> bool {

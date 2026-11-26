@@ -104,6 +104,11 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
 
 ## Key decisions
 
+- **Hosted account reader:** the settings directory lists owner memberships. Message
+  selection uses the browser registration's own channel list and grant. Compare the
+  opaque `X-Telegram-Read-Version` across list and history pages before combining
+  them, and identify messages by channel and message ID together.
+
 - **Hosted grants and retired data:** a grant edit is scoped to its loaded
   account generation and grant revision. The active account can change while
   a browser tab stays open. Bind upload handles to the same caller and generation,

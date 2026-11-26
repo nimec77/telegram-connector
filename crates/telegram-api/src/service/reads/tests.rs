@@ -348,16 +348,15 @@ async fn read_http_foreign_channel_matches_missing() {
 async fn read_http_inclusive_max_through_id_pages_without_duplicates() {
     let fixture = HttpFixture::start(10, false).await;
     let history = "/v1/channels/42/messages?after_id=100&through_id=2147483647";
-    let first: HistoryResponse = fixture
+    let response = fixture
         .request(Method::GET, &format!("{history}&limit=1"), "first", false)
         .send()
         .await
         .expect("history request")
         .error_for_status()
-        .expect("first history")
-        .json()
-        .await
-        .expect("first page");
+        .expect("first history");
+    assert!(!response.headers().contains_key("x-telegram-read-version"));
+    let first: HistoryResponse = response.json().await.expect("first page");
     assert_eq!(
         first.messages.iter().map(|row| row.id).collect::<Vec<_>>(),
         [i32::MAX as u32]

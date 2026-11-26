@@ -168,8 +168,9 @@ pub(super) async fn history(
     };
     range.validate().map_err(from_telegram)?;
     if range.is_empty() {
-        access.revalidate().await?;
-        return history_response(HistoryResponse::default());
+        return access
+            .reader_response(history_response(HistoryResponse::default())?)
+            .await;
     }
 
     let lease = ReadLease::open(&access).await?;
@@ -180,8 +181,7 @@ pub(super) async fn history(
         partial: page.partial,
         timed_out: page.timed_out,
     })?;
-    access.revalidate().await?;
-    Ok(response)
+    access.reader_response(response).await
 }
 
 pub(super) async fn batch(

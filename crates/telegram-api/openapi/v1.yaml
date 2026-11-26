@@ -258,6 +258,9 @@ paths:
       responses:
         "200":
           description: History page within the 40,000-byte response budget
+          headers:
+            X-Telegram-Read-Version:
+              $ref: "#/components/headers/BrowserReadVersion"
           content:
             application/json:
               schema:
@@ -841,6 +844,9 @@ paths:
       responses:
         '200':
           description: Page and total for this client
+          headers:
+            X-Telegram-Read-Version:
+              $ref: "#/components/headers/BrowserReadVersion"
           content:
             application/json:
               schema:
@@ -1438,6 +1444,11 @@ paths:
         default:
           "$ref": "#/components/responses/Error"
 components:
+  headers:
+    BrowserReadVersion:
+      description: Browser session responses identify the account generation and grant revision with an opaque version. Compare versions for equality before combining pages.
+      schema:
+        type: string
   securitySchemes:
     AccessToken:
       type: http
@@ -1838,6 +1849,9 @@ components:
       required:
       - state
       properties:
+        generation:
+          type: string
+          description: Browser owner status includes the active link's opaque generation so the page can discard settings from a replaced account.
         state:
           type: string
           enum:

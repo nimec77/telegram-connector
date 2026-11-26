@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 use telegram_core::config::{RateLimitConfig, TelegramConfig, defaults};
 use telegram_core::deadline::DrainDeadline;
@@ -578,6 +578,8 @@ async fn cleanup_one(service: &Hosted, retired: super::RetiredGeneration, now: u
 #[derive(Serialize)]
 pub(super) struct AccountInfo {
     state: LinkState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
     cached_status: Option<CachedStatus>,
 }
 
@@ -593,10 +595,11 @@ pub(super) async fn status(
     State(state): State<Arc<ServiceState>>,
     headers: HeaderMap,
 ) -> Result<Json<AccountInfo>, ApiError> {
-    let identity = if headers.contains_key(axum::http::header::AUTHORIZATION) {
-        super::bearer_identity(&state, &headers).await?
-    } else {
+    let browser_owner = !headers.contains_key(axum::http::header::AUTHORIZATION);
+    let identity = if browser_owner {
         state.browser.owner(&headers)?.1.identity
+    } else {
+        super::bearer_identity(&state, &headers).await?
     };
     require_owner(&identity)?;
     let principal = identity.principal();
@@ -627,6 +630,9 @@ pub(super) async fn status(
     };
     Ok(Json(AccountInfo {
         state: status,
+        generation: generation
+            .filter(|_| browser_owner)
+            .map(|active| active.id().to_owned()),
         cached_status,
     }))
 }
@@ -760,6 +766,7 @@ pub(super) async fn unlink(
         .await?;
     Ok(Json(AccountInfo {
         state: status,
+        generation: None,
         cached_status: None,
     }))
 }
@@ -889,7 +896,20 @@ pub(super) async fn joined_channels(
 }
 
 pub(super) async fn page() -> Html<&'static str> {
-    Html(include_str!("account.html"))
+    static PAGE: LazyLock<String> = LazyLock::new(|| {
+        include_str!("account.html")
+            .replace("/* ACCOUNT_STYLES */", include_str!("account.css"))
+            .replace(
+                "<!-- ACCOUNT_READER -->",
+                include_str!("account-reader.html"),
+            )
+            .replace(
+                "/* ACCOUNT_READER_SCRIPT */",
+                include_str!("account-reader.js"),
+            )
+            .replace("/* ACCOUNT_SCRIPT */", include_str!("account.js"))
+    });
+    Html(PAGE.as_str())
 }
 
 async fn grant_generation(

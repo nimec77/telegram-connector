@@ -11,6 +11,7 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
+use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -25,13 +26,14 @@ pub(super) async fn list(
     State(state): App,
     headers: HeaderMap,
     params: QueryInput<ListChannels>,
-) -> Reply {
+) -> Result<Response, ApiError> {
     let Query(params) = params.map_err(|_| invalid())?;
     let limit = limit(params.limit, 100)?;
     let access = ReadAccess::authorize(&state, &headers).await?;
     if !access.any_reads() {
-        access.revalidate().await?;
-        return Ok(Json(json!({"channels":[],"total":0})));
+        return access
+            .reader_response(Json(json!({"channels":[],"total":0})))
+            .await;
     }
     let lease = access.lease().await?;
     let page = lease
@@ -45,10 +47,11 @@ pub(super) async fn list(
         )
         .await
         .map_err(from_telegram)?;
-    access.revalidate().await?;
-    Ok(Json(
-        json!({"channels": page.channels.into_iter().map(channel_json).collect::<Vec<_>>(), "total":page.total}),
-    ))
+    let result = json!({
+        "channels": page.channels.into_iter().map(channel_json).collect::<Vec<_>>(),
+        "total": page.total,
+    });
+    access.reader_response(Json(result)).await
 }
 
 #[derive(Deserialize)]
