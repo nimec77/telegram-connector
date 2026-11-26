@@ -12,7 +12,9 @@ mod group_journal;
 mod http_error;
 mod linking;
 mod media;
+mod owner_directory;
 mod reads;
+mod recordings;
 mod registry;
 mod sends;
 mod shutdown;
@@ -180,7 +182,12 @@ fn build_router(
             .route("/", get(accounts::page))
             .route("/account", get(accounts::page))
             .route("/v1/account", get(accounts::status))
-            .route("/v1/account/channels", get(accounts::joined_channels))
+            .route("/v1/account/channels", get(owner_directory::channels))
+            .route("/v1/account/groups", get(owner_directory::groups))
+            .route(
+                "/v1/account/recordings",
+                get(recordings::get).put(recordings::put),
+            )
             .route("/v1/capabilities", get(authorization::capabilities))
             .route("/v1/events", get(events::subscribe))
             .route("/v1/groups/{group_ref}/changes", get(group_changes::read))

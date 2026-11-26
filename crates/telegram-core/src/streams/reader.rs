@@ -1,7 +1,10 @@
 //! Drive the pinned SDK's ordered message boxes on the account sender's native receiver.
 
 use super::subscription::Shared;
-use super::{ChannelPost, ChannelPostMedia, InterruptionReason, UpdateObserver};
+use super::{
+    ChannelCheckpoint, ChannelPost, ChannelPostMedia, DifferenceStart, InterruptionReason,
+    UpdateObserver,
+};
 use crate::TelegramClient;
 use crate::telegram::converters::{
     convert_media_to_type, extract_audio_info, extract_document_info, extract_video_info,
@@ -15,9 +18,10 @@ use grammers_client::{InvocationError, tl};
 use grammers_session::Session;
 use grammers_session::types::{PeerId, PeerInfo, UpdateState, UpdatesState};
 use grammers_session::updates::{MessageBoxes, PrematureEndReason, UpdateAndPeers, UpdatesLike};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tracing::instrument::WithSubscriber as _;
 
@@ -73,6 +77,29 @@ impl From<()> for ReadFailure {
     }
 }
 
+fn checkpoint_channels(observer: &dyn UpdateObserver) -> Cow<'_, [i64]> {
+    match observer.channel_updates() {
+        Some(updates) => Cow::Owned(
+            updates
+                .borrow()
+                .iter()
+                .flatten()
+                .map(|channel| channel.id)
+                .collect(),
+        ),
+        None => Cow::Borrowed(observer.channels()),
+    }
+}
+
+async fn selection_changed(updates: &mut Option<watch::Receiver<Option<Vec<ChannelCheckpoint>>>>) {
+    if let Some(updates) = updates {
+        let _ = updates.changed().await;
+        updates.mark_changed();
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn read(
     client: &TelegramClient,
     mut updates: mpsc::Receiver<UpdatesLike>,
@@ -80,6 +107,13 @@ async fn read(
     maintenance_timeout: Duration,
     observer: Option<&dyn UpdateObserver>,
 ) -> Result<(), ReadFailure> {
+    let source = observer;
+    let mut selections = source.and_then(UpdateObserver::channel_updates);
+    let mut observer = source.filter(|_| {
+        selections
+            .as_mut()
+            .is_none_or(|rx| rx.borrow_and_update().is_some())
+    });
     let (mut boxes, mut missing_channels) =
         initial_boxes(client, shared, observer, maintenance_timeout).await?;
     let mut retry_channels_at = Instant::now() + GROUP_CHECKPOINT_RETRY;
@@ -88,8 +122,32 @@ async fn read(
 
     let mut differences = None;
     loop {
+        if let Some(rx) = selections.as_mut()
+            && rx.has_changed().map_err(|_| ())?
+        {
+            let selected = rx.borrow_and_update().clone();
+            observer = source.filter(|_| selected.is_some());
+            missing_channels.clear();
+            if let (Some(observer), Some(channels)) = (observer, selected) {
+                for channel in &channels {
+                    boxes.try_set_channel_state(channel.id, channel.pts);
+                }
+                timeout(
+                    maintenance_timeout,
+                    observer.started_at(&boxes.session_state()),
+                )
+                .await
+                .map_err(|_| ReadFailure::Journal)?
+                .map_err(|_| ReadFailure::Journal)?;
+                for id in &missing_channels {
+                    report_gap(Some(observer), Some(*id), false, maintenance_timeout).await?;
+                }
+            }
+        }
         let deadline = boxes.check_deadlines();
+        let mut origin = None;
         let batch = if let Some(request) = boxes.get_difference() {
+            origin = Some(DifferenceStart::Common(request.pts));
             count_difference(&mut differences, DifferenceTarget::Common)?;
             let response = maintenance(client, shared, &request, maintenance_timeout)
                 .await?
@@ -104,9 +162,10 @@ async fn read(
                 let fresh = current_boxes(client, shared, maintenance_timeout).await?;
                 let mut previous = boxes.session_state();
                 if let Some(observer) = observer {
+                    let channels = checkpoint_channels(observer);
                     previous
                         .channels
-                        .retain(|channel| observer.channels().contains(&channel.id));
+                        .retain(|channel| channels.contains(&channel.id));
                 }
                 boxes = MessageBoxes::load(UpdatesState {
                     channels: previous.channels,
@@ -128,9 +187,15 @@ async fn read(
                 &mut boxes,
                 response,
                 request.pts,
-                observer.map(UpdateObserver::channels),
+                observer.map(checkpoint_channels).as_deref(),
             ))
         } else if let Some(request) = boxes.get_channel_difference() {
+            if let tl::enums::InputChannel::Channel(channel) = &request.channel {
+                origin = Some(DifferenceStart::Channel {
+                    id: channel.channel_id,
+                    pts: request.pts,
+                });
+            }
             channel_difference(
                 client,
                 shared,
@@ -144,6 +209,7 @@ async fn read(
         } else {
             differences = None;
             tokio::select! {
+                _ = selection_changed(&mut selections) => continue,
                 _ = sleep_until(deadline.into()) => continue,
                 _ = sleep_until(retry_channels_at), if !missing_channels.is_empty() => {
                     missing_channels = seed_channels(client, &mut boxes, &missing_channels, maintenance_timeout).await;
@@ -160,7 +226,9 @@ async fn read(
                     }
                     let chats = socket_chats(&incoming);
                     observe_membership(shared, chats);
-                    if let Some(observer) = observer
+                    // Negative membership evidence must also reach a pending
+                    // first opt-in being validated on this already-live account.
+                    if let Some(observer) = source
                         && !chats.is_empty()
                     {
                         timeout(maintenance_timeout, observer.observe_socket_membership(chats))
@@ -172,7 +240,7 @@ async fn read(
                     if let Some(observer) = observer
                         && let Some(updates) = socket_updates(&mut incoming)
                     {
-                        retain_channel_checkpoints(updates, &boxes.session_state(), observer.channels());
+                        retain_channel_checkpoints(updates, &boxes.session_state(), &checkpoint_channels(observer));
                     }
                     let batch = boxes.process_updates(incoming).ok();
                     if batch.is_some() {
@@ -189,7 +257,7 @@ async fn read(
                     client.session(),
                     boxes.session_state(),
                     &batch,
-                    recovering,
+                    (recovering, origin),
                     maintenance_timeout,
                 )
                 .await?;
@@ -248,9 +316,10 @@ async fn initial_boxes(
         .await
         .map_err(|_| ReadFailure::Journal)?
         .map_err(|_| ReadFailure::Journal)?;
+    let channels = checkpoint_channels(observer);
     saved
         .channels
-        .retain(|channel| observer.channels().contains(&channel.id));
+        .retain(|channel| channels.contains(&channel.id));
     let mut boxes = if saved.pts == 0 {
         let fresh = current_boxes(client, shared, max_time).await?;
         if saved.channels.is_empty() {
@@ -264,9 +333,16 @@ async fn initial_boxes(
     } else {
         MessageBoxes::load(saved)
     };
-    let missing_channels = seed_channels(client, &mut boxes, observer.channels(), max_time).await;
+    // Keep a known checkpoint. For a missing supergroup box the opt-in probe
+    // already sampled the first recoverable position before the owner committed.
+    if let Some(updates) = observer.channel_updates() {
+        for start in updates.borrow().iter().flatten() {
+            boxes.try_set_channel_state(start.id, start.pts);
+        }
+    }
+    let missing_channels = seed_channels(client, &mut boxes, &channels, max_time).await;
     // Publish fresh streams only after the Telegram start positions have been sampled.
-    timeout(max_time, observer.started())
+    timeout(max_time, observer.started_at(&boxes.session_state()))
         .await
         .map_err(|_| ReadFailure::Journal)?
         .map_err(|_| ReadFailure::Journal)?;
@@ -330,12 +406,12 @@ async fn checkpoint_observed_batch(
     session: &impl Session,
     state: UpdatesState,
     (updates, users, chats): &UpdateAndPeers,
-    recovering: bool,
+    (recovering, origin): (bool, Option<DifferenceStart>),
     max_time: Duration,
 ) -> Result<(), ReadFailure> {
     timeout(
         max_time,
-        observer.observe(updates, users, chats, recovering),
+        observer.observe_from(updates, users, chats, recovering, origin),
     )
     .await
     .map_err(|_| ReadFailure::Journal)?
@@ -349,9 +425,10 @@ async fn save_checkpoint(
     mut state: UpdatesState,
     max_time: Duration,
 ) -> Result<(), ReadFailure> {
+    let channels = checkpoint_channels(observer);
     state
         .channels
-        .retain(|channel| observer.channels().contains(&channel.id));
+        .retain(|channel| channels.contains(&channel.id));
     timeout(max_time, session.set_update_state(UpdateState::All(state)))
         .await
         .map_err(|_| ReadFailure::Journal)?
@@ -365,7 +442,7 @@ async fn report_gap(
     max_time: Duration,
 ) -> Result<(), ReadFailure> {
     if let Some(observer) = observer
-        && channel_id.is_none_or(|id| observer.channels().contains(&id))
+        && channel_id.is_none_or(|id| checkpoint_channels(observer).contains(&id))
     {
         timeout(max_time, observer.disconnected(channel_id, journal_failure))
             .await
@@ -428,7 +505,7 @@ async fn channel_difference(
             boxes,
             channel,
             InterruptionReason::UpstreamDisconnected,
-            observer.is_some_and(|observer| observer.channels().contains(&channel.get())),
+            observer.is_some_and(|observer| checkpoint_channels(observer).contains(&channel.get())),
         );
         return Ok(observer.map(|_| (Vec::new(), Vec::new(), Vec::new())));
     }
@@ -459,11 +536,11 @@ async fn channel_difference(
             response,
             channel.get(),
             previous_pts,
-            observer.map(UpdateObserver::channels),
+            observer.map(checkpoint_channels).as_deref(),
         ))),
         Err(error) if error.is("CHANNEL_PRIVATE") || error.is("CHANNEL_INVALID") => {
             if let Some(observer) = observer
-                && observer.channels().contains(&channel.get())
+                && checkpoint_channels(observer).contains(&channel.get())
             {
                 report_membership_loss(observer, channel, max_time).await?;
             }
@@ -487,7 +564,8 @@ async fn channel_difference(
                 boxes,
                 channel,
                 InterruptionReason::UpstreamDisconnected,
-                observer.is_some_and(|observer| observer.channels().contains(&channel.get())),
+                observer
+                    .is_some_and(|observer| checkpoint_channels(observer).contains(&channel.get())),
             );
             Ok(observer.map(|_| (Vec::new(), Vec::new(), Vec::new())))
         }
@@ -506,7 +584,7 @@ async fn rebase_channel_after_gap(
     let mut retry_later = false;
     let mut next_pts = None;
     if let Some(observer) = observer
-        && observer.channels().contains(&channel.get())
+        && checkpoint_channels(observer).contains(&channel.get())
     {
         match client.joined_supergroup_pts(channel.get()).await {
             Ok(None) => {

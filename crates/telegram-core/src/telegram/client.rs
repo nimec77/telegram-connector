@@ -37,6 +37,7 @@ mod ops_transcribe;
 mod raw_fetch;
 mod raw_page;
 mod raw_pager;
+mod reader_session;
 mod resolve;
 mod resolve_recipient;
 mod resolve_subscription;

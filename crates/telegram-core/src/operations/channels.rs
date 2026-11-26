@@ -293,6 +293,31 @@ impl<T: TelegramClientTrait, R: RateLimiterTrait> AccountOperations<T, R> {
 }
 
 impl<R: RateLimiterTrait> AccountOperations<TelegramClient, R> {
+    /// List joined basic groups and supergroups in dialog order after one account charge.
+    /// The offset and total count only groups whose current dialog confirms membership.
+    ///
+    /// # Errors
+    /// Returns an invalid page limit, account, deadline, cancellation or Telegram failure.
+    pub async fn list_groups(
+        &self,
+        limit: u32,
+        offset: u32,
+        context: &OperationContext,
+    ) -> Result<ChannelPage, Error> {
+        if !(1..=100).contains(&limit) {
+            return Err(Error::InvalidInput(
+                "Group page limit must be 1 to 100".into(),
+            ));
+        }
+        self.channel_read(
+            context,
+            self.limits.history_timeout,
+            "list_groups",
+            self.client.get_joined_groups(limit, offset),
+        )
+        .await
+    }
+
     /// Look up metadata for a current numeric channel after one account charge.
     ///
     /// # Errors

@@ -126,7 +126,7 @@ impl ReadAccess {
     }
 
     pub(super) fn allows_channel(&self, value: &str) -> bool {
-        self.hosted.config.eligible_channels.contains(value)
+        self.hosted.config.channel_eligible(value)
             && match &self.grant.read {
                 ReadGrant::None => false,
                 ReadGrant::AllJoined => self.identity.kind() == CredentialKind::Direct,
@@ -216,11 +216,21 @@ impl ReadAccess {
     }
 
     pub(super) fn any_reads(&self) -> bool {
-        self.hosted
-            .config
-            .eligible_channels
-            .iter()
-            .any(|id| self.allows_channel(id))
+        match &self.grant.read {
+            ReadGrant::None => false,
+            ReadGrant::AllJoined => {
+                self.identity.kind() == CredentialKind::Direct
+                    && self
+                        .hosted
+                        .config
+                        .eligible_channels
+                        .as_ref()
+                        .is_none_or(|ids| !ids.is_empty())
+            }
+            ReadGrant::Channels(ids) => {
+                ids.iter().any(|id| self.hosted.config.channel_eligible(id))
+            }
+        }
     }
 
     pub(super) fn can_discover(&self) -> bool {

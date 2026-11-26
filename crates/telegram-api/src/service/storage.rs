@@ -3,7 +3,8 @@
 use crate::contracts::groups::GroupRef;
 use crate::contracts::{GrantSnapshot, GrantUpdate, ReadGrant};
 use libsql::{Builder, Connection, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use telegram_core::telegram::session_storage::prepare_private_database;
@@ -115,6 +116,20 @@ pub enum RetirementOutcome {
     ManualRevocation,
 }
 
+/// The consent revision and Telegram position at the latest opt-in.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct RecordingStart {
+    pub(super) epoch: u64,
+    pub(super) pts: i32,
+}
+
+/// Owner selection for one active generation.
+#[derive(Default)]
+pub(super) struct RecordingSettings {
+    pub(super) revision: u64,
+    pub(super) groups: BTreeMap<String, RecordingStart>,
+}
+
 /// Private service metadata database and its exclusive data-root lock.
 pub struct AccountStore {
     db: Mutex<Connection>,
@@ -169,7 +184,7 @@ impl AccountStore {
             .get::<i64>(0)
             .map_err(db_failure)?;
         drop(rows);
-        if version > 2 {
+        if version > 3 {
             return Err(StorageError::Unavailable);
         }
         db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")
@@ -184,6 +199,17 @@ impl AccountStore {
                  ALTER TABLE grants ADD COLUMN group_refs TEXT NOT NULL DEFAULT '[]';
                  PRAGMA user_version = 2;
                  COMMIT;",
+            )
+            .await
+            .map_err(db_failure)?;
+        }
+        if version < 3 {
+            db.execute_transactional_batch(
+                "ALTER TABLE generations ADD COLUMN recording_revision INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE generations ADD COLUMN recording_groups TEXT NOT NULL DEFAULT '{}';
+                 CREATE INDEX recording_accounts ON generations(id)
+                     WHERE state = 'active' AND recording_groups != '{}';
+                 PRAGMA user_version = 3;",
             )
             .await
             .map_err(db_failure)?;
@@ -279,7 +305,26 @@ impl AccountStore {
             .transpose()
     }
 
-    pub(super) async fn active_batch(
+    /// A narrowed deployment ceiling ends consent for removed groups. A later
+    /// widening must sample new Telegram positions before recording can resume.
+    pub(super) async fn restrict_recordings(
+        &self,
+        groups: &std::collections::HashSet<String>,
+    ) -> Result<(), StorageError> {
+        let allowed = serde_json::to_string(groups).map_err(|_| StorageError::Unavailable)?;
+        self.db.lock().await.execute(
+            "UPDATE generations SET recording_revision = recording_revision + 1,
+                recording_groups = (SELECT json_group_object(key, json(value)) FROM json_each(generations.recording_groups)
+                                    WHERE key IN (SELECT value FROM json_each(?1)))
+             WHERE state = 'active' AND recording_groups != '{}'
+               AND EXISTS (SELECT 1 FROM json_each(generations.recording_groups)
+                           WHERE key NOT IN (SELECT value FROM json_each(?1)))",
+            [allowed],
+        ).await.map_err(db_failure)?;
+        Ok(())
+    }
+
+    pub(super) async fn recording_accounts(
         &self,
         after: &str,
     ) -> Result<Vec<(AccountGeneration, String, String)>, StorageError> {
@@ -287,7 +332,7 @@ impl AccountStore {
         let mut rows = db
             .query(
                 "SELECT id, issuer, subject FROM generations
-                 WHERE state = 'active' AND id > ?1 ORDER BY id LIMIT 16",
+                 WHERE state = 'active' AND recording_groups != '{}' AND id > ?1 ORDER BY id LIMIT 16",
                 [after],
             )
             .await
@@ -301,6 +346,53 @@ impl AccountStore {
             ));
         }
         Ok(accounts)
+    }
+
+    pub(super) async fn recordings(
+        &self,
+        generation: &AccountGeneration,
+    ) -> Result<RecordingSettings, StorageError> {
+        let db = self.db.lock().await;
+        let mut rows = db.query(
+            "SELECT recording_revision, recording_groups FROM generations WHERE id = ?1 AND state = 'active'",
+            [generation.id()],
+        ).await.map_err(db_failure)?;
+        let row = rows
+            .next()
+            .await
+            .map_err(db_failure)?
+            .ok_or(StorageError::Missing)?;
+        let groups = serde_json::from_str(&row.get::<String>(1).map_err(db_failure)?)
+            .map_err(|_| StorageError::Unavailable)?;
+        Ok(RecordingSettings {
+            revision: row.get(0).map_err(db_failure)?,
+            groups,
+        })
+    }
+
+    pub(super) async fn save_recordings(
+        &self,
+        generation: &AccountGeneration,
+        previous: u64,
+        settings: &RecordingSettings,
+    ) -> Result<(), StorageError> {
+        let encoded =
+            serde_json::to_string(&settings.groups).map_err(|_| StorageError::Unavailable)?;
+        let db = self.db.lock().await;
+        let count = db
+            .execute(
+                "UPDATE generations SET recording_revision = ?3, recording_groups = ?4
+             WHERE id = ?1 AND state = 'active' AND recording_revision = ?2",
+                params![
+                    generation.id(),
+                    integer(previous)?,
+                    integer(settings.revision)?,
+                    encoded
+                ],
+            )
+            .await
+            .map_err(db_failure)?;
+        changed(count)
     }
 
     pub(super) async fn is_active_generation(
@@ -331,7 +423,7 @@ impl AccountStore {
         let db = self.db.lock().await;
         let mut rows = db
             .query(
-                "UPDATE generations SET state = 'pending', retired_at = ?3, telegram_id = NULL
+                "UPDATE generations SET state = 'pending', retired_at = ?3, telegram_id = NULL, recording_groups = '{}'
              WHERE issuer = ?1 AND subject = ?2 AND state = 'active' RETURNING id",
                 params![issuer, subject, integer(now)?],
             )
@@ -621,7 +713,7 @@ impl AccountStore {
 
     pub(super) async fn replace_eligible_channels(
         &self,
-        channels: &std::collections::HashSet<String>,
+        channels: Option<&std::collections::HashSet<String>>,
     ) -> Result<(), StorageError> {
         let db = self.db.lock().await;
         let transaction = db.transaction().await.map_err(db_failure)?;
@@ -629,7 +721,7 @@ impl AccountStore {
             .execute("DELETE FROM eligible_content", ())
             .await
             .map_err(db_failure)?;
-        for channel in channels {
+        for channel in channels.into_iter().flatten() {
             transaction
                 .execute(
                     "INSERT INTO eligible_content VALUES (?1)",
@@ -799,7 +891,63 @@ mod tests {
 
 #[cfg(test)]
 mod group_grant_tests {
-    use super::{AccountStore, GrantUpdate, ReadGrant};
+    use super::{
+        AccountStore, GrantUpdate, ReadGrant, RecordingSettings, RecordingStart, StorageError,
+    };
+
+    #[tokio::test]
+    async fn recording_metadata_survives_restart_and_sweeps_only_selected_accounts() {
+        let root = tempfile::tempdir().expect("private root");
+        let store = AccountStore::open(root.path()).await.unwrap();
+        let first = store.start("issuer", "one").await.unwrap();
+        let other = store.start("issuer", "two").await.unwrap();
+        store.activate(&first, 1).await.unwrap();
+        store.activate(&other, 2).await.unwrap();
+        assert!(store.recording_accounts("").await.unwrap().is_empty());
+        let settings = RecordingSettings {
+            revision: 1,
+            groups: [("chat:2".to_string(), RecordingStart { epoch: 1, pts: 100 })].into(),
+        };
+        store.save_recordings(&first, 0, &settings).await.unwrap();
+        assert!(matches!(
+            store.save_recordings(&first, 0, &settings).await,
+            Err(StorageError::Conflict)
+        ));
+        drop(store);
+        let store = AccountStore::open(root.path()).await.unwrap();
+        let selected = store.recordings(&first).await.unwrap();
+        assert_eq!(selected.revision, 1);
+        assert_eq!(selected.groups, settings.groups);
+        let accounts = store.recording_accounts("").await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].0.id(), first.id());
+        assert!(store.recordings(&other).await.unwrap().groups.is_empty());
+        store
+            .restrict_recordings(&["chat:2".to_owned()].into())
+            .await
+            .unwrap();
+        assert_eq!(store.recordings(&first).await.unwrap().revision, 1);
+        store
+            .restrict_recordings(&Default::default())
+            .await
+            .unwrap();
+        let narrowed = store.recordings(&first).await.unwrap();
+        assert_eq!(narrowed.revision, 2);
+        assert!(narrowed.groups.is_empty());
+        assert!(store.recording_accounts("").await.unwrap().is_empty());
+        store.retire("issuer", "one", 1).await.unwrap();
+        assert!(store.recording_accounts("").await.unwrap().is_empty());
+        let replacement = store.start("issuer", "one").await.unwrap();
+        store.activate(&replacement, 1).await.unwrap();
+        assert!(
+            store
+                .recordings(&replacement)
+                .await
+                .unwrap()
+                .groups
+                .is_empty()
+        );
+    }
 
     #[tokio::test]
     async fn explicit_group_grant_is_revisioned_and_preserved_by_legacy_updates() {

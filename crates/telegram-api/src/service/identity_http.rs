@@ -133,6 +133,17 @@ impl Fixture {
         self.verifier.clone()
     }
 
+    pub(crate) async fn sign_in_to(&mut self, app: Router) -> (String, String) {
+        self.api = serve(
+            TcpListener::bind("127.0.0.1:0").await.expect("API socket"),
+            app,
+        );
+        let (login, authorization) = self.start_login().await;
+        let callback = self.authorization(authorization).await;
+        let session = get_cookie(&self.callback(&login, &callback).await, "__Host-tg_session");
+        (self.api.base.clone(), session)
+    }
+
     pub(crate) fn read_token(&self, subject: &str, delegated: bool) -> String {
         let mut claims = self.claims(API, "read-client", "telegram.read");
         claims["stable_sub"] = json!(subject);
@@ -219,7 +230,7 @@ impl Fixture {
     }
 }
 
-fn browser_config() -> BrowserConfig {
+pub(crate) fn browser_config() -> BrowserConfig {
     BrowserConfig {
         client_id: BROWSER.into(),
         client_secret: SecretString::from("secret + value"),

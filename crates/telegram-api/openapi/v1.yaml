@@ -178,15 +178,107 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [channels, total]
+                required: [generation, channels, total]
                 properties:
+                  generation: {type: string}
                   channels:
                     type: array
                     items:
-                      $ref: "#/components/schemas/Channel"
+                      allOf:
+                        - $ref: "#/components/schemas/Channel"
+                        - type: object
+                          required: [eligible]
+                          properties:
+                            eligible: {type: boolean, description: Allowed by the operator's channel policy.}
                   total: {type: integer, minimum: 0}
         default:
           $ref: "#/components/responses/Error"
+  /v1/account/groups:
+    get:
+      operationId: listOwnerGroups
+      summary: Page through the linked owner's joined Telegram groups
+      description: Requires a same-origin owner session with telegram.link. Listing groups does not start recording.
+      security:
+        - BrowserSession: []
+      parameters:
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 100}
+        - name: offset
+          in: query
+          schema: {type: integer, minimum: 0, default: 0}
+      responses:
+        '200':
+          description: Basic groups and supergroups with their names and operator eligibility.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [generation, groups, total]
+                properties:
+                  generation: {type: string}
+                  total: {type: integer, minimum: 0}
+                  groups:
+                    type: array
+                    items:
+                      type: object
+                      required: [group_ref, name, eligible]
+                      properties:
+                        group_ref: {$ref: '#/components/schemas/GroupRef'}
+                        name: {type: string}
+                        eligible: {type: boolean}
+        default:
+          $ref: '#/components/responses/Error'
+  /v1/account/recordings:
+    get:
+      operationId: getOwnerRecordings
+      summary: Read the per-link group recording selection
+      security:
+        - BrowserSession: []
+      responses:
+        '200':
+          description: The owner's current selection, initially empty with revision zero.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecordingSelection'}
+        default:
+          $ref: '#/components/responses/Error'
+    put:
+      operationId: replaceOwnerRecordings
+      summary: Choose which joined groups to record for the active link
+      description: Requires the owner session, its CSRF token and the configured HTTPS origin. Newly selected groups must be joined and eligible.
+      security:
+        - BrowserSession: []
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          schema: {type: string, format: uri}
+        - name: X-CSRF-Token
+          in: header
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [generation, expected_revision, group_refs]
+              properties:
+                generation: {type: string}
+                expected_revision: {type: integer, minimum: 0}
+                group_refs: {$ref: '#/components/schemas/RecordedGroups'}
+      responses:
+        '200':
+          description: The saved selection and its current revision.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecordingSelection'}
+        '409':
+          description: The account or recording selection changed. Load the latest selection before editing again.
+        default:
+          $ref: '#/components/responses/Error'
   /v1/messages/search:
     post:
       operationId: searchMessages
@@ -642,7 +734,7 @@ paths:
       - AccessToken: []
       description: >-
         Requires an API bearer with telegram.read, an active account link, current group membership,
-        deployment eligibility and an explicit group grant. Supply exactly one of start and after.
+        operator eligibility, owner recording opt-in and an explicit group grant. Supply exactly one of start and after.
         Entries are consecutive after the returned boundary. A wait ends early for available entries.
         Cursor and message identifiers are scoped to this stream and group respectively.
       parameters:
@@ -1542,6 +1634,17 @@ components:
             retry_after_seconds:
               type: integer
               minimum: 0
+    RecordedGroups:
+      type: array
+      maxItems: 20
+      items: {$ref: '#/components/schemas/GroupRef'}
+    RecordingSelection:
+      type: object
+      required: [generation, revision, group_refs]
+      properties:
+        generation: {type: string}
+        revision: {type: integer, minimum: 0}
+        group_refs: {$ref: '#/components/schemas/RecordedGroups'}
     GroupRef:
       type: string
       pattern: '^(chat|supergroup):[1-9][0-9]*$'

@@ -44,7 +44,7 @@ async fn channel_metadata_routes_apply_scope_before_opening_a_telegram_session()
         .update_grant(
             &generation,
             "read-client",
-            grant(0, ReadGrant::Channels(vec!["42".into()])),
+            grant(0, ReadGrant::Channels(vec!["42".into(), "99".into()])),
         )
         .await
         .expect("read grant");

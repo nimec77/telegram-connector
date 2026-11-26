@@ -57,6 +57,113 @@ async fn hosted_fixture() -> (Arc<Hosted>, tempfile::TempDir) {
     (service, root)
 }
 
+#[test]
+fn optional_channel_ceiling_distinguishes_omission_from_empty_and_malformed_lists() {
+    let config = json!({
+        "data_root":"/unused", "telegram":{"api_id":1,"api_hash":"fixture"},
+        "registered_clients":["fixture"]
+    });
+    let parse = |value| serde_json::from_value::<super::HostedConfig>(value);
+    assert!(parse(config.clone()).unwrap().channel_eligible("42"));
+    for (list, permitted) in [
+        (json!([]), false),
+        (json!(["73"]), false),
+        (json!(["42"]), true),
+    ] {
+        let mut restricted = config.clone();
+        restricted["eligible_channels"] = list;
+        assert_eq!(parse(restricted).unwrap().channel_eligible("42"), permitted);
+    }
+    let mut malformed = config;
+    malformed["eligible_channels"] = serde_json::Value::Null;
+    assert!(parse(malformed).is_err());
+}
+
+#[tokio::test]
+async fn owner_grant_ceiling_blocks_new_exclusions_and_allows_removing_legacy_entries() {
+    use crate::identity_http::{Fixture, browser_config};
+    use crate::service::build_router;
+    use reqwest::{Client, StatusCode, header};
+    let mut issuer = Fixture::start().await;
+    let verifier = issuer.read_verifier();
+    let root = tempfile::tempdir().unwrap();
+    let config = serde_json::from_value(json!({
+        "data_root":root.path(), "telegram":{"api_id":1,"api_hash":"fixture"},
+        "registered_clients":["reader","browser-client"], "eligible_channels":["42"],
+        "eligible_groups":["chat:42"]
+    }))
+    .unwrap();
+    let hosted = Hosted::open_config(config, false)
+        .await
+        .unwrap_or_else(|_| panic!("hosted service"));
+    let generation = hosted
+        .store
+        .start(verifier.issuer(), "same-user")
+        .await
+        .unwrap();
+    hosted.store.activate(&generation, 1).await.unwrap();
+    hosted
+        .store
+        .update_grant_with_groups(
+            &generation,
+            "reader",
+            crate::contracts::GrantUpdate {
+                expected_revision: 0,
+                read: crate::contracts::ReadGrant::Channels(vec!["73".into()]),
+                send_enabled: false,
+            },
+            Some(vec!["supergroup:73".into()]),
+        )
+        .await
+        .unwrap();
+    let app = build_router(verifier, browser_config(), Some(hosted)).unwrap();
+    let (base, session) = issuer.sign_in_to(app).await;
+    let http = Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let info: crate::contracts::SessionInfo = http
+        .get(format!("{base}/v1/session"))
+        .header(header::COOKIE, &session)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = info.csrf_token.unwrap();
+    let save = |revision, channels: &[&str], groups: &[&str]| {
+        http.put(format!("{base}/v1/account/grants/reader"))
+            .header(header::COOKIE, &session).header(header::ORIGIN, "https://service.example")
+            .header("x-csrf-token", &token)
+            .json(&json!({"generation":generation.id(),"expected_revision":revision,
+                 "read":{"kind":"channels","channel_ids":channels},"group_refs":groups,"send_enabled":false}))
+            .send()
+    };
+    for (channels, groups) in [(&["99"][..], &[][..]), (&[][..], &["chat:99"][..])] {
+        assert_eq!(
+            save(1, channels, groups).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        save(1, &["42", "73"], &["chat:42", "supergroup:73"])
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        save(2, &["42"], &["chat:42"]).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        save(3, &["42", "73"], &["chat:42"]).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
 #[tokio::test]
 async fn shutdown_closes_the_reader_even_while_a_request_holds_a_lease() {
     let (service, _root) = hosted_fixture().await;

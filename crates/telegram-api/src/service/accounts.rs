@@ -39,12 +39,12 @@ pub struct HostedConfig {
     pub telegram: TelegramConfig,
     /// Registered owner-configurable client IDs.
     pub registered_clients: HashSet<String>,
-    /// Channel IDs approved by the operator for hosted use.
-    #[serde(default)]
-    pub eligible_channels: HashSet<String>,
-    /// Typed basic-group and supergroup references enabled for change capture.
-    #[serde(default)]
-    pub eligible_groups: HashSet<String>,
+    /// Optional operator ceiling for channel access. An explicit empty list denies all.
+    #[serde(default, deserialize_with = "configured_allowlist")]
+    pub eligible_channels: Option<HashSet<String>>,
+    /// Optional operator ceiling for owner-selected group recordings.
+    #[serde(default, deserialize_with = "configured_allowlist")]
+    pub eligible_groups: Option<HashSet<String>>,
     /// Retention for the replayable group journal.
     #[serde(default)]
     pub group_changes: GroupChangesConfig,
@@ -72,6 +72,22 @@ pub struct HostedConfig {
     /// Maximum time for the lifetime of an HTTP operation.
     #[serde(default = "request_seconds")]
     pub request_seconds: u64,
+}
+
+// Omission removes the operator ceiling; a malformed value (including null) must not.
+fn configured_allowlist<'de, D>(deserializer: D) -> Result<Option<HashSet<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    HashSet::deserialize(deserializer).map(Some)
+}
+
+impl HostedConfig {
+    pub(super) fn channel_eligible(&self, id: &str) -> bool {
+        self.eligible_channels
+            .as_ref()
+            .is_none_or(|channels| channels.contains(id))
+    }
 }
 
 fn max_accounts() -> usize {
@@ -152,13 +168,15 @@ impl Hosted {
             || !config
                 .discovery_clients
                 .is_subset(&config.registered_clients)
-            || config.eligible_channels.len() > 10_000
-            || config.eligible_groups.len() > 20
+            || config.eligible_channels.as_ref().is_some_and(|channels| {
+                channels.len() > 10_000
+                    || channels.iter().any(|id| positive_channel_id(id).is_none())
+            })
+            || config
+                .eligible_groups
+                .as_ref()
+                .is_some_and(|groups| groups.len() > 20)
             || !config.group_changes.valid()
-            || !config
-                .eligible_channels
-                .iter()
-                .all(|value| super::accounts::positive_channel_id(value).is_some())
             || config.rate_limiting.validate().is_err()
             || config.telegram.timeouts.validate().is_err()
             || config.telegram.validate_media_limits().is_err()
@@ -168,12 +186,20 @@ impl Hosted {
         }
         let eligible_groups = config
             .eligible_groups
-            .iter()
-            .map(|group| group.parse::<GroupRef>())
-            .collect::<Result<HashSet<_>, _>>()
+            .as_ref()
+            .map(|groups| {
+                groups
+                    .iter()
+                    .map(|group| group.parse::<GroupRef>())
+                    .collect::<Result<HashSet<_>, _>>()
+            })
+            .transpose()
             .map_err(|()| ApiError::new(ErrorCode::InvalidRequest))?;
+        let recording_possible = eligible_groups
+            .as_ref()
+            .is_none_or(|groups| !groups.is_empty());
         let store = Arc::new(AccountStore::open(&config.data_root).await?);
-        let journal = if !eligible_groups.is_empty() {
+        let journal = if recording_possible {
             Some(GroupJournal::open(store.root(), config.group_changes.retention()).await?)
         } else if GroupJournal::exists(store.root()) {
             GroupJournal::open(store.root(), config.group_changes.retention())
@@ -182,9 +208,12 @@ impl Hosted {
         } else {
             None
         };
+        if let Some(groups) = &config.eligible_groups {
+            store.restrict_recordings(groups).await?;
+        }
         let groups = GroupMonitoring::new(journal, eligible_groups);
         store
-            .replace_eligible_channels(&config.eligible_channels)
+            .replace_eligible_channels(config.eligible_channels.as_ref())
             .await?;
         let uploads = super::uploads::Uploads::open(store.root(), config.sending_enabled).await?;
         let hosted = Arc::new(Self {
@@ -218,7 +247,7 @@ impl Hosted {
             maintenance: tokio::sync::Notify::new(),
         });
         tokio::spawn(maintain(Arc::downgrade(&hosted)));
-        if supervise_capture && !hosted.config.eligible_groups.is_empty() {
+        if supervise_capture && recording_possible {
             tokio::spawn(supervise_groups(Arc::downgrade(&hosted)));
         }
         Ok(hosted)
@@ -263,21 +292,40 @@ impl Hosted {
                         .await
                         .map_err(|_| super::storage::StorageError::Unavailable)?,
                 );
-                let capture = if self.groups.configured.is_empty() {
-                    None
-                } else {
-                    let joined = self
+                let capture = if let Ok(journal) = self.groups.journal() {
+                    let before = self
+                        .store
+                        .recordings(generation)
+                        .await?
+                        .selected(&self.groups)?;
+                    let mut joined = self
                         .groups
-                        .memberships(&client, Duration::from_secs(2))
+                        .memberships(
+                            &client,
+                            &limiter,
+                            before.keys().copied().collect(),
+                            Duration::from_secs(2),
+                        )
                         .await;
-                    Some(Arc::new(Capture::new(
-                        Arc::clone(self.groups.journal()?),
+                    let _transition = self.transition.lock().await;
+                    let selected = self
+                        .store
+                        .recordings(generation)
+                        .await?
+                        .selected(&self.groups)?;
+                    joined.retain(|group| before.get(group) == selected.get(group));
+                    let capture = Arc::new(Capture::new(
+                        Arc::clone(journal),
                         generation.id().to_owned(),
-                        self.groups.configured.clone(),
+                        selected,
                         joined,
                         Arc::clone(&self.groups.changed),
                         self.groups.pending_gap(generation.id())?,
-                    )))
+                    ));
+                    self.groups.register(generation.id(), &capture)?;
+                    Some(capture)
+                } else {
+                    None
                 };
                 let streams = match &capture {
                     Some(observer) => telegram_core::streams::AccountStreams::with_observer(
@@ -423,7 +471,7 @@ async fn supervise_groups(hosted: Weak<Hosted>) {
     let mut after = String::new();
     while let Some(service) = hosted.upgrade() {
         let step = async {
-            if let Ok(accounts) = service.store.active_batch(&after).await {
+            if let Ok(accounts) = service.store.recording_accounts(&after).await {
                 after = accounts
                     .last()
                     .map_or_else(String::new, |(generation, _, _)| generation.id().to_owned());
@@ -450,9 +498,9 @@ async fn supervise_groups(hosted: Weak<Hosted>) {
                                     _ = service.cancellation.cancelled() => (),
                                     _ = tokio::time::sleep_until(context.deadline()) => (),
                                     _ = capture.refresh_memberships(
-                                        service.groups.memberships(
-                                            &account.client, Duration::from_secs(18)
-                                        )
+                                        async { service.groups.memberships(
+                                            &account.client, lease.limiter(), capture.selected().await, Duration::from_secs(18)
+                                        ).await }
                                     ) => (),
                                 }
                             }
@@ -757,6 +805,17 @@ pub(super) async fn unlink(
             uploads.invalidate(&generation, None);
         }
         hosted.media.invalidate(&generation, None);
+        if let Some(capture) = hosted.groups.capture(generation.id())? {
+            capture
+                .replace_selection(
+                    Default::default(),
+                    HashSet::new(),
+                    None,
+                    std::future::ready(Ok(())),
+                )
+                .await?;
+        }
+        hosted.groups.consent_changes.send_replace(());
         hosted.groups.forget_gap(generation.id());
         hosted.maintenance.notify_one();
     }
@@ -786,6 +845,40 @@ pub(super) struct GrantUpdateRequest {
     read: ReadGrant,
     send_enabled: bool,
     group_refs: Option<Vec<String>>,
+}
+
+impl GrantUpdateRequest {
+    /// Existing excluded entries can be retained or removed while editing other permissions.
+    fn validate_additions(
+        &self,
+        hosted: &Hosted,
+        previous: &GrantSnapshot,
+    ) -> Result<(), ApiError> {
+        if self.expected_revision != previous.revision {
+            return Err(ApiError::new(ErrorCode::Conflict));
+        }
+        if let ReadGrant::Channels(channels) = &self.read {
+            for id in channels {
+                if positive_channel_id(id).is_none() {
+                    return Err(ApiError::new(ErrorCode::InvalidRequest));
+                }
+                let retained = matches!(&previous.read, ReadGrant::Channels(old) if old.binary_search(id).is_ok());
+                if !retained && !hosted.config.channel_eligible(id) {
+                    return Err(ApiError::new(ErrorCode::UnavailableResource));
+                }
+            }
+        }
+        for reference in self.group_refs.iter().flatten() {
+            let group = reference
+                .parse()
+                .map_err(|()| ApiError::new(ErrorCode::InvalidRequest))?;
+            if previous.group_refs.binary_search(reference).is_err() && !hosted.groups.allows(group)
+            {
+                return Err(ApiError::new(ErrorCode::UnavailableResource));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn grant(
@@ -818,6 +911,8 @@ pub(super) async fn update_grant(
     if generation.id() != body.generation {
         return Err(ApiError::new(ErrorCode::Conflict));
     }
+    let previous = hosted.store.grant(&generation, &client).await?;
+    body.validate_additions(hosted, &previous)?;
     let snapshot = hosted
         .store
         .update_grant_with_groups(
@@ -841,58 +936,6 @@ pub(super) async fn update_grant(
         generation: body.generation,
         snapshot,
     }))
-}
-
-pub(super) async fn joined_channels(
-    State(state): State<Arc<ServiceState>>,
-    headers: HeaderMap,
-    query: Result<
-        axum::extract::Query<crate::contracts::hosted_tools::ListChannels>,
-        axum::extract::rejection::QueryRejection,
-    >,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let axum::extract::Query(query) =
-        query.map_err(|_| ApiError::new(ErrorCode::InvalidRequest))?;
-    let limit = query.limit.unwrap_or(100);
-    if !(1..=100).contains(&limit) {
-        return Err(ApiError::new(ErrorCode::InvalidRequest));
-    }
-    let (_, owner) = state.browser.owner_read(&headers)?;
-    require_owner(&owner.identity)?;
-    let hosted = state.hosted()?;
-    let principal = owner.identity.principal();
-    let generation = hosted
-        .store
-        .active(principal.issuer(), principal.subject())
-        .await?
-        .ok_or(ApiError::new(ErrorCode::UnavailableResource))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(hosted.config.request_seconds);
-    let context = OperationContext::new(deadline, hosted.cancellation.child_token());
-    let lease = hosted.lease(&owner.identity, &generation, &context).await?;
-    let context = OperationContext::new(deadline, lease.cancellation().child_token());
-    let page = lease
-        .client()
-        .operations
-        .list_channels(
-            limit,
-            query.offset.unwrap_or(0),
-            |channel| {
-                channel.is_subscribed
-                    && channel.peer_namespace
-                        == Some(telegram_core::telegram::types::PeerNamespace::Channel)
-            },
-            &context,
-        )
-        .await
-        .map_err(super::http_error::from_telegram)?;
-    let _ = state.browser.owner_read(&headers)?;
-    if lease.cancellation().is_cancelled() {
-        return Err(ApiError::new(ErrorCode::UnavailableResource));
-    }
-    Ok(Json(serde_json::json!({
-        "channels":page.channels.into_iter().map(super::channels::channel_json).collect::<Vec<_>>(),
-        "total":page.total,
-    })))
 }
 
 pub(super) async fn page() -> Html<&'static str> {
@@ -928,7 +971,7 @@ async fn grant_generation(
         .ok_or(ApiError::new(ErrorCode::UnavailableResource))
 }
 
-fn require_owner(identity: &VerifiedIdentity) -> Result<(), ApiError> {
+pub(super) fn require_owner(identity: &VerifiedIdentity) -> Result<(), ApiError> {
     if identity.scopes().contains(&Scope::Link) {
         Ok(())
     } else {

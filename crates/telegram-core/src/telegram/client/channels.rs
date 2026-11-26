@@ -20,9 +20,32 @@ const JOINED_LOOKUP_BATCH: usize = 100;
 enum Listing {
     Dialogs,
     ConfirmedChannels,
+    JoinedGroups,
+}
+
+impl Listing {
+    fn includes(&self, peer: &Peer) -> bool {
+        match self {
+            Self::Dialogs => true,
+            Self::ConfirmedChannels => peer.id().kind() == PeerKind::Channel,
+            // Group.raw retains the membership flags and forbidden variants from GetDialogs.
+            Self::JoinedGroups => {
+                matches!(peer, Peer::Group(group) if super::ops_groups::joined_group(&group.raw))
+            }
+        }
+    }
 }
 
 impl TelegramClient {
+    pub(crate) async fn get_joined_groups(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<crate::telegram::ChannelPage, Error> {
+        self.channels_page(limit, offset, |_| true, Listing::JoinedGroups)
+            .await
+    }
+
     pub(super) async fn get_subscribed_channels_impl(
         &self,
         limit: u32,
@@ -59,26 +82,26 @@ impl TelegramClient {
                 let dialogs = self.fixture_dialogs(dialogs);
                 let mut dialogs = dialogs;
                 let mut pending = Vec::new();
-                let require_membership = matches!(listing, Listing::ConfirmedChannels);
+                let confirm_channels = matches!(listing, Listing::ConfirmedChannels);
 
                 while let Some(dialog) = dialogs.next().await.map_err(|e| {
-                    if require_membership {
+                    if !matches!(listing, Listing::Dialogs) {
                         return stream_rpc_error(e);
                     }
                     tracing::error!(error = %e, "Failed to iterate dialogs in get_subscribed_channels");
                     Error::TelegramApi(format!("Failed to iterate dialogs: {e}"))
                 })? {
                     let peer = dialog.peer();
-                    if require_membership && peer.id().kind() != PeerKind::Channel {
+                    if !listing.includes(peer) {
                         continue;
                     }
                     let Some(mut channel) = convert_peer_to_channel(peer).filter(&permitted) else {
                         continue;
                     };
                     channel.last_message_date = dialog.last_message.as_ref()
-                        .filter(|message| !require_membership || message.peer_id() == peer.id())
+                        .filter(|message| matches!(listing, Listing::Dialogs) || message.peer_id() == peer.id())
                         .and_then(message_timestamp);
-                    if require_membership {
+                    if confirm_channels {
                         if let Some(reference) = peer.to_ref().await.map_err(|_| {
                             Error::TelegramApi("Could not read the channel reference".into())
                         })?

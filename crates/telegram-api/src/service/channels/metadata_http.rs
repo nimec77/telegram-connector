@@ -87,7 +87,6 @@ async fn hosted_metadata_http_filters_pages_resolves_links_samples_and_charges_t
     let config = serde_json::from_value(json!({
         "data_root":root.path(), "telegram":{"api_id":1,"api_hash":"fixture"},
         "registered_clients":["read-client"],"discovery_clients":["read-client"],
-        "eligible_channels":["42","43","73","88"],
         "rate_limiting":{"max_tokens":40,"refill_rate":0.001}
     }))
     .expect("config");
@@ -122,7 +121,7 @@ async fn hosted_metadata_http_filters_pages_resolves_links_samples_and_charges_t
     let client = Arc::new(client);
     let mut account_limiter = None;
     hosted
-        .seed_account(generation, |limiter| {
+        .seed_account(generation.clone(), |limiter| {
             limiter.refund(40);
             account_limiter = Some(limiter.clone());
             let (streams, _) = telegram_core::streams::test_support::account_streams(
@@ -244,6 +243,36 @@ async fn hosted_metadata_http_filters_pages_resolves_links_samples_and_charges_t
         json!({"channel_id":"42","peer_namespace":"channel","message_id":104,"text":"Fixture transcript","partial":false,"media_type":"voice","duration_seconds":8})
     );
     assert_eq!(limiter.available_tokens().floor(), 26.0);
+    hosted
+        .store
+        .update_grant(
+            &generation,
+            "read-client",
+            GrantUpdate {
+                expected_revision: 1,
+                read: ReadGrant::AllJoined,
+                send_enabled: false,
+            },
+        )
+        .await
+        .expect("all joined grant");
+    let joined = json_request(get("?limit=10")).await;
+    assert_eq!(joined["total"], 3);
+    let discovered = json_request(post("/discover", json!({"query":"news","limit":20}))).await;
+    assert!(
+        discovered["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hit| hit["is_subscribed"] == true)
+    );
+    let delegated = issuer.read_token("reader", true);
+    let delegated_page = json_request(
+        http.get(format!("{base}/v1/channels"))
+            .bearer_auth(delegated),
+    )
+    .await;
+    assert_eq!(delegated_page["total"], 0);
     hosted.cancellation.cancel();
     server.abort();
 }

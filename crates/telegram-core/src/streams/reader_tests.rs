@@ -335,7 +335,7 @@ async fn failed_journal_append_leaves_checkpoint_available_for_recovery() {
             &session,
             next.clone(),
             &batch,
-            false,
+            (false, None),
             Duration::from_secs(1),
         )
         .await

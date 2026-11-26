@@ -9,9 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Joined group discovery and per-account group recording controls. Owners can
+  select channels and groups by name and grant clients access independently.
 - A responsive hosted account page with client permission summaries and a channel
   message reader. Owners can combine posts from selected readable channels and
   page through older messages.
+
+### Changed
+
+- Hosted channel and group allowlists are optional. Explicit empty arrays deny
+  access. Existing deployments that used an omitted channel list to deny reads
+  should set it to `[]` before upgrading. Previously configured groups require
+  owner opt-in to resume recording.
 
 ## [0.28.0] - 2026-11-21
 

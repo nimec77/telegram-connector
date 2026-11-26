@@ -261,9 +261,16 @@ pub(super) async fn discover(
         .await
         .map_err(from_telegram)?;
     access.revalidate().await?;
-    Ok(Json(
-        json!({"channels":channels.into_iter().filter(|channel| access.allows_channel(&channel.id.get().to_string())).map(channel_json).collect::<Vec<_>>()}),
-    ))
+    let results: Vec<_> = channels
+        .into_iter()
+        .filter(|channel| {
+            access.allows_channel(&channel.id.get().to_string())
+                && (!matches!(access.grant.read, crate::contracts::ReadGrant::AllJoined)
+                    || channel.is_subscribed)
+        })
+        .map(channel_json)
+        .collect();
+    Ok(Json(json!({"channels": results})))
 }
 
 fn permitted(access: &ReadAccess, channel: &Channel) -> bool {

@@ -299,3 +299,101 @@ async fn dialog_walk_has_total_deadline() {
     );
     assert_eq!(start.elapsed(), std::time::Duration::from_secs(5));
 }
+
+#[tokio::test]
+async fn group_directory_paginates_only_current_basic_groups_and_supergroups() {
+    use crate::telegram::client::client_fixture::stalled_client;
+    use crate::telegram::client::metadata_fixture::MetadataFixture;
+    use crate::telegram::types::PeerNamespace;
+
+    let (mut client, _runner, _dir) = stalled_client().await;
+    let basic = raw_small_group(42);
+    let supergroup = raw_channel(42, false);
+    let dialogs = vec![
+        tl::types::Chat {
+            id: 11,
+            left: true,
+            ..basic.clone()
+        }
+        .into(),
+        tl::types::Chat {
+            id: 12,
+            deactivated: true,
+            ..basic.clone()
+        }
+        .into(),
+        tl::types::Chat {
+            id: 13,
+            migrated_to: Some(tl::enums::InputChannel::Empty),
+            ..basic.clone()
+        }
+        .into(),
+        tl::types::ChatForbidden {
+            id: 14,
+            title: "Private".into(),
+        }
+        .into(),
+        tl::types::ChatEmpty { id: 15 }.into(),
+        basic.into(),
+        tl::types::Channel {
+            id: 16,
+            left: true,
+            ..supergroup.clone()
+        }
+        .into(),
+        tl::types::Channel {
+            id: 17,
+            min: true,
+            ..supergroup.clone()
+        }
+        .into(),
+        tl::types::Channel {
+            id: 18,
+            monoforum: true,
+            ..supergroup.clone()
+        }
+        .into(),
+        tl::types::Channel {
+            id: 19,
+            megagroup: false,
+            ..supergroup.clone()
+        }
+        .into(),
+        raw_channel(20, true).into(),
+        supergroup.into(),
+    ];
+    client.set_metadata_fixture(MetadataFixture {
+        dialogs,
+        ..MetadataFixture::default()
+    });
+    for (offset, namespace, name) in [
+        (0, PeerNamespace::Chat, "Small Group"),
+        (1, PeerNamespace::Channel, "Test Channel"),
+    ] {
+        let page = client
+            .get_joined_groups(1, offset)
+            .await
+            .expect("group directory");
+        assert_eq!(page.total, 2);
+        assert_eq!(page.channels.len(), 1);
+        let row = &page.channels[0];
+        assert_eq!(row.peer_namespace, Some(namespace));
+        assert_eq!(row.id.get(), 42);
+        assert_eq!(row.name.as_str(), name);
+    }
+    let empty = client
+        .get_joined_groups(1, 2)
+        .await
+        .expect("past last group");
+    assert_eq!(empty.total, 2);
+    assert!(empty.channels.is_empty());
+}
+
+#[test]
+fn group_directory_excludes_private_user_dialogs() {
+    let user = Peer::User(grammers_client::peer::User::from_raw(
+        &inert_client(),
+        tl::types::UserEmpty { id: 42 }.into(),
+    ));
+    assert!(!Listing::JoinedGroups.includes(&user));
+}

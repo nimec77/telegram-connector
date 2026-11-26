@@ -8,7 +8,6 @@ use crate::error::Error;
 use crate::telegram::timeout::with_timeout;
 use crate::telegram::types::AccountStatus;
 use grammers_client::{Client, tl};
-use grammers_mtsender::SenderPool;
 use grammers_session::storages::SqliteSession;
 use std::path::Path;
 use std::sync::Arc;
@@ -62,7 +61,8 @@ impl TelegramClient {
 
         // Create sender pool
         tracing::info!("Creating sender pool...");
-        let pool = SenderPool::new(Arc::clone(&session), config.api_id);
+        let pool =
+            super::reader_session::sender_pool(Arc::clone(&session), config.api_id, stream_enabled);
         let send_adapter = super::send_transport::FinalSendAdapter::new(pool.handle.thin.clone());
 
         // Create client before spawning runner (Client::new takes SenderPoolFatHandle)

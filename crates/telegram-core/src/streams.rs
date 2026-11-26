@@ -11,6 +11,9 @@ mod queue;
 mod reader;
 mod subscription;
 
+pub use grammers_session::types::{
+    ChannelState as ChannelCheckpoint, UpdatesState as ReaderCheckpoint,
+};
 pub use grammers_session::updates::State as UpdatePosition;
 pub use queue::{QueuedEvent, StreamBudget, StreamDiagnostics};
 pub use subscription::{AccountStreams, ChannelSubscription};
@@ -162,6 +165,16 @@ pub trait ChannelHeadLookup: Send + Sync {
     async fn channel_heads(&self, channels: &[ChannelId]) -> Result<Vec<ChannelHead>, Error>;
 }
 
+/// The exclusive Telegram position used to request a difference. Synthetic
+/// message snapshots in that response have no individual Telegram PTS.
+#[derive(Clone, Copy)]
+pub enum DifferenceStart {
+    /// Account-wide common message box (basic chats and private messages).
+    Common(i32),
+    /// One supergroup or broadcast channel message box.
+    Channel { id: i64, pts: i32 },
+}
+
 /// A durable consumer of ordered batches from the same reader as channel SSE.
 #[async_trait::async_trait]
 pub trait UpdateObserver: Send + Sync {
@@ -170,11 +183,29 @@ pub trait UpdateObserver: Send + Sync {
         &[]
     }
 
-    /// Begin one reader lifetime before receiving updates.
+    /// Subscribe to recording selection changes on a shared reader. An inner
+    /// `None` disables recording and leaves ordinary live subscriptions running.
+    /// A present empty list selects basic groups without supergroup checkpoints.
+    fn channel_updates(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Option<Vec<ChannelCheckpoint>>>> {
+        None
+    }
+
+    /// Begin one reader lifetime or apply a changed recording selection.
     ///
     /// # Errors
     /// Fails if the consumer cannot establish a durable starting boundary.
     async fn started(&self) -> Result<(), Error>;
+
+    /// Activate recordings at the reader's actual positions. A consumer can
+    /// mark a gap if the reader already passed a newly selected group's floor.
+    ///
+    /// # Errors
+    /// Fails if the consumer cannot commit the starting boundary.
+    async fn started_at(&self, _checkpoint: &ReaderCheckpoint) -> Result<(), Error> {
+        self.started().await
+    }
 
     /// Commit one batch before the reader saves its Telegram checkpoint. Repeated
     /// delivery is possible after recovery. `recovering` denotes startup catch-up.
@@ -188,6 +219,21 @@ pub trait UpdateObserver: Send + Sync {
         chats: &[tl::enums::Chat],
         recovering: bool,
     ) -> Result<(), Error>;
+
+    /// Observe an ordered batch with the source position of any difference.
+    ///
+    /// # Errors
+    /// Fails if the selected changes cannot be committed.
+    async fn observe_from(
+        &self,
+        updates: &[(tl::enums::Update, UpdatePosition)],
+        users: &[tl::enums::User],
+        chats: &[tl::enums::Chat],
+        recovering: bool,
+        _start: Option<DifferenceStart>,
+    ) -> Result<(), Error> {
+        self.observe(updates, users, chats, recovering).await
+    }
 
     /// Mark uncertainty for the affected channel or for the entire account.
     ///

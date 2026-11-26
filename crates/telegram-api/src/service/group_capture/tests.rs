@@ -2,6 +2,8 @@ use super::*;
 use crate::service::group_journal::{PageResult, Retention};
 use telegram_core::test_helpers::{raw_tl_message, raw_tl_message_grouped, raw_tl_user};
 
+const FIRST: RecordingStart = RecordingStart { epoch: 1, pts: 0 };
+const RESUMED: RecordingStart = RecordingStart { epoch: 3, pts: 2 };
 const CHAT: GroupRef = GroupRef::Chat(42);
 const SUPERGROUP: GroupRef = GroupRef::Supergroup(42);
 const GENERATION: &str = "test-generation";
@@ -103,7 +105,7 @@ async fn fixture() -> (tempfile::TempDir, Arc<GroupJournal>, Capture) {
     let capture = Capture::new(
         Arc::clone(&journal),
         GENERATION.to_owned(),
-        [CHAT, SUPERGROUP].into(),
+        [(CHAT, FIRST), (SUPERGROUP, FIRST)].into(),
         [CHAT, SUPERGROUP].into(),
         Arc::new(Notify::new()),
         Arc::new(AtomicBool::new(false)),
@@ -291,7 +293,7 @@ async fn new_stream_skips_startup_history_and_replacement_preserves_failure_mark
     let older = [frame(update(
         message(CHAT, 10, "historical"),
         CHAT,
-        1,
+        0,
         false,
     ))];
     capture
@@ -313,7 +315,7 @@ async fn new_stream_skips_startup_history_and_replacement_preserves_failure_mark
     let replacement = Capture::new(
         Arc::clone(&journal),
         GENERATION.to_owned(),
-        [CHAT].into(),
+        [(CHAT, FIRST)].into(),
         [CHAT].into(),
         Arc::new(Notify::new()),
         Arc::clone(&pending),
@@ -511,7 +513,13 @@ async fn synthetic_edited_snapshot_does_not_invent_original_text() {
     ];
     for _ in 0..2 {
         capture
-            .observe(&recovered, &[], &[], false)
+            .observe_from(
+                &recovered,
+                &[],
+                &[],
+                false,
+                Some(DifferenceStart::Common(1)),
+            )
             .await
             .expect("journal replay without copying the edited snapshot into an add");
     }
@@ -528,4 +536,239 @@ async fn synthetic_edited_snapshot_does_not_invent_original_text() {
         matches!(&entries[2].change, Change::Edited { text, .. } if text == "snapshot of a missing original")
     );
     assert!(matches!(&entries[3].change, Change::Deleted { message_id, .. } if message_id == "22"));
+}
+
+#[tokio::test]
+async fn stopping_one_group_preserves_other_capture_and_restart_skips_the_disabled_interval() {
+    let (_root, journal, capture) = fixture().await;
+    let observe = async |capture: &Capture, group, id, text, recovering| {
+        capture
+            .observe(
+                &[frame(update(message(group, id, text), group, id, false))],
+                &[],
+                &[],
+                recovering,
+            )
+            .await
+            .expect("observe message");
+    };
+    observe(&capture, CHAT, 1, "before stop", false).await;
+    capture
+        .replace_selection([(SUPERGROUP, FIRST)].into(), HashSet::new(), None, async {
+            Ok(())
+        })
+        .await
+        .expect("stop the basic group");
+    observe(&capture, CHAT, 2, "while disabled", false).await;
+    observe(&capture, SUPERGROUP, 2, "continues", false).await;
+    assert_eq!(page(&journal, CHAT).await.entries.len(), 1);
+    assert_eq!(page(&journal, SUPERGROUP).await.entries.len(), 1);
+
+    capture
+        .replace_selection(
+            [(CHAT, RESUMED), (SUPERGROUP, FIRST)].into(),
+            [CHAT].into(),
+            None,
+            async { Ok(()) },
+        )
+        .await
+        .expect("opt back in");
+    capture
+        .started()
+        .await
+        .expect("record new consent boundary");
+    // A crash with stale Telegram positions must still suppress old differences.
+    let restart = || {
+        Capture::new(
+            Arc::clone(&journal),
+            GENERATION.into(),
+            [(CHAT, RESUMED)].into(),
+            [CHAT].into(),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+    };
+    let first = restart();
+    first.started().await.unwrap();
+    observe(&first, CHAT, 2, "while disabled", true).await;
+    observe(&first, CHAT, 3, "live after resume", false).await;
+    let second = restart();
+    second.started().await.unwrap();
+    observe(&second, CHAT, 2, "while disabled", true).await;
+    observe(&second, CHAT, 4, "new live checkpoint", false).await;
+    let third = restart();
+    third.started().await.unwrap();
+    observe(&third, CHAT, 5, "during continuous recording", true).await;
+    let texts: Vec<_> = page(&journal, CHAT)
+        .await
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry.change {
+            Change::Added { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "before stop",
+            "live after resume",
+            "new live checkpoint",
+            "during continuous recording"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn resumed_supergroup_rejects_delayed_differences_from_before_consent() {
+    let (_root, journal, capture) = fixture().await;
+    capture
+        .replace_selection([(CHAT, FIRST)].into(), HashSet::new(), None, async {
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let current = RecordingStart { epoch: 3, pts: 100 };
+    capture
+        .replace_selection(
+            [(CHAT, FIRST), (SUPERGROUP, current)].into(),
+            [SUPERGROUP].into(),
+            None,
+            async { Ok(()) },
+        )
+        .await
+        .unwrap();
+    capture.started().await.unwrap();
+    capture
+        .observe(
+            &[frame(update(
+                message(CHAT, 1, "unrelated live event"),
+                CHAT,
+                20,
+                false,
+            ))],
+            &[],
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+
+    let observe = async |pts, id, start| {
+        capture
+            .observe_from(
+                &[frame(update(
+                    message(SUPERGROUP, id, "snapshot"),
+                    SUPERGROUP,
+                    pts,
+                    false,
+                ))],
+                &[],
+                &[],
+                false,
+                Some(start),
+            )
+            .await
+            .unwrap();
+    };
+    let old = DifferenceStart::Channel { id: 42, pts: 40 };
+    observe(70, 2, old).await;
+    observe(0, 3, old).await;
+    observe(0, 4, DifferenceStart::Common(150)).await;
+    observe(0, 5, DifferenceStart::Channel { id: 7, pts: 130 }).await;
+    observe(101, 6, old).await;
+    observe(0, 7, DifferenceStart::Channel { id: 42, pts: 100 }).await;
+    let ids: Vec<_> = page(&journal, SUPERGROUP)
+        .await
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry.change {
+            Change::Added { message_id, .. } => Some(message_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["6", "7"]);
+}
+
+#[tokio::test]
+async fn membership_loss_before_reader_reconfiguration_cancels_a_queued_activation() {
+    let (_root, journal, capture) = fixture().await;
+    capture
+        .replace_selection([(CHAT, FIRST)].into(), HashSet::new(), None, async {
+            Ok(())
+        })
+        .await
+        .unwrap();
+    capture
+        .replace_selection(
+            [(CHAT, FIRST), (SUPERGROUP, RESUMED)].into(),
+            [SUPERGROUP].into(),
+            None,
+            async { Ok(()) },
+        )
+        .await
+        .unwrap();
+    capture.membership_lost(42).await.unwrap();
+    capture.started().await.unwrap();
+    capture
+        .observe(
+            &[frame(update(
+                message(SUPERGROUP, 7, "after leaving"),
+                SUPERGROUP,
+                40,
+                false,
+            ))],
+            &[],
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(page(&journal, SUPERGROUP).await.entries.is_empty());
+}
+
+#[tokio::test]
+async fn opt_in_uses_the_sampled_head_and_reports_coverage_already_passed_by_the_reader() {
+    let (_root, journal, _) = fixture().await;
+    let channel = GroupRef::Supergroup(73);
+    let capture = Capture::new(
+        journal.clone(),
+        GENERATION.into(),
+        [(channel, RecordingStart { epoch: 1, pts: 100 })].into(),
+        [channel].into(),
+        Arc::new(Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let starts = capture.channel_updates().unwrap();
+    assert_eq!(
+        starts.borrow().as_deref().unwrap(),
+        &[ChannelCheckpoint { id: 73, pts: 100 }]
+    );
+    capture
+        .started_at(&ReaderCheckpoint {
+            channels: vec![ChannelCheckpoint { id: 73, pts: 105 }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(page(&journal, channel).await.entries.as_slice(), [entry]
+        if matches!(entry.change, Change::Gap {reason: GapReason::UpstreamDisconnect}))
+    );
+}
+
+#[tokio::test]
+async fn newer_membership_loss_invalidates_in_flight_consent_probes_before_commit() {
+    let (_root, _journal, capture) = fixture().await;
+    let before = capture.membership_losses().await;
+    capture.membership_lost(73).await.unwrap();
+    let result = capture
+        .replace_selection(
+            [(GroupRef::Supergroup(73), FIRST)].into(),
+            [GroupRef::Supergroup(73)].into(),
+            Some(before),
+            async { panic!("stale evidence cannot persist consent") },
+        )
+        .await;
+    assert!(matches!(result, Err(StorageError::Conflict)));
 }

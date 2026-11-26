@@ -1,12 +1,11 @@
 use super::*;
 use crate::contracts::groups::{Change, Page};
 use crate::contracts::{GrantUpdate, ReadGrant};
-use crate::identity_http::Fixture as Issuer;
+use crate::identity_http::{Fixture as Issuer, browser_config};
 use crate::service::accounts::Hosted;
 use crate::service::group_journal::PendingChange;
-use crate::service::{AccountGeneration, BrowserConfig, build_router};
+use crate::service::{AccountGeneration, build_router};
 use grammers_client::tl;
-use secrecy::SecretString;
 use serde_json::{Value, json};
 use telegram_core::operations::{AccountLimits, AccountOperations};
 use telegram_core::rate_limiter::RateLimiter;
@@ -14,18 +13,17 @@ use telegram_core::streams::test_support;
 use telegram_core::telegram::client::metadata_fixture::MetadataFixture;
 use telegram_core::telegram::client::stalled_client;
 use telegram_core::test_helpers::raw_tl_channel;
-use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
-    let issuer = Issuer::start().await;
+    let mut issuer = Issuer::start().await;
     let verifier = issuer.read_verifier();
     let issuer_url = verifier.issuer().to_owned();
     let root = tempfile::tempdir().expect("temporary hosted root");
     let config = serde_json::from_value(json!({
         "data_root":root.path(), "telegram":{"api_id":1,"api_hash":"fixture"},
-        "registered_clients":["read-client"],
-        "eligible_groups":["chat:42","supergroup:42"],
+        "registered_clients":["read-client","browser-client"],
+        "eligible_groups":["chat:42","chat:43","supergroup:42"],
         "rate_limiting":{"max_tokens":40,"refill_rate":0.001}
     }))
     .expect("hosted config");
@@ -34,7 +32,7 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         .unwrap_or_else(|_| panic!("hosted root"));
     let generation = hosted
         .store
-        .start(verifier.issuer(), "reader")
+        .start(verifier.issuer(), "same-user")
         .await
         .expect("account");
     hosted.store.activate(&generation, 1).await.expect("link");
@@ -104,40 +102,100 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
             .await
             .expect("capture edit");
     }
-    let app = build_router(
-        verifier,
-        BrowserConfig {
-            client_id: "browser".into(),
-            client_secret: SecretString::from("test-only-secret"),
-            callback_url: url::Url::parse("https://service.example/auth/callback")
-                .expect("callback"),
-        },
-        Some(Arc::clone(&hosted)),
-    )
-    .expect("routes");
-    let socket = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("local API listener");
-    let address = socket.local_addr().expect("listener address");
-    let stop = hosted.cancellation.clone();
-    let server = tokio::spawn(async move {
-        crate::service::serve(socket, app, Duration::from_secs(1), async move {
-            stop.cancelled().await
-        })
-        .await
-        .expect("server lifecycle");
-    });
+    let app = build_router(verifier, browser_config(), Some(Arc::clone(&hosted))).expect("routes");
+    let (base, session) = issuer.sign_in_to(app).await;
     let http = reqwest::Client::builder()
         .no_proxy()
         .build()
         .expect("HTTP client");
-    let token = issuer.read_token("reader", false);
+    let token = issuer.read_token("same-user", false);
     let request = |group: &str, query: &str| {
-        http.get(format!(
-            "http://{address}/v1/groups/{group}/changes?{query}"
-        ))
-        .bearer_auth(&token)
+        http.get(format!("{base}/v1/groups/{group}/changes?{query}"))
+            .bearer_auth(&token)
     };
+    let denied = request("chat:42", "start=earliest")
+        .send()
+        .await
+        .expect("legacy journal");
+    assert_eq!(
+        denied.status(),
+        StatusCode::NOT_FOUND,
+        "operator eligibility and grant alone do not authorize replay"
+    );
+    let url = format!("{base}/v1/account/recordings");
+    let bearer_owner = http
+        .get(&url)
+        .bearer_auth(&token)
+        .header(header::ORIGIN, "https://service.example")
+        .send()
+        .await
+        .expect("bearer at owner endpoint");
+    assert_eq!(bearer_owner.status(), StatusCode::FORBIDDEN);
+    let no_csrf = http
+        .put(&url)
+        .header(header::COOKIE, &session)
+        .header(header::ORIGIN, "https://service.example")
+        .json(&json!({"generation":generation.id(),"expected_revision":0,"group_refs":[]}))
+        .send()
+        .await
+        .expect("no CSRF");
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+    let csrf = http
+        .get(format!("{base}/v1/session"))
+        .header(header::COOKIE, &session)
+        .send()
+        .await
+        .expect("session")
+        .json::<crate::contracts::SessionInfo>()
+        .await
+        .expect("owner")
+        .csrf_token
+        .unwrap();
+    let snapshot = http
+        .get(&url)
+        .header(header::COOKIE, &session)
+        .header(header::ORIGIN, "https://service.example")
+        .send()
+        .await
+        .expect("get recordings")
+        .json::<Value>()
+        .await
+        .expect("recording snapshot");
+    assert_eq!(
+        snapshot,
+        json!({"generation":generation.id(), "revision":0, "group_refs":[]})
+    );
+    let put = |id: &str, revision: u64, groups: Value| {
+        http.put(&url)
+            .header(header::COOKIE, &session)
+            .header(header::ORIGIN, "https://service.example")
+            .header("x-csrf-token", &csrf)
+            .json(&json!({"generation":id,"expected_revision":revision,"group_refs":groups}))
+            .send()
+    };
+    for (groups, status) in [
+        (json!(["chat:0042"]), StatusCode::BAD_REQUEST),
+        (json!(vec!["chat:42"; 21]), StatusCode::BAD_REQUEST),
+        (json!(["supergroup:43"]), StatusCode::NOT_FOUND),
+        (json!(["chat:43"]), StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            put(generation.id(), 0, groups)
+                .await
+                .expect("rejected selection")
+                .status(),
+            status
+        );
+    }
+    let selected = put(generation.id(), 0, json!(["chat:42", "supergroup:42"]))
+        .await
+        .expect("select joined groups");
+    assert_eq!(selected.status(), StatusCode::OK);
+    assert_eq!(selected.json::<Value>().await.unwrap()["revision"], 1);
+    assert_eq!(
+        put(generation.id(), 0, json!([])).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
     let response = request("chat:42", "start=earliest&limit=1")
         .send()
         .await
@@ -220,6 +278,34 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
 
     let cursor = &published.entries[0].cursor;
     let before = limiter.available_tokens();
+    let stopped = tokio::spawn(request("chat:42", &format!("after={cursor}&wait_ms=15000")).send());
+    wait_for_membership(&limiter, before).await;
+    let stopped_settings = put(generation.id(), 1, json!(["supergroup:42"]))
+        .await
+        .expect("stop one group");
+    assert_eq!(stopped_settings.status(), StatusCode::OK);
+    let response = tokio::time::timeout(Duration::from_secs(2), stopped)
+        .await
+        .expect("recording stop woke pending request")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        request("supergroup:42", "start=earliest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        put(generation.id(), 2, json!(["chat:42", "supergroup:42"]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let before = limiter.available_tokens();
     let pending = tokio::spawn(request("chat:42", &format!("after={cursor}&wait_ms=15000")).send());
     wait_for_membership(&limiter, before).await;
     {
@@ -241,7 +327,7 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
     assert_eq!(error, json!({"error":{"code":"unavailable_resource"}}));
     let retired = hosted
         .store
-        .retire(&issuer_url, "reader", 1)
+        .retire(&issuer_url, "same-user", 1)
         .await
         .expect("unlink")
         .expect("retired account");
@@ -252,7 +338,7 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         .expect("purge retired stream");
     let replacement = hosted
         .store
-        .start(&issuer_url, "reader")
+        .start(&issuer_url, "same-user")
         .await
         .expect("relink");
     hosted
@@ -275,6 +361,25 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         .enable(replacement.id(), "chat:42")
         .await
         .expect("replacement stream");
+    assert_eq!(
+        put(generation.id(), 0, json!([])).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        request("chat:42", "start=earliest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        put(replacement.id(), 0, json!(["chat:42"]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
     let expired = request("chat:42", &format!("after={cursor}"))
         .send()
         .await
@@ -286,7 +391,6 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
     assert_ne!(expired["stream_id"], basic.stream_id);
 
     hosted.cancellation.cancel();
-    server.await.expect("server stopped");
 }
 
 async fn wait_for_membership(limiter: &RateLimiter, before: f64) {

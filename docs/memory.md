@@ -14,8 +14,9 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
   [Operator guide](hosted-services.md) · [Acceptance evidence](validation/2026-11-20-workspace-services.md)
 
 - **Replayable group changes arrived in 0.28.0.** The hosted API uses a private
-  per-group journal and persists Telegram checkpoints after journal writes. Enable capture
-  through deployment eligibility and grant each client explicit group access. The
+  per-group journal and persists Telegram checkpoints after journal writes. The account
+  owner explicitly selects groups for capture per link and grants each client group access
+  separately. A configured deployment allowlist limits those choices. The
   [operator guide](hosted-services.md#read-and-replay-group-changes) covers cursor recovery
   and retention. The completed design and plan are archived in Git at `89e8575`.
 

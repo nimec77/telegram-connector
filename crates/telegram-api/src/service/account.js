@@ -5,10 +5,13 @@
   const write = (id, value) => { el(id).textContent = value; };
   const reader = createAccountReader(api);
   const pageSize = 100;
+  const maxRecordedGroups = 20;
   let session, expiryTimer, sessionEpoch = 0;
   let linked = false, linkStep = 'phone', challenge, linkBusy = false;
-  let accountGeneration, accountState, returnCheck, loadedGrant, draft, grantRequest;
-  let joinedRequest, joinedOffset = 0, joinedPage;
+  let accountGeneration, accountState, accountCheck, returnCheck, loadedGrant, draft, grantRequest;
+  const known = { channels: new Map(), groups: new Map() };
+  const channelPage = { kind: 'channels' }, groupPage = { kind: 'groups' }, recordPage = { kind: 'groups' };
+  let directoryPage = channelPage, directorySequence = 0, recording, recordRequest;
   let activeSection = 'settings';
 
   function message(error) {
@@ -62,20 +65,33 @@
     el('access').value = 'none';
     el('send').checked = false;
     for (const id of ['group-input', 'channel-input']) el(id).value = '';
-    for (const id of ['pick', 'chips', 'channel-chips']) el(id).replaceChildren();
-    for (const id of ['client-label','read-value','group-value','send-value','saved','problem','client-error']) write(id, '');
+    for (const id of ['pick', 'group-pick', 'chips', 'channel-chips', 'channel-pager', 'group-pager']) el(id).replaceChildren();
+    for (const id of ['client-label','read-value','group-value','send-value','saved','problem','client-error','channel-status','group-status']) write(id, '');
     grantView('client');
   }
 
+  function resetPage(page) {
+    Object.assign(page, { request: undefined, rows: [], offset: 0, total: undefined, error: '' });
+  }
+
   function clearDirectory() {
-    joinedRequest = joinedPage = undefined;
-    joinedOffset = 0;
-    el('joined').replaceChildren();
-    for (const id of ['previous-channels','next-channels']) show(id, false);
-    el('list-channels').disabled = false;
-    write('channel-count', 'Channels not loaded');
-    write('refresh-label', 'Load channels');
-    write('directory-error', '');
+    for (const page of [channelPage, groupPage, recordPage]) resetPage(page);
+    known.channels.clear();
+    known.groups.clear();
+    directoryPage = channelPage;
+    renderDirectory();
+  }
+
+  function clearRecording() {
+    recordRequest = recording = undefined;
+    resetPage(recordPage);
+    el('record-form').inert = false;
+    el('load-recording').disabled = false;
+    el('record-save').disabled = true;
+    show('record-form', false);
+    show('load-recording', true);
+    for (const id of ['record-chips','record-pick','record-pager']) el(id).replaceChildren();
+    for (const id of ['record-status','record-error','record-page-status']) write(id, '');
   }
 
   function closeConnection() {
@@ -85,12 +101,13 @@
 
   function clearAccount() {
     linked = linkBusy = false;
-    accountGeneration = accountState = returnCheck = undefined;
+    accountGeneration = accountState = accountCheck = returnCheck = undefined;
     challenge = undefined;
     linkStep = 'phone';
     el('secret').value = el('client').value = '';
     el('link-next').disabled = el('restart').disabled = el('unlink').disabled = false;
     clearGrant();
+    clearRecording();
     clearDirectory();
     reader.reset();
     activeSection = 'settings';
@@ -336,14 +353,12 @@
 
   function renderSummary() {
     const { client, snapshot } = loadedGrant;
-    const names = new Map(joinedPage?.channels.map(row => [row.channel_id, row.name]));
     const ids = snapshot.read.channel_ids ?? [];
     const refs = snapshot.group_refs ?? [];
     write('client-label', client);
     write('read-value', snapshot.read.kind === 'all_joined' ? 'All eligible joined channels'
-      : snapshot.read.kind === 'channels' && ids.length ? ids.map(id => names.get(id) || id).join(', ') : 'No channels');
-    write('group-value', refs.length === 1 ? (refs[0].startsWith('chat:') ? '1 basic group' : '1 supergroup')
-      : refs.length ? refs.length + ' groups' : 'No groups');
+      : snapshot.read.kind === 'channels' && ids.length ? ids.map(id => known.channels.get(id)?.name || id).join(', ') : 'No channels');
+    write('group-value', refs.length ? refs.map(ref => known.groups.get(ref)?.name || ref).join(', ') : 'No groups');
     write('send-value', snapshot.send_enabled ? 'Allowed' : 'Off');
     grantView('summary');
   }
@@ -368,8 +383,9 @@
       const snapshot = await api('/v1/account/grants/' + encodeURIComponent(client));
       if (request !== grantRequest) return;
       if (accountGeneration && accountGeneration !== snapshot.generation) {
+        clearRecording();
         clearDirectory();
-        switchSection('settings');
+        reader.reset();
       }
       accountGeneration = snapshot.generation;
       loadedGrant = { client, snapshot };
@@ -396,43 +412,29 @@
     write('problem', '');
   }
 
+  function chips(target, kind, values, onRemove, focusId) {
+    const buttons = Array.from(values, value => {
+      const peer = known[kind].get(value);
+      const label = peer?.name ? peer.name + ' (' + value + ')' : value;
+      const chip = node('button', '', label + (peer?.eligible === false ? ' · Operator excluded' : '') + ' ×');
+      chip.type = 'button';
+      chip.setAttribute('aria-label', 'Remove ' + label);
+      chip.onclick = () => {
+        values.delete(value);
+        onRemove();
+        (el(target).children[0] || el(focusId)).focus();
+      };
+      return chip;
+    });
+    el(target).replaceChildren(...buttons);
+  }
+
   function renderSelection() {
     if (!draft) return;
-    for (const [target, values, inputId] of [
-      ['channel-chips', draft.channels, 'channel-input'], ['chips', draft.groups, 'group-input'],
-    ]) {
-      const chips = Array.from(values, value => {
-        const chip = node('button', '', value + ' ×');
-        chip.type = 'button';
-        chip.setAttribute('aria-label', 'Remove ' + value);
-        chip.onclick = () => {
-          values.delete(value);
-          renderSelection();
-          el(inputId).focus();
-        };
-        return chip;
-      });
-      el(target).replaceChildren(...chips);
-    }
-    const choices = (joinedPage?.channels ?? []).map(channel => {
-      const label = node('label', 'check', '');
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      checkbox.value = channel.channel_id;
-      checkbox.checked = draft.channels.has(channel.channel_id);
-      checkbox.onchange = () => {
-        if (checkbox.checked) draft.channels.add(channel.channel_id);
-        else draft.channels.delete(channel.channel_id);
-        renderSelection();
-        // The row was replaced. Keep keyboard focus on the same channel.
-        for (const row of el('pick').children) {
-          if (row.children[0].value === channel.channel_id) row.children[0].focus();
-        }
-      };
-      label.append(checkbox, node('span', '', channel.name), node('code', '', channel.channel_id));
-      return label;
-    });
-    el('pick').replaceChildren(...choices);
+    chips('channel-chips', 'channels', draft.channels, renderSelection, 'access');
+    chips('chips', 'groups', draft.groups, renderSelection, 'access');
+    renderPage(channelPage, 'pick', 'channel-pager', 'channel-status', draft.channels, renderSelection);
+    renderPage(groupPage, 'group-pick', 'group-pager', 'group-status', draft.groups, renderSelection);
     updateEditor();
   }
 
@@ -467,6 +469,11 @@
       ? ref && Number(ref[2]) <= (ref[1] === 'chat' ? 999_999_999_999 : 997_852_516_352)
       : /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9_223_372_036_854_775_807n;
     const values = group ? draft.groups : draft.channels;
+    if (known[group ? 'groups' : 'channels'].get(value)?.eligible === false) {
+      write('problem', 'The service operator excludes this conversation.');
+      field.focus();
+      return false;
+    }
     if (!valid || values.has(value)) {
       write('problem', values.has(value) ? 'This item is already selected.'
         : group ? 'Enter a group reference such as chat:42 or supergroup:73.' : 'Enter a positive Telegram channel ID.');
@@ -510,77 +517,240 @@
     try {
       const updated = await api('/v1/account/grants/' + encodeURIComponent(client), 'PUT', body);
       if (loadedGrant !== current) return;
-      switchSection('settings');
       current.snapshot = updated;
       draft = undefined;
       renderSummary();
       write('saved', 'Permissions saved');
-      el('edit').focus();
+      if (activeSection === 'settings') el('edit').focus();
+      else if (client === session.client_id) reader.open();
     } catch (error) {
       if (loadedGrant !== current) return;
-      switchSection('settings');
+      if (activeSection === 'messages' && client === session.client_id) reader.open();
       clearGrant();
-      if ([403, 404, 409].includes(error.status)) clearDirectory();
+      const reason = error.status === 404 ? 'A selected channel, group or client is unavailable.' : message(error);
       write('client-error', error.status === 409
         ? 'The account or permissions changed. Load the latest settings and review them before saving.'
-        : message(error) + ' Load the current permissions before saving again.');
-      el('client').focus();
+        : reason + ' Load the current permissions before saving again.');
+      if (activeSection === 'settings') el('client').focus();
+      await reconcileWriteError(error);
     } finally {
       if (loadedGrant === current) el('grant').inert = false;
     }
   };
 
-  async function loadJoined(offset) {
-    if (!linked) return;
-    const request = joinedRequest = Symbol();
-    const buttons = ['list-channels','previous-channels','next-channels'].map(el);
-    for (const button of buttons) button.disabled = true;
-    write('directory-error', '');
-    write('channel-count', 'Loading channels…');
-    try {
-      const data = await api('/v1/account/channels?offset=' + offset + '&limit=' + pageSize);
-      if (request !== joinedRequest) return;
-      joinedPage = data;
-      joinedOffset = offset;
-      const rows = data.channels.map(channel => {
+  function renderPage(page, listId, pagerId, statusId, values, change, limit = Infinity) {
+    const { kind, offset, rows, total, request, error } = page;
+    const items = rows.map(ref => {
+      const peer = known[kind].get(ref);
+      const details = node('span', '', '');
+      details.append(node('span', '', peer.name || ref),
+        node('small', '', ref + (peer.eligible ? '' : ' · Excluded by the service operator')));
+      if (!values) {
         const row = node('div', 'channel', '');
-        const monogram = node('span', 'monogram', Array.from(channel.name)[0]?.toUpperCase() || '#');
-        monogram.setAttribute('aria-hidden', 'true');
-        const detail = document.createElement('div');
-        detail.append(node('strong', '', channel.name), node('code', '', channel.channel_id));
-        row.append(monogram, detail);
+        const mark = node('span', 'monogram', Array.from(peer.name || '#')[0].toUpperCase());
+        mark.setAttribute('aria-hidden', 'true');
+        row.append(mark, details);
         return row;
-      });
-      el('joined').replaceChildren(...rows);
-      write('refresh-label', 'Refresh');
-      show('previous-channels', offset > 0);
-      show('next-channels', offset + pageSize < data.total);
-      if (draft) renderSelection();
-      else if (loadedGrant) renderSummary();
-    } catch (error) {
-      if (request !== joinedRequest) return;
-      if (error.status === 403 || error.status === 404) {
-        const epoch = sessionEpoch;
-        clearAccount();
-        header('Checking connection', 'Checking the current account…');
-        try {
-          displayAccount(await api('/v1/account'));
-        } catch (statusError) {
-          if (epoch === sessionEpoch) connectionFailure(statusError);
-        }
       }
-      if (linked) write('directory-error', message(error));
+      const row = node('label', 'check', '');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = ref;
+      box.checked = values.has(ref);
+      box.disabled = !peer.eligible || Boolean(request) || (!box.checked && values.size >= limit);
+      box.onchange = () => {
+        if (box.disabled) return;
+        if (box.checked) values.add(ref);
+        else values.delete(ref);
+        change();
+        for (const item of el(listId).children) {
+          if (item.children[0].value === ref) item.children[0].focus();
+        }
+      };
+      row.append(box, details);
+      return row;
+    });
+    el(listId).replaceChildren(...items);
+    const buttons = [];
+    function button(title, nextOffset) {
+      const action = node('button', '', title);
+      action.type = 'button';
+      action.disabled = Boolean(request);
+      action.onclick = () => loadPage(page, nextOffset, pagerId);
+      buttons.push(action);
+    }
+    button(total === undefined ? 'Browse ' + kind : 'Refresh', 0);
+    if (offset > 0) button('Previous', Math.max(0, offset - pageSize));
+    if (offset + pageSize < total) button('Next', offset + pageSize);
+    el(pagerId).replaceChildren(...buttons);
+    const count = total + ' joined ' + (total === 1 ? kind.slice(0, -1) : kind);
+    const range = rows.length ? (rows.length === total ? count : (offset + 1) + '–' + (offset + rows.length) + ' of ' + count)
+      : total ? 'This page is empty. Refresh to start again.' : 'No joined ' + kind + '.';
+    write(statusId, request ? 'Loading ' + kind + '…' : error || (total === undefined ? '' : range));
+  }
+
+  function renderDirectory() {
+    for (const kind of ['channels', 'groups']) {
+      el('dir-' + kind).setAttribute('aria-pressed', String(directoryPage.kind === kind));
+    }
+    renderPage(directoryPage, 'joined', 'dir-pager', 'dir-status');
+  }
+
+  function renderRecording() {
+    if (!recording) return;
+    const { groups, snapshot, saving } = recording;
+    chips('record-chips', 'groups', groups, renderRecording, 'record-cancel');
+    renderPage(recordPage, 'record-pick', 'record-pager', 'record-page-status', groups, renderRecording, maxRecordedGroups);
+    el('record-save').disabled = saving || (groups.size === snapshot.group_refs.length
+      && snapshot.group_refs.every(ref => groups.has(ref)));
+    write('record-status', groups.size + ' of ' + maxRecordedGroups + ' groups selected for recording.');
+  }
+
+  function renderPages() {
+    renderDirectory();
+    if (draft) renderSelection();
+    else if (loadedGrant) renderSummary();
+    renderRecording();
+  }
+
+  async function recheckAccount(keepEdits = false) {
+    if (keepEdits) {
+      clearDirectory();
+      renderPages();
+    } else {
+      clearAccount();
+      header('Checking connection', 'Checking the current account…');
+    }
+    const request = accountCheck = Symbol();
+    try {
+      const current = await api('/v1/account');
+      if (accountCheck !== request) return;
+      if (!keepEdits || current.generation !== accountGeneration || current.state !== accountState) displayAccount(current);
+    } catch (error) {
+      if (accountCheck === request) connectionFailure(error);
+    }
+  }
+
+  function reconcileWriteError(error) {
+    if ([403, 404, 409].includes(error.status)) return recheckAccount(true);
+  }
+
+  async function loadPage(page, offset, pagerId) {
+    if (!linked || activeSection !== 'settings') return;
+    const request = page.request = ++directorySequence;
+    const { kind } = page;
+    page.error = '';
+    const pager = el(pagerId);
+    if (pager.contains(document.activeElement)) {
+      // Keep focus on a stable element while its buttons are replaced.
+      pager.tabIndex = -1;
+      pager.focus();
+    }
+    renderPages();
+    try {
+      const data = await api('/v1/account/' + kind + '?offset=' + offset + '&limit=' + pageSize);
+      if (request !== page.request) return;
+      if (data.generation !== accountGeneration) { await recheckAccount(); return; }
+      const rows = data[kind];
+      // A changed count invalidates page boundaries. Keep explicit selections, restart browsing.
+      if (offset > 0 && page.total !== data.total) {
+        Object.assign(page, { rows: [], offset: 0, total: undefined });
+        page.error = 'The directory changed. Browse ' + kind + ' again.';
+        return;
+      }
+      const refs = rows.map(peer => {
+        const ref = peer.channel_id ?? peer.group_ref;
+        if ((known[kind].get(ref)?.sequence ?? 0) < request) {
+          known[kind].set(ref, { ...peer, sequence: request });
+        }
+        return ref;
+      });
+      Object.assign(page, { rows: refs, offset, total: data.total });
+    } catch (error) {
+      if (request !== page.request) return;
+      if ([403, 404, 409].includes(error.status)) { await recheckAccount(); return; }
+      page.error = message(error);
     } finally {
-      if (request === joinedRequest) {
-        write('channel-count', joinedPage ? joinedPage.total + ' joined channel' + (joinedPage.total === 1 ? '' : 's') : 'Channels not loaded');
-        for (const button of buttons) button.disabled = false;
+      if (request === page.request) {
+        page.request = undefined;
+        renderPages();
+        if (document.activeElement === pager && activeSection === 'settings') pager.children[0]?.focus();
       }
     }
   }
 
-  el('list-channels').onclick = () => loadJoined(0);
-  el('next-channels').onclick = () => loadJoined(joinedOffset + pageSize);
-  el('previous-channels').onclick = () => loadJoined(Math.max(0, joinedOffset - pageSize));
+  for (const page of [channelPage, groupPage]) {
+    el('dir-' + page.kind).onclick = () => {
+      directoryPage = page;
+      renderDirectory();
+      if (!page.request && page.total === undefined) loadPage(page, 0, 'dir-pager');
+    };
+  }
+
+  el('load-recording').onclick = async () => {
+    if (!linked || activeSection !== 'settings' || recordRequest) return;
+    clearRecording();
+    const wasFocused = document.activeElement === el('load-recording');
+    const request = recordRequest = Symbol();
+    el('load-recording').disabled = true;
+    write('record-status', 'Loading recording choices…');
+    try {
+      const snapshot = await api('/v1/account/recordings');
+      if (recordRequest !== request) return;
+      if (snapshot.generation !== accountGeneration) { await recheckAccount(); return; }
+      if (!Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0 || !Array.isArray(snapshot.group_refs)) {
+        throw new Error('Invalid recording snapshot');
+      }
+      recording = { groups: new Set(snapshot.group_refs), snapshot, saving: false };
+      show('load-recording', false);
+      show('record-form', true);
+      renderRecording();
+      if (wasFocused && activeSection === 'settings'
+          && (document.activeElement === document.body || document.activeElement === el('load-recording'))) {
+        el('record-form').focus();
+      }
+      await loadPage(recordPage, 0, 'record-pager');
+    } catch (error) {
+      if (recordRequest !== request) return;
+      if ([403, 404, 409].includes(error.status)) { await recheckAccount(); return; }
+      clearRecording();
+      write('record-error', message(error));
+    } finally {
+      if (recordRequest === request) {
+        recordRequest = undefined;
+        el('load-recording').disabled = false;
+      }
+    }
+  };
+
+  el('record-cancel').onclick = () => {
+    clearRecording();
+    el('load-recording').focus();
+  };
+
+  el('record-form').onsubmit = async event => {
+    event.preventDefault();
+    if (!recording || recording.saving || el('record-save').disabled || activeSection !== 'settings') return;
+    const current = recording;
+    const { snapshot, groups } = recording;
+    if (snapshot.generation !== accountGeneration) { await recheckAccount(); return; }
+    recording.saving = el('record-form').inert = el('record-save').disabled = true;
+    try {
+      await api('/v1/account/recordings', 'PUT', { generation: snapshot.generation,
+        expected_revision: snapshot.revision, group_refs: [...groups] });
+      if (current !== recording) return;
+      clearRecording();
+      write('record-status', 'Recording choices saved.');
+    } catch (error) {
+      if (current !== recording) return;
+      clearRecording();
+      const reason = error.status === 404 ? 'A selected group is no longer joined or permitted.' : message(error);
+      write('record-error', reason + ' Load the current recording choices before saving again.');
+      await reconcileWriteError(error);
+    }
+    if (linked && activeSection === 'settings') el('load-recording').focus();
+  };
+
   document.addEventListener('visibilitychange', checkOnReturn);
   window.addEventListener('pagehide', clearSession);
   window.addEventListener('pageshow', event => { if (event.persisted) bootstrap(); });

@@ -1,7 +1,7 @@
 //! Convert account-ordered Telegram updates to durable changes for enabled groups.
 
 use super::group_journal::{GroupJournal, PendingChange};
-use super::storage::StorageError;
+use super::storage::{RecordingStart, StorageError};
 use crate::contracts::groups::{Author, AuthorKind, Change, GapReason, GroupRef, ReplyKind};
 use grammers_client::tl;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use telegram_core::UtcTimestamp;
 use telegram_core::error::Error;
-use telegram_core::streams::{UpdateObserver, UpdatePosition};
-use tokio::sync::{Mutex, Notify};
+use telegram_core::streams::{
+    ChannelCheckpoint, DifferenceStart, ReaderCheckpoint, UpdateObserver, UpdatePosition,
+};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio::time::Instant;
 
 const MAX_EXCLUDED_MESSAGES: usize = 4096;
@@ -21,9 +23,7 @@ const MEMBERSHIP_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) struct Capture {
     journal: Arc<GroupJournal>,
     generation: String,
-    configured: HashSet<GroupRef>,
-    initially_joined: HashSet<GroupRef>,
-    channels: Vec<i64>,
+    channels: watch::Sender<Option<Vec<ChannelCheckpoint>>>,
     state: Mutex<CaptureState>,
     monitoring: AtomicBool,
     changed: Arc<Notify>,
@@ -31,12 +31,14 @@ pub(super) struct Capture {
 }
 
 struct CaptureState {
-    // Fresh streams skip the account checkpoint's startup catch-up.
-    active: HashMap<GroupRef, bool>,
+    selected: HashMap<GroupRef, RecordingStart>,
+    initially_joined: HashSet<GroupRef>,
+    active: HashSet<GroupRef>,
     gaps_before_rejoin: HashSet<GroupRef>,
     pending_suspensions: HashMap<GroupRef, GapReason>,
     excluded: ExcludedMessages,
     membership_epoch: u64,
+    membership_losses: u64,
     last_membership_probe: Instant,
 }
 
@@ -99,37 +101,78 @@ impl Capture {
     pub(super) fn new(
         journal: Arc<GroupJournal>,
         generation: String,
-        configured: HashSet<GroupRef>,
+        selected: HashMap<GroupRef, RecordingStart>,
         initially_joined: HashSet<GroupRef>,
         changed: Arc<Notify>,
         pending_journal_gap: Arc<AtomicBool>,
     ) -> Self {
-        let channels = configured
-            .iter()
-            .filter_map(|group| match group {
-                GroupRef::Supergroup(id) => Some(*id),
-                GroupRef::Chat(_) => None,
-            })
-            .collect();
+        let channels = watch::channel(channel_selection(&selected)).0;
         let monitoring = AtomicBool::new(!initially_joined.is_empty());
         Self {
             journal,
             generation,
-            configured,
-            initially_joined,
             channels,
             state: Mutex::new(CaptureState {
-                active: HashMap::new(),
+                selected,
+                initially_joined,
+                active: HashSet::new(),
                 gaps_before_rejoin: HashSet::new(),
                 pending_suspensions: HashMap::new(),
                 excluded: ExcludedMessages::default(),
                 membership_epoch: 0,
+                membership_losses: 0,
                 last_membership_probe: Instant::now(),
             }),
             monitoring,
             changed,
             pending_journal_gap,
         }
+    }
+
+    pub(super) async fn selected(&self) -> Vec<GroupRef> {
+        self.state.lock().await.selected.keys().copied().collect()
+    }
+
+    pub(super) async fn membership_losses(&self) -> u64 {
+        self.state.lock().await.membership_losses
+    }
+
+    /// Commit consent while excluding every observer callback. A removed group
+    /// cannot publish another change once the settings mutation returns.
+    pub(super) async fn replace_selection(
+        &self,
+        selected: HashMap<GroupRef, RecordingStart>,
+        joined: HashSet<GroupRef>,
+        validated_before: Option<u64>,
+        persist: impl Future<Output = Result<(), StorageError>>,
+    ) -> Result<(), StorageError> {
+        let mut state = self.state.lock().await;
+        if validated_before.is_some_and(|before| before != state.membership_losses) {
+            return Err(StorageError::Conflict);
+        }
+        persist.await?;
+        if state.selected == selected {
+            return Ok(());
+        }
+        state.active.retain(|group| selected.contains_key(group));
+        state
+            .gaps_before_rejoin
+            .retain(|group| selected.contains_key(group));
+        state
+            .pending_suspensions
+            .retain(|group, _| selected.contains_key(group));
+        state
+            .initially_joined
+            .retain(|group| selected.contains_key(group));
+        state.initially_joined.extend(joined);
+        state.membership_epoch = state.membership_epoch.wrapping_add(1);
+        self.monitoring.store(
+            !state.active.is_empty() || !state.initially_joined.is_empty(),
+            Ordering::Release,
+        );
+        self.channels.send_replace(channel_selection(&selected));
+        state.selected = selected;
+        Ok(())
     }
 
     pub(super) fn is_monitoring(&self) -> bool {
@@ -156,7 +199,8 @@ impl Capture {
         }
         let suspended: Vec<_> = state
             .active
-            .keys()
+            .iter()
+            .chain(&state.initially_joined)
             .filter(|group| !joined.contains(group))
             .copied()
             .collect();
@@ -164,8 +208,10 @@ impl Capture {
             self.suspend(&mut state, group);
         }
         self.flush_suspensions(&mut state).await?;
-        for &group in self.configured.intersection(&joined) {
-            self.activate(&mut state, group).await?;
+        for group in joined {
+            if state.selected.contains_key(&group) && !state.initially_joined.contains(&group) {
+                self.activate(&mut state, group).await?;
+            }
         }
         Ok(())
     }
@@ -205,7 +251,8 @@ impl Capture {
         let mut observations = HashMap::new();
         for chat in chats {
             if let Some((group, joined)) = membership(chat)
-                && self.configured.contains(&group)
+                && state.selected.contains_key(&group)
+                && !state.initially_joined.contains(&group)
             {
                 observations
                     .entry(group)
@@ -224,7 +271,7 @@ impl Capture {
     }
 
     async fn activate(&self, state: &mut CaptureState, group: GroupRef) -> Result<(), Error> {
-        if state.active.contains_key(&group) {
+        if state.active.contains(&group) {
             return Ok(());
         }
         let fresh = self.enable(group).await?;
@@ -232,18 +279,21 @@ impl Capture {
             self.gap(group, GapReason::UpstreamDisconnect).await?;
         }
         state.gaps_before_rejoin.remove(&group);
-        state.active.insert(group, true);
+        state.active.insert(group);
         state.membership_epoch = state.membership_epoch.wrapping_add(1);
         self.monitoring.store(true, Ordering::Release);
         Ok(())
     }
 
     fn suspend(&self, state: &mut CaptureState, group: GroupRef) {
-        if !self.configured.contains(&group) {
+        // A group can still be undergoing its first membership/PTS probes.
+        state.membership_losses = state.membership_losses.wrapping_add(1);
+        if !state.selected.contains_key(&group) {
             return;
         }
         state.membership_epoch = state.membership_epoch.wrapping_add(1);
-        if state.active.remove(&group).is_some() {
+        state.initially_joined.remove(&group);
+        if state.active.remove(&group) {
             state
                 .pending_suspensions
                 .insert(group, GapReason::UpstreamDisconnect);
@@ -274,13 +324,13 @@ impl Capture {
         namespace: MessageNamespace,
         ids: &[i32],
         pts: i32,
-        recovering: bool,
+        start: Option<DifferenceStart>,
     ) -> Result<(), Error> {
         let groups: Vec<_> = state
             .active
             .iter()
-            .filter(|(group, fresh)| {
-                !(recovering && **fresh)
+            .filter(|group| {
+                after_recording_start(**group, state.selected[group].pts, pts, start)
                     && match (namespace, group) {
                         (MessageNamespace::Common, GroupRef::Chat(_)) => true,
                         (MessageNamespace::Supergroup(id), GroupRef::Supergroup(group)) => {
@@ -289,7 +339,7 @@ impl Capture {
                         _ => false,
                     }
             })
-            .map(|(&group, _)| (group, group.to_string()))
+            .map(|&group| (group, group.to_string()))
             .collect();
         if groups.is_empty() {
             return Ok(());
@@ -363,16 +413,32 @@ impl Capture {
 
 #[async_trait::async_trait]
 impl UpdateObserver for Capture {
-    fn channels(&self) -> &[i64] {
-        &self.channels
+    fn channel_updates(&self) -> Option<watch::Receiver<Option<Vec<ChannelCheckpoint>>>> {
+        Some(self.channels.subscribe())
     }
 
     async fn started(&self) -> Result<(), Error> {
+        self.started_at(&ReaderCheckpoint::default()).await
+    }
+
+    async fn started_at(&self, checkpoint: &ReaderCheckpoint) -> Result<(), Error> {
         let mut state = self.state.lock().await;
         let journal_failed = self.pending_journal_gap.load(Ordering::Acquire);
-        for &group in &self.initially_joined {
+        let joined: Vec<_> = state.initially_joined.iter().copied().collect();
+        for group in joined {
             let fresh = self.enable(group).await?;
-            if !fresh || journal_failed {
+            let reader_pts = match group {
+                GroupRef::Chat(_) => Some(checkpoint.pts),
+                GroupRef::Supergroup(id) => checkpoint
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == id)
+                    .map(|channel| channel.pts),
+            };
+            if !fresh
+                || journal_failed
+                || reader_pts.is_some_and(|pts| pts > state.selected[&group].pts)
+            {
                 let reason = if journal_failed {
                     GapReason::JournalFailure
                 } else {
@@ -380,7 +446,8 @@ impl UpdateObserver for Capture {
                 };
                 self.gap(group, reason).await?;
             }
-            state.active.insert(group, fresh);
+            state.active.insert(group);
+            state.initially_joined.remove(&group);
         }
         let monitoring = !state.active.is_empty();
         state.membership_epoch = state.membership_epoch.wrapping_add(1);
@@ -410,10 +477,22 @@ impl UpdateObserver for Capture {
         chats: &[tl::enums::Chat],
         recovering: bool,
     ) -> Result<(), Error> {
+        self.observe_from(updates, users, chats, recovering, None)
+            .await
+    }
+
+    async fn observe_from(
+        &self,
+        updates: &[(tl::enums::Update, UpdatePosition)],
+        users: &[tl::enums::User],
+        chats: &[tl::enums::Chat],
+        recovering: bool,
+        start: Option<DifferenceStart>,
+    ) -> Result<(), Error> {
         let mut state = self.state.lock().await;
         // A startup difference can contain older membership snapshots. The
         // account already checked current membership before starting capture.
-        if !recovering {
+        if !recovering && start.is_none() {
             self.observe_membership(&mut state, chats).await?;
         }
         let mut batch = Batch::default();
@@ -434,7 +513,7 @@ impl UpdateObserver for Capture {
                         MessageNamespace::Common,
                         &update.messages,
                         update.pts,
-                        recovering,
+                        start,
                     )
                     .await?;
                     continue;
@@ -446,7 +525,7 @@ impl UpdateObserver for Capture {
                         MessageNamespace::Supergroup(update.channel_id),
                         &update.messages,
                         update.pts,
-                        recovering,
+                        start,
                     )
                     .await?;
                     continue;
@@ -459,10 +538,8 @@ impl UpdateObserver for Capture {
             }
             if let tl::enums::Message::Message(message) = message
                 && let Some(group) = group_peer(&message.peer_id)
-                && state
-                    .active
-                    .get(&group)
-                    .is_some_and(|fresh| !(recovering && *fresh))
+                && state.active.contains(&group)
+                && after_recording_start(group, state.selected[&group].pts, pts, start)
                 && let Some(change) = decode_message(message, edit, users, chats)
             {
                 if !edit && pts == 0 && message.edit_date.is_some() {
@@ -500,7 +577,7 @@ impl UpdateObserver for Capture {
             } else if let Some(namespace) = message_namespace(message)
                 && (namespace == MessageNamespace::Common
                     || matches!(namespace, MessageNamespace::Supergroup(id)
-                        if self.configured.contains(&GroupRef::Supergroup(id))))
+                        if state.selected.contains_key(&GroupRef::Supergroup(id))))
             {
                 // Remember IDs only in process so filtered updates and their
                 // bodies are never written to the journal.
@@ -525,7 +602,7 @@ impl UpdateObserver for Capture {
         } else {
             GapReason::UpstreamDisconnect
         };
-        for &group in state.active.keys() {
+        for &group in &state.active {
             if channel_id.is_none_or(|id| group == GroupRef::Supergroup(id)) {
                 self.gap(group, reason).await?;
             }
@@ -543,6 +620,44 @@ impl UpdateObserver for Capture {
         self.suspend(&mut state, GroupRef::Supergroup(channel_id));
         self.flush_suspensions(&mut state).await
     }
+}
+
+// Raw ordered updates carry a per-namespace PTS. Synthetic difference
+// snapshots carry zero, so only the request's own lower bound can prove
+// that a snapshot belongs to the current consent period.
+fn after_recording_start(
+    group: GroupRef,
+    floor: i32,
+    pts: i32,
+    start: Option<DifferenceStart>,
+) -> bool {
+    if pts > 0 {
+        return pts > floor;
+    }
+    match (group, start) {
+        (GroupRef::Chat(_), Some(DifferenceStart::Common(after))) => after >= floor,
+        (GroupRef::Supergroup(group), Some(DifferenceStart::Channel { id, pts })) => {
+            group == id && pts >= floor
+        }
+        _ => false,
+    }
+}
+
+fn channel_selection(
+    selected: &HashMap<GroupRef, RecordingStart>,
+) -> Option<Vec<ChannelCheckpoint>> {
+    (!selected.is_empty()).then(|| {
+        selected
+            .iter()
+            .filter_map(|(group, start)| match group {
+                GroupRef::Supergroup(id) => Some(ChannelCheckpoint {
+                    id: *id,
+                    pts: start.pts,
+                }),
+                GroupRef::Chat(_) => None,
+            })
+            .collect()
+    })
 }
 
 fn membership(chat: &tl::enums::Chat) -> Option<(GroupRef, bool)> {

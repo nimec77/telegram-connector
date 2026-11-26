@@ -36,7 +36,9 @@ cargo build --locked --release -p telegram-api --features service
 cargo build --locked --release -p telegram-mcp-http
 ```
 
-Create a private API JSON file using your issuer registrations and Telegram application credentials. List the browser registration and each originating API or MCP client in `hosted.registered_clients`. `hosted.eligible_channels` accepts up to 10,000 positive decimal channel IDs as strings without leading zeros. Keep the list empty until the operator has established permission for the intended hosted use. Record the permissions for AI-facing use separately from account and client grants. [Telegram API terms](https://core.telegram.org/api/terms) · [Content terms](https://telegram.org/tos/content-licensing)
+Create a private API JSON file using your issuer registrations and Telegram application credentials. List the browser registration and each originating API or MCP client in `hosted.registered_clients`. Owners discover conversations from their linked Telegram account. New links start with empty client grants and zero groups selected for recording.
+
+`hosted.eligible_channels` and `hosted.eligible_groups` are optional operator restrictions. Omit a field to let owners select from their joined conversations. An explicit empty array blocks that category. A populated array restricts access to those IDs or typed group references. Previously saved client grants can retain or remove excluded entries, but the service refuses new excluded selections. Record permissions for the intended AI-facing use separately from account and client grants. [Telegram API terms](https://core.telegram.org/api/terms) · [Content terms](https://telegram.org/tos/content-licensing)
 
 ```json
 {
@@ -54,8 +56,6 @@ Create a private API JSON file using your issuer registrations and Telegram appl
     "data_root": "/srv/telegram-private",
     "telegram": {"api_id": 12345, "api_hash": "REPLACE_WITH_PRIVATE_APP_HASH"},
     "registered_clients": ["telegram-account", "personal-reader", "remote-assistant"],
-    "eligible_channels": [],
-    "eligible_groups": [],
     "group_changes": {"retention_seconds": 86400, "retention_bytes": 67108864},
     "discovery_clients": [],
     "sending_enabled": false,
@@ -68,6 +68,8 @@ Create a private API JSON file using your issuer registrations and Telegram appl
 ```
 
 Provision `data_root` on encrypted persistent storage owned by the API service user. Keep the directory private (0700) and configuration/session files private (0600). The API takes an exclusive root lock, opens its SQLite metadata database and assigns a separate private MTProto session path per link generation. Store encrypted backups under the same controls. Exclude this volume from source control, static file serving and diagnostic archives. Inject the browser client secret as `TELEGRAM_API_OIDC_SECRET` through the service manager.
+
+**Upgrading an existing deployment.** Earlier releases treated an omitted channel allowlist as empty. Set `"eligible_channels": []` before upgrading if you relied on omission to deny channel reads. Existing client grants continue to apply. In particular, a direct client's `all_joined` grant follows current Telegram membership when the ceiling is omitted. To keep recording a previously configured group, its account owner must explicitly select it for recording after upgrade. Existing journal entries remain subject to retention. Changes during a recording pause cannot be reconstructed from the journal.
 
 Create a second private JSON file for the gateway. Use the same authority settings and inject the exchange client secret as `TELEGRAM_MCP_EXCHANGE_SECRET`. Set `api_origin` to a bare HTTPS origin or numeric loopback HTTP origin. The gateway adds the `/v1` paths itself. Both services bind loopback behind the edge.
 
@@ -142,9 +144,9 @@ location = /v1/uploads {
 
 Open `/account` and sign in via `/auth/start`. The callback establishes a Secure, HttpOnly, SameSite=Lax owner cookie and redirects to `/account`, where you can enter the Telegram phone number, code and optional two-step password. A link challenge lasts up to five minutes. The browser session lasts at most fifteen minutes and expires on process restart. Owner mutations require the HTTPS Origin, the session's `X-CSRF-Token` and `telegram.link`.
 
-Use the account page's joined-channel list to find IDs. The page loads the registered client's grant with `GET /v1/account/grants/{client}` before replacing it with `PUT` on the same path. A new generation starts with empty grants at revision 0. Copy the opaque `generation` and map the returned `revision` to `expected_revision`. Include the owner cookie, HTTPS Origin and `X-CSRF-Token` on the `PUT`. A stale generation with a newer active link or a concurrent edit returns HTTP 409. Reload the grant and review the account or permissions before applying changes.
+In **Account settings**, load a registered client's permissions and choose channels or groups by name. The directories are fetched from Telegram and show whether an operator restriction applies. The page loads the grant with `GET /v1/account/grants/{client}` before replacing it with `PUT` on the same path. A new link starts with empty grants at revision 0. Copy the opaque `generation` and map the returned `revision` to `expected_revision`. Include the owner cookie, HTTPS Origin and `X-CSRF-Token` on the `PUT`. A stale generation or concurrent edit returns HTTP 409. Reload the grant and review the changes before saving.
 
-To read posts on the account page, open **Account settings**, load the browser registration's client ID, and grant it read access to the intended channels. The registration must have `telegram.read`, and the deployment must include the channels in `hosted.eligible_channels`. Open **Channel messages** and select one or more channels. This selection filters your view. Each post shows its source, UTC timestamp, text and attachment type when present. **Load older messages** uses each channel's own history cursor. If a request times out or returns a partial page, the reader identifies the affected channel and lets you continue.
+To read posts on the account page, grant the browser registration read access to the intended channels. The registration must have `telegram.read`. Open **Channel messages** and select one or more channels. This selection filters your view. Each post shows its source, UTC timestamp, text and attachment type when present. **Load older messages** uses each channel's own history cursor. If a request times out or returns a partial page, the reader identifies the affected channel and lets you continue.
 
 ```json
 {"generation":"COPY_FROM_GRANT_RESPONSE","expected_revision":0,"read":{"kind":"channels","channel_ids":["42","73"]},"send_enabled":false}
@@ -214,9 +216,13 @@ Set stream limits under `hosted.events`. Closing the connection releases its acc
 
 ## Read and replay group changes
 
-Set up to 20 typed group references in `hosted.eligible_groups`. For example, `chat:42` identifies a basic group and `supergroup:42` identifies a different peer. Put the same typed references in the client's `group_refs` grant using the account page or the grant API. An omitted `group_refs` leaves that part of a saved grant as it was. An empty list revokes all group permissions. Channel grants, including `all_joined`, do not convey group access.
+In **Account settings**, select up to 20 joined groups for **Record changes**. This is an account-wide choice for the current Telegram link. Separately, grant a registered client access to the groups whose journals it may read. Discovering a group or granting access to a client does not start recording. A fresh link starts with no selected groups.
 
-Capture starts when the service initializes a configured group that the linked account has joined. The service maintains capture without an HTTP reader and restarts failed readers under its existing account capacity. Set `max_accounts` to accommodate linked accounts actively monitoring groups and any other accounts served concurrently. The service monitors from the enabling boundary forward. A history import requires a separate workflow.
+For API clients, list joined groups with `GET /v1/account/groups`. The same numeric ID can identify different peers, so retain the typed reference, for example `chat:42` or `supergroup:42`. Read the recording selection with `GET /v1/account/recordings` and replace it with `PUT /v1/account/recordings` using the returned `generation`, `revision` as `expected_revision`, and the desired `group_refs`. Saving an empty array stops recording all groups for that link. The separate client grant also uses `group_refs`. Omitting it on a grant update preserves the existing grant. Channel read grants, including `all_joined`, do not grant journal access.
+
+A supergroup can appear in both directories. Its channel ID selects ordinary message history. Its `supergroup:` reference selects recording and access to the change journal.
+
+Capture runs while the service is active and the linked account is a member of a selected, eligible group. It continues without an HTTP reader. Applying a narrower group allowlist on restart removes excluded groups from the recording selection. If the operator permits one again, the owner can select it to start a fresh recording period. Set `max_accounts` to accommodate actively recording accounts and other concurrent users. Recording observes changes going forward. Importing historical messages is a separate operation.
 
 Send a bearer with the API audience and `telegram.read`:
 

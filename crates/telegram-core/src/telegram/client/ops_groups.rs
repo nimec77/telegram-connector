@@ -37,6 +37,34 @@ impl TelegramClient {
         .await
     }
 
+    /// Sample the account-wide Telegram update position after confirming basic-group membership.
+    /// Both reads share one resolution deadline. Returns `None` when the group is unavailable.
+    ///
+    /// # Errors
+    /// Returns an invalid ID, session, timeout or upstream failure. The caller owns admission.
+    pub async fn recording_basic_group_pts(&self, id: i64) -> Result<Option<i32>, Error> {
+        with_timeout(
+            "recording_basic_group_pts",
+            self.timeouts.resolve_secs,
+            async {
+                if !self.joined_basic_group(id).await? {
+                    return Ok(None);
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                if self.metadata_fixture.is_some() {
+                    return Ok(Some(100));
+                }
+                let tl::enums::updates::State::State(state) = self
+                    .client
+                    .invoke(&tl::functions::updates::GetState {})
+                    .await
+                    .map_err(stream_rpc_error)?;
+                Ok(Some(state.pts))
+            },
+        )
+        .await
+    }
+
     /// Check current membership for a Telegram supergroup.
     ///
     /// # Errors
@@ -62,9 +90,18 @@ impl TelegramClient {
         .await
     }
 
-    pub(crate) async fn joined_supergroup_pts(&self, id: i64) -> Result<Option<i32>, Error> {
+    /// Sample the Telegram channel update position for a currently joined supergroup.
+    /// Returns `None` when the peer is unavailable or the full response denies membership.
+    ///
+    /// # Errors
+    /// Returns an invalid ID, session, timeout or upstream failure. The caller owns admission.
+    pub async fn joined_supergroup_pts(&self, id: i64) -> Result<Option<i32>, Error> {
         let peer_id = PeerId::channel(id).ok_or_else(invalid_group)?;
         with_timeout("joined_supergroup_pts", self.timeouts.resolve_secs, async {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(fixture) = &self.metadata_fixture {
+                return Ok(confirmed(&fixture.dialogs, id, GroupKind::Supergroup).then_some(100));
+            }
             let Some(channel) = self.group_input_channel(peer_id).await? else {
                 return Ok(None);
             };
@@ -129,15 +166,23 @@ fn chat_rows(chats: &tl::enums::messages::Chats) -> &[tl::enums::Chat] {
     }
 }
 
+pub(super) fn joined_group(chat: &tl::enums::Chat) -> bool {
+    match chat {
+        tl::enums::Chat::Chat(raw) => !raw.left && !raw.deactivated && raw.migrated_to.is_none(),
+        tl::enums::Chat::Channel(raw) => {
+            raw.megagroup && !raw.broadcast && !raw.left && !raw.min && !raw.monoforum
+        }
+        _ => false,
+    }
+}
+
 fn confirmed(chats: &[tl::enums::Chat], id: i64, kind: GroupKind) -> bool {
     let mut evidence = chats.iter().filter_map(|chat| match (kind, chat) {
-        (GroupKind::Basic, tl::enums::Chat::Chat(raw)) if raw.id == id => {
-            Some(!raw.left && !raw.deactivated && raw.migrated_to.is_none())
-        }
+        (GroupKind::Basic, tl::enums::Chat::Chat(raw)) if raw.id == id => Some(joined_group(chat)),
         (GroupKind::Basic, tl::enums::Chat::Empty(raw)) if raw.id == id => Some(false),
         (GroupKind::Basic, tl::enums::Chat::Forbidden(raw)) if raw.id == id => Some(false),
         (GroupKind::Supergroup, tl::enums::Chat::Channel(raw)) if raw.id == id => {
-            Some(raw.megagroup && !raw.broadcast && !raw.left && !raw.min && !raw.monoforum)
+            Some(joined_group(chat))
         }
         (GroupKind::Supergroup, tl::enums::Chat::ChannelForbidden(raw)) if raw.id == id => {
             Some(false)
@@ -173,6 +218,19 @@ fn invalid_group() -> Error {
 #[cfg(test)]
 mod tests {
     use super::tl;
+
+    #[tokio::test(start_paused = true)]
+    async fn recording_boundary_times_out_when_telegram_does_not_reply() {
+        let (client, _runner, _root) =
+            crate::telegram::client::client_fixture::stalled_client().await;
+        let start = tokio::time::Instant::now();
+        let boundary = client.recording_basic_group_pts(42).await;
+        assert!(matches!(boundary, Err(crate::error::Error::Timeout { .. })));
+        assert_eq!(
+            start.elapsed(),
+            std::time::Duration::from_secs(client.timeouts.resolve_secs)
+        );
+    }
 
     #[tokio::test]
     async fn group_membership_keeps_colliding_ids_separate_and_rejects_left_groups() {
@@ -212,6 +270,20 @@ mod tests {
                 .expect("joined basic group")
         );
         assert!(!client.joined_supergroup(42).await.expect("left supergroup"));
+        assert_eq!(
+            client
+                .recording_basic_group_pts(42)
+                .await
+                .expect("joined chat recording boundary"),
+            Some(100),
+        );
+        assert_eq!(
+            client
+                .joined_supergroup_pts(42)
+                .await
+                .expect("left supergroup boundary"),
+            None
+        );
 
         supergroup.left = false;
         client.set_metadata_fixture(MetadataFixture {
@@ -236,6 +308,20 @@ mod tests {
                 .joined_supergroup(42)
                 .await
                 .expect("joined supergroup")
+        );
+        assert_eq!(
+            client
+                .recording_basic_group_pts(42)
+                .await
+                .expect("left chat boundary"),
+            None,
+        );
+        assert_eq!(
+            client
+                .joined_supergroup_pts(42)
+                .await
+                .expect("joined supergroup recording boundary"),
+            Some(100),
         );
     }
 }
