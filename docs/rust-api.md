@@ -1,6 +1,6 @@
 # Rust API surface and compatibility policy
 
-This inventory covers the exported Rust surface of the 0.27 workspace. Prefer the
+This inventory covers the exported Rust surface of the 0.29 workspace. Prefer the
 supported facades for new integrations. Transitional paths remain callable and
 compatibility-sensitive. “Internal” refers to private or crate-visible code. Public
 DTO field literals remain possible. Removals, added enum variants and changes to required
@@ -52,6 +52,15 @@ cancellation token. Use `serve_hosted` for the production hosted listener and th
 listener and account-task shutdown deadline. These service construction paths can
 open persistent state and start background work. [Hosted operator guide](hosted-services.md)
 
+In 0.29.0, `HostedConfig.eligible_channels` and `HostedConfig.eligible_groups`
+changed from `HashSet<String>` to `Option<HashSet<String>>`. Rust applications
+constructing this DTO use `None` for unrestricted operator eligibility and
+`Some(HashSet::new())` to deny all members of that category. Existing populated
+sets become `Some(set)`. JSON omission corresponds to `None`. Explicit JSON
+`null` is rejected. This changes the omission behavior of older hosted configurations.
+Existing client grants keep their scope, and group capture requires a separate
+owner recording selection. [Migration guide](hosted-services.md#start-the-processes)
+
 ## Charged operations and channel posts
 
 `telegram_core::operations::AccountOperations` binds a client and limiter.
@@ -62,6 +71,12 @@ and batches return typed domain results. For a concrete `TelegramClient`,
 supergroup's history in descending message ID order. The caller admits the channel
 to its local scope before calling. Empty ranges skip Telegram and each nonempty
 attempt charges one token before any RPC.
+
+`AccountOperations::list_groups` lists joined basic groups and supergroups in
+dialog order under the same account charge and history deadline. The typed
+`peer_namespace` distinguishes overlapping numeric IDs. The concrete client
+also exposes membership checks and Telegram update-position sampling for group
+recording.
 
 The core also owns charged channel metadata, directory queries, links,
 transcription, media admission and sends. Local operations preserve
@@ -81,6 +96,15 @@ abandoned so its queue reservation follows the bytes. Observe
 `membership_lost()` while writing. Close the reader before closing or replacing
 its Telegram sender. Reader failure requires a fresh client and sender once the
 previous sender closes.
+
+Durable observers passed to `AccountStreams::with_observer` can update their
+recording selection using the defaulted `UpdateObserver::channel_updates` method.
+The defaulted `started_at` and `observe_from` hooks provide the reader's
+checkpoint and the starting position of a recovered difference. Existing
+implementations can retain their `started` and `observe` methods. The hosted
+journal uses these boundaries to exclude updates from periods without recording
+consent. Stream-enabled clients leave journal checkpoint advancement to the
+shared reader.
 
 After an interruption or EOF, subscribe again and buffer live posts while
 recovering history. Set `HistoryIdRange.after_id` to the last processed ID

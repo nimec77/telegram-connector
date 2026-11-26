@@ -346,6 +346,12 @@ exchanges caller credentials for scoped API access. The operator guide
 covers issuer registration, private storage, TLS termination, upload quotas
 and reconnect recovery. [Hosted operator guide](docs/hosted-services.md)
 
+Open `/account` after deploying the API to link Telegram, browse joined channels
+and groups, and manage each registered client's access by name. **Channel messages**
+combines readable channel history, and **Record changes** independently enables
+replayable group journals. Operator allowlists are optional. Before upgrading from
+0.28.0, review the [configuration and recording migration](docs/hosted-services.md#start-the-processes).
+
 ```bash
 cargo build --locked --release -p telegram-api
 cargo build --locked --release -p telegram-mcp-http
@@ -369,8 +375,9 @@ skills in `.agents/skills/`.
 
 | Guide | Contents |
 | --- | --- |
-| [Hosted services](docs/hosted-services.md) / [OpenAPI](crates/telegram-api/openapi/v1.yaml) | Hosted setup, scopes, endpoints, live SSE and history recovery |
+| [Hosted services](docs/hosted-services.md) / [OpenAPI](crates/telegram-api/openapi/v1.yaml) | Hosted setup, owner-managed access, channel history, group recording and live SSE |
 | [Workspace acceptance](docs/validation/2026-11-20-workspace-services.md) | Integration evidence and installation checks |
+| [Hosted account acceptance](docs/validation/2026-11-26-hosted-account.md) | Browser workflows, recording migration, and 0.29.0 validation |
 | [Output contract and migration](docs/tool-contract.md) | JSON envelopes, schemas, typed errors, IDs, media ordering and legacy mode |
 | [Sending](docs/sending.md) | Opt-in text/media, local upload roots, exact destinations, delivery truth and recovery |
 | [Stdio runtime](docs/stdio-runtime.md) | Protocol negotiation, admission, cancellation, progress, shutdown and offline probes |

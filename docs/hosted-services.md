@@ -38,7 +38,7 @@ cargo build --locked --release -p telegram-mcp-http
 
 Create a private API JSON file using your issuer registrations and Telegram application credentials. List the browser registration and each originating API or MCP client in `hosted.registered_clients`. Owners discover conversations from their linked Telegram account. New links start with empty client grants and zero groups selected for recording.
 
-`hosted.eligible_channels` and `hosted.eligible_groups` are optional operator restrictions. Omit a field to let owners select from their joined conversations. An explicit empty array blocks that category. A populated array restricts access to those IDs or typed group references. Previously saved client grants can retain or remove excluded entries, but the service refuses new excluded selections. Record permissions for the intended AI-facing use separately from account and client grants. [Telegram API terms](https://core.telegram.org/api/terms) · [Content terms](https://telegram.org/tos/content-licensing)
+`hosted.eligible_channels` and `hosted.eligible_groups` are optional operator restrictions. Omit a field to let owners select from their joined conversations. An explicit empty array blocks that category. A populated array restricts access to those IDs or typed group references. JSON `null` is invalid. The channel list accepts up to 10,000 positive decimal ID strings without leading zeros. The group list accepts up to 20 typed references. Previously saved client grants can retain or remove excluded entries, but the service refuses new excluded selections. Record permissions for the intended AI-facing use separately from account and client grants. [Telegram API terms](https://core.telegram.org/api/terms) · [Content terms](https://telegram.org/tos/content-licensing)
 
 ```json
 {
@@ -146,6 +146,8 @@ Open `/account` and sign in via `/auth/start`. The callback establishes a Secure
 
 In **Account settings**, load a registered client's permissions and choose channels or groups by name. The directories are fetched from Telegram and show whether an operator restriction applies. The page loads the grant with `GET /v1/account/grants/{client}` before replacing it with `PUT` on the same path. A new link starts with empty grants at revision 0. Copy the opaque `generation` and map the returned `revision` to `expected_revision`. Include the owner cookie, HTTPS Origin and `X-CSRF-Token` on the `PUT`. A stale generation or concurrent edit returns HTTP 409. Reload the grant and review the changes before saving.
 
+The owner directories are also available through `GET /v1/account/channels` and `GET /v1/account/groups`. Each accepts `offset` and `limit` (1–100) and returns the active `generation`, a full filtered-category total, and the page's rows with an `eligible` boolean. A false value means the operator excluded that conversation. The directories require an authenticated same-origin owner session with `telegram.link`. For the combined message reader, use `GET /v1/channels` and the individual channel histories under the browser client's read grant. Match the opaque `X-Telegram-Read-Version` headers for the list and each history page before combining results.
+
 To read posts on the account page, grant the browser registration read access to the intended channels. The registration must have `telegram.read`. Open **Channel messages** and select one or more channels. This selection filters your view. Each post shows its source, UTC timestamp, text and attachment type when present. **Load older messages** uses each channel's own history cursor. If a request times out or returns a partial page, the reader identifies the affected channel and lets you continue.
 
 ```json
@@ -223,6 +225,8 @@ For API clients, list joined groups with `GET /v1/account/groups`. The same nume
 A supergroup can appear in both directories. Its channel ID selects ordinary message history. Its `supergroup:` reference selects recording and access to the change journal.
 
 Capture runs while the service is active and the linked account is a member of a selected, eligible group. It continues without an HTTP reader. Applying a narrower group allowlist on restart removes excluded groups from the recording selection. If the operator permits one again, the owner can select it to start a fresh recording period. Set `max_accounts` to accommodate actively recording accounts and other concurrent users. Recording observes changes going forward. Importing historical messages is a separate operation.
+
+Stopping a recording also removes replay access to that group's journal, including pending long polls. The client's grant and already retained journal entries remain. If the owner enables recording again, a fresh Telegram update position excludes changes from the stopped period. Older retained entries become readable again subject to authorization and the normal retention limits. An unlink retires the recording choices with the old generation.
 
 Send a bearer with the API audience and `telegram.read`:
 

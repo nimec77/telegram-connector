@@ -1,6 +1,11 @@
 # Telegram workspace, hosted services, and live channel posts
 
-**Status** — Workspace specification for the 0.27 release series. The original design is archived at `4618221`.
+**Status** — Workspace specification established by the 0.27 release series, with account
+access and recording changes through 0.29.0. The original design is archived at
+`4618221`, group replay at `89e8575`, and the account reader and owner discovery
+designs at `01929c8` and `027d89b`. The delivery and dependency milestones below
+describe the original workspace rollout. See the [current operator guide](hosted-services.md)
+and [hosted account acceptance](validation/2026-11-26-hosted-account.md).
 
 People can run the stdio connector locally or sign into a centrally hosted service and link their own Telegram account. Applications can search, read, and observe that account through an HTTPS API. MCP clients get a separate HTTP service with tools suited to remote use. A Rust application can use the same Telegram operations and live feed in process.
 
@@ -19,7 +24,7 @@ Live subscriber   <- SSE   <----------------------- telegram-api <- telegram-cor
 |---|---|
 | `crates/telegram-core` | Typed account operations, grammers, private session handling, Telegram authorization primitives, account rate limits, deadlines, and the live update reader. |
 | `crates/telegram-connector` | The `telegram_connector` library facade and `telegram-mcp` binary. Owns stdio, interactive `--setup`, legacy output, desktop launching, and local file delivery. Install with `cargo install --locked --path crates/telegram-connector`. |
-| `crates/telegram-api` | Standalone service. Owns hosted identities, Telegram account links, active sessions, authorization, HTTP routes, OpenAPI, SSE, and service-wide resource limits. |
+| `crates/telegram-api` | Standalone service. Owns hosted identities, Telegram account links, active sessions, authorization, the account page, HTTP routes, OpenAPI, SSE, group recording journals, and service-wide resource limits. |
 | `crates/telegram-mcp-http` | Standalone MCP service. Owns MCP discovery, tools, schemas, rendering, delegated API calls, and request cancellation. Its dependency tree must build without grammers or access to a Telegram session directory. |
 
 Use a virtual root Cargo workspace with all four packages under `crates/`. Set `crates/telegram-connector` as the default member for unqualified commands at the workspace root. Keep resolver 3, the existing nightly policy, one root lockfile, workspace lints and shared dependency declarations. Keep transport-specific features on the members that use them. Share neutral HTTP DTOs or MCP rendering helpers in a small library target when a second caller needs them. Keep the stdio facade out of the HTTP gateway's dependency tree. Preserve existing example targets, binary name, config resolution, direct legacy Rust methods, and supported stdio handshakes/output modes. Extend CI, `just`, the dependency-policy fixtures, and version tooling to understand members and release checks for each binary. First-party members can be identified by exact reviewed package paths and workspace membership in the policy checker. Keep the external source and license checks for the rest of the graph. [Cargo workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html) · [Rust API inventory](rust-api.md) · [Stdio runtime](stdio-runtime.md)
@@ -51,6 +56,27 @@ If logout fails, quarantine only the old session material for bounded revocation
 
 **Read grants.** The account page lists the owner's joined channels and lets the owner grant or revoke access per registered client. For an owner's direct personal client, the read grant can cover all eligible joined channels. For a delegated MCP client, the owner selects specific channels. Effective access is the intersection of that grant, deployment policy, token scope and current Telegram access. Carry authenticated client identity through token exchange so the API enforces the originating grant. Apply the same grant to that client's REST reads and SSE. Listing, resolution, history, search, media, counts, pagination and caches must all respect the effective scope. Return the same unavailable response for a foreign and a missing channel. Restrict hosted public directory or global search to a separately granted capability if introduced. A grant change invalidates affected subscriptions and resource reads.
 
+**Owner settings and conversation discovery (0.29.0).** Fetch current joined channels,
+basic groups and supergroups from Telegram. Preserve typed group references even when
+numeric IDs collide. Directory rows expose operator eligibility independently of
+the caller's client grant. An omitted deployment allowlist permits owner selection,
+an empty array denies its category, and a populated array limits the selection.
+New client grants and recording choices start empty. Channel messages in the browser
+use the browser registration's own read grant. Merge history pages only with the
+same account-generation and grant-revision response version, using separate cursors
+and channel-local message identities.
+
+**Group change journals (0.28.0, owner selection in 0.29.0).** Persist up to 20
+recorded group references per active link with an independent revision. Validate
+current membership and establish a new Telegram update boundary for each addition.
+Replay requires the active recording choice, the explicit client group grant and
+current membership. Stopping a recording removes replay access and ends pending
+reads. Restarting a recording excludes changes from the paused interval. Retained
+entries follow the configured journal retention. A narrowed operator allowlist
+removes excluded recording choices on restart. Unlink retires the generation and
+its recording choices. The shared update reader preserves its committed Telegram
+checkpoints while serving channel subscriptions, and reports observed coverage gaps.
+
 **Send grants.** The owner enables or revokes sending for a client on the account page. Once enabled, that client may send text or media to any supported destination the linked Telegram account can send to, including peers outside the client's read grants. The caller selects the recipient with each send. Apply this rule to both the direct API and the MCP gateway. Bind the send grant to the client and account generation, and check it at admission and immediately before final dispatch. Telegram enforces posting permissions at the destination. Revocation that races an already dispatched send follows the existing delivery-state contract.
 
 **Runtime.** Use a Tokio runtime per binary and a registry keyed by account and generation. Concurrent first requests share one client initialization. An active operation or subscription holds a lease. Evict idle clients, preserving account rate limits across eviction, and start conservatively after a service restart. Keep the number of accounts, in-flight calls, streams, queued bytes, downloads and CPU jobs bounded at both account and service level. Hold registry locks only while updating state. Reject saturated admission before Telegram charging. Unlink, shutdown, failed startup, and idle eviction must terminate the sender and update tasks and release capacity. Stop admission on shutdown and drain against one deadline. The gateway's liveness and the API's readiness must be checkable without contacting a user's Telegram account.
@@ -61,8 +87,11 @@ Publish a versioned OpenAPI contract, including status codes, scopes, request li
 
 | Surface | REST v1 contract |
 |---|---|
-| `POST /v1/account/link`, `POST /v1/account/link/{challenge}/code`, `POST /v1/account/link/{challenge}/password`, `DELETE /v1/account/link` | Account linking/unlinking, `telegram.link`. Return the next required step or a terminal state. `GET /v1/account` reports only the caller's linked state and cached account status. |
-| `GET` and `PUT /v1/account/grants/{client_id}` | Manage the client's read scope and a single `send_enabled` boolean for the linked account. Require a first-party owner session with `telegram.link`, CSRF protection for browser writes, and the opaque `generation` plus `expected_revision` on updates. On an active link, a mismatched generation or revision gives HTTP 409, including when a replacement account's grant starts at the same revision. |
+| `POST /v1/account/link`, `POST /v1/account/link/{challenge}/code`, `POST /v1/account/link/{challenge}/password`, `DELETE /v1/account/link` | Account linking/unlinking, `telegram.link`. Return the next required step or a terminal state. `GET /v1/account` reports the caller's linked state and cached account status, plus the active generation for a browser owner. |
+| `GET /v1/account/channels`, `GET /v1/account/groups` | Paginated owner membership directories with an account generation and operator eligibility per row. Require a same-origin owner session with `telegram.link`. |
+| `GET` and `PUT /v1/account/grants/{client_id}` | Manage the client's channel read scope, explicit group journal grants, and `send_enabled` for the linked account. Require a first-party owner session with `telegram.link`, CSRF protection for browser writes, and the opaque `generation` plus `expected_revision` on updates. On an active link, a mismatched generation or revision gives HTTP 409, including when a replacement account's grant starts at the same revision. |
+| `GET` and `PUT /v1/account/recordings` | Manage the owner's recording choices for the active link using generation and revision checks. Owner writes require CSRF protection. |
+| `GET /v1/groups/{group_ref}/changes` | Replay retained changes and coverage gaps for a permitted, currently recorded group. Use opaque cursors and bounded long polling. |
 | `POST /v1/messages/search` | Query, explicit channel scope, filters and limit. Return typed messages, pagination, partial/timeout flags and per-channel failures. Include only scopes supported by the caller and deployment. |
 | `GET /v1/channels/{id}/messages`, `POST /v1/messages/batch` | Paged channel history and bounded ID lookup. The history route supports the precise stream-to-history handoff below. A batch returns missing or omitted IDs explicitly. |
 | `GET /v1/events?channel_id=42&channel_id=73` | Authenticated live feed for one or more distinct joined broadcast channels. The public event contract follows below. |
@@ -117,7 +146,7 @@ Use `Content-Type: text/event-stream`, private no-store caching, disabled proxy 
 
 **Loss and capacity.** Bound subscriber queues in bytes and items, including during head capture, and bound each serialized event. Close an overflowing subscriber while continuing service to others. Upstream reader failure closes its generation of subscribers. A supervisor may reopen the account reader with bounded backoff and jitter for new subscriptions. At the current pin the SDK may drop updates on internal overflow, and a Telegram difference that is too long can advance state without yielding the missing posts. Document that limitation. Preserve observable discontinuity signals where the upgraded SDK exposes them. Never infer a lost post solely from a jump in message IDs. Idle streams wait asynchronously for posts, while individual RPCs, writes and shutdown have deadlines.
 
-**Explicit history catch-up.** A consumer can persist its last successfully processed message ID per account and channel. To bridge an absence, connect first and read `ready`. While consuming/buffering live posts within a client-side bound, page through history for `after_id < message_id <= through_id`, where `through_id` is that channel's advertised head. Skip an empty range. The hosted history endpoint accepts an inclusive `through_id` and a separate exclusive `before_id` for older pages. Handle the inclusive bound without overflowing the largest message ID. For this range mode use individual messages, explicit ID bounds instead of an implicit time window, newest-first pages, and a per-channel continuation. Reorder historical pages before processing when chronological delivery matters. Historical queries reflect messages still accessible at read time. If the client buffer overflows, start again from the last processed ID. Stdio retains its documented exclusive cursor semantics. The service stores neither consumer offsets nor an event archive.
+**Explicit history catch-up.** A consumer can persist its last successfully processed message ID per account and channel. To bridge an absence, connect first and read `ready`. While consuming/buffering live posts within a client-side bound, page through history for `after_id < message_id <= through_id`, where `through_id` is that channel's advertised head. Skip an empty range. The hosted history endpoint accepts an inclusive `through_id` and a separate exclusive `before_id` for older pages. Handle the inclusive bound without overflowing the largest message ID. For this range mode use individual messages, explicit ID bounds instead of an implicit time window, newest-first pages, and a per-channel continuation. Reorder historical pages before processing when chronological delivery matters. Historical queries reflect messages still accessible at read time. If the client buffer overflows, start again from the last processed ID. Stdio retains its documented exclusive cursor semantics. The live channel feed stores neither consumer offsets nor a channel-post archive.
 
 **Proposed starting limits.** Use configurable deployment defaults of 20 channels per subscription, 4 subscriptions per account, 64 active account clients, 256 total subscriptions, and 128 events or 1 MiB per subscriber queue, whichever fills first. Cap encoded events at 64 KiB, send a heartbeat every 15 seconds, and cap a stalled write at 10 seconds. Count queued bytes against a service-wide ceiling of 64 MiB. Expose setup timeout, idle eviction, and total in-flight requests as bounded settings. Keep metrics aggregate (active readers, subscribers, queue bytes, rejections and interruption reasons). Exclude message bodies, phone numbers, codes, tokens and session material from logging and metric labels.
 

@@ -6,16 +6,26 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
 
 ## Current state
 
-- **Current workspace release is 0.28.0.** Hosted services arrived in 0.27.0. The workspace
+- **Current workspace release is 0.29.0 (2026-11-26).** The annotated tag is published at
+  `3379ec2`. Hosted services arrived in 0.27.0. The workspace
   places all four packages under `crates/`. The stdio connector is the default
   member at `crates/telegram-connector`; install from that path. The core, stateful
   API and independent HTTP MCP gateway share the root lockfile. The completed plan and design are archived in
   Git at merge revision `4618221`. [Workspace specification](workspace-specification.md) ·
   [Operator guide](hosted-services.md) · [Acceptance evidence](validation/2026-11-20-workspace-services.md)
 
+- **Owner-managed conversation access arrived in 0.29.0.** The account page discovers joined
+  channels and groups by name, edits per-client grants, and reads channel history in a combined
+  feed. Optional deployment allowlists constrain owner choices. Omission removes that ceiling,
+  while explicit empty arrays deny access. The macOS gate passed 1,334 Rust tests and 44
+  browser-controller tests. The [acceptance evidence](validation/2026-11-26-hosted-account.md)
+  covers signed loopback sign-in, grant/recording controls, and migration. Designs are archived
+  at `01929c8` and `027d89b`. Live Telegram and deployment verification remain open.
+
 - **Replayable group changes arrived in 0.28.0.** The hosted API uses a private
   per-group journal and persists Telegram checkpoints after journal writes. The account
-  owner explicitly selects groups for capture per link and grants each client group access
+  owner explicitly selects up to 20 groups for capture per link in 0.29.0
+  and grants each client group access
   separately. A configured deployment allowlist limits those choices. The
   [operator guide](hosted-services.md#read-and-replay-group-changes) covers cursor recovery
   and retention. The completed design and plan are archived in Git at `89e8575`.
@@ -109,6 +119,12 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
   selection uses the browser registration's own channel list and grant. Compare the
   opaque `X-Telegram-Read-Version` across list and history pages before combining
   them, and identify messages by channel and message ID together.
+
+- **Recording consent and checkpoints:** persist each selection per account generation and
+  revision. Establish a fresh Telegram update position on opt-in and exclude changes from
+  stopped periods. Narrowing a group ceiling on restart removes excluded recording choices.
+  The shared reader owns durable checkpoints. Stream-enabled SDK dialog walks must not
+  overwrite those checkpoints before the journal commits.
 
 - **Hosted grants and retired data:** a grant edit is scoped to its loaded
   account generation and grant revision. The active account can change while
