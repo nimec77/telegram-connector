@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The hosted account page lists basic groups, supergroups and broadcast channels
+  together under **Conversations**. Owners can review browser access, application
+  access and recording for a conversation, then read its Telegram history or
+  retained group messages.
+
 ## [0.29.0] - 2026-11-26
 
 ### Added

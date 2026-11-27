@@ -346,10 +346,9 @@ exchanges caller credentials for scoped API access. The operator guide
 covers issuer registration, private storage, TLS termination, upload quotas
 and reconnect recovery. [Hosted operator guide](docs/hosted-services.md)
 
-Open `/account` after deploying the API to link Telegram, browse joined channels
-and groups, and manage each registered client's access by name. **Channel messages**
-combines readable channel history, and **Record changes** independently enables
-replayable group journals. Operator allowlists are optional. Before upgrading from
+Open **Conversations** on `/account` to search joined groups and channels by name,
+review browser and application access, and read messages. Basic groups show text
+from their retained recordings. Supergroups and broadcast channels support Telegram history. Operator allowlists are optional. Before upgrading from
 0.28.0, review the [configuration and recording migration](docs/hosted-services.md#start-the-processes).
 
 ```bash

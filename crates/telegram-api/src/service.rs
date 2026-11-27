@@ -9,6 +9,7 @@ mod events;
 mod group_capture;
 mod group_changes;
 mod group_journal;
+mod group_reader;
 mod http_error;
 mod linking;
 mod media;
@@ -182,8 +183,16 @@ fn build_router(
             .route("/", get(accounts::page))
             .route("/account", get(accounts::page))
             .route("/v1/account", get(accounts::status))
+            .route(
+                "/v1/account/conversations",
+                get(owner_directory::conversations),
+            )
             .route("/v1/account/channels", get(owner_directory::channels))
             .route("/v1/account/groups", get(owner_directory::groups))
+            .route(
+                "/v1/account/groups/{group_ref}/messages",
+                get(group_reader::messages),
+            )
             .route(
                 "/v1/account/recordings",
                 get(recordings::get).put(recordings::put),

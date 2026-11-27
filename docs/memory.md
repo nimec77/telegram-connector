@@ -115,10 +115,11 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
 
 ## Key decisions
 
-- **Hosted account reader:** the settings directory lists owner memberships. Message
-  selection uses the browser registration's own channel list and grant. Compare the
-  opaque `X-Telegram-Read-Version` across list and history pages before combining
-  them, and identify messages by channel and message ID together.
+- **Hosted account reader:** the Conversations directory searches owner memberships by name.
+  The browser registration's own grant controls history and recorded-text reads.
+  Bind message pages to the selected typed peer, linked generation and browser grant
+  revision. Recorded messages project only retained changes and can have unknown
+  original metadata when the first retained observation is an edit.
 
 - **Recording consent and checkpoints:** persist each selection per account generation and
   revision. Establish a fresh Telegram update position on opt-in and exclude changes from

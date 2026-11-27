@@ -9,11 +9,12 @@ use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 use telegram_core::operations::OperationContext;
-use telegram_core::telegram::types::PeerNamespace;
+use telegram_core::telegram::types::{ChatType, PeerNamespace};
 use tokio::time::Instant;
 
 type PageQuery = Result<Query<ListChannels>, QueryRejection>;
@@ -21,6 +22,7 @@ type PageQuery = Result<Query<ListChannels>, QueryRejection>;
 enum Directory {
     Channels,
     Groups,
+    Conversations(String),
 }
 
 pub(super) async fn channels(
@@ -28,7 +30,8 @@ pub(super) async fn channels(
     headers: HeaderMap,
     query: PageQuery,
 ) -> Result<Json<Value>, ApiError> {
-    list(&state, &headers, query, Directory::Channels).await
+    let Query(page) = query.map_err(|_| ApiError::new(ErrorCode::InvalidRequest))?;
+    list(&state, &headers, page, Directory::Channels).await
 }
 
 pub(super) async fn groups(
@@ -36,16 +39,44 @@ pub(super) async fn groups(
     headers: HeaderMap,
     query: PageQuery,
 ) -> Result<Json<Value>, ApiError> {
-    list(&state, &headers, query, Directory::Groups).await
+    let Query(page) = query.map_err(|_| ApiError::new(ErrorCode::InvalidRequest))?;
+    list(&state, &headers, page, Directory::Groups).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ConversationQuery {
+    limit: Option<u32>,
+    offset: Option<u32>,
+    #[serde(default)]
+    q: String,
+}
+
+pub(super) async fn conversations(
+    State(state): State<Arc<ServiceState>>,
+    headers: HeaderMap,
+    query: Result<Query<ConversationQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Query(ConversationQuery { limit, offset, q }) =
+        query.map_err(|_| ApiError::new(ErrorCode::InvalidRequest))?;
+    if q.len() > 256 {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    }
+    list(
+        &state,
+        &headers,
+        ListChannels { limit, offset },
+        Directory::Conversations(q),
+    )
+    .await
 }
 
 async fn list(
     state: &ServiceState,
     headers: &HeaderMap,
-    query: PageQuery,
+    query: ListChannels,
     directory: Directory,
 ) -> Result<Json<Value>, ApiError> {
-    let Query(query) = query.map_err(|_| ApiError::new(ErrorCode::InvalidRequest))?;
     let limit = query.limit.unwrap_or(100);
     if !(1..=100).contains(&limit) {
         return Err(ApiError::new(ErrorCode::InvalidRequest));
@@ -101,6 +132,49 @@ impl Directory {
         context: &OperationContext,
     ) -> Result<Value, ApiError> {
         match self {
+            Self::Conversations(search) => {
+                let page = account
+                    .operations
+                    .list_conversations(limit, offset, &search, context)
+                    .await
+                    .map_err(super::http_error::from_telegram)?;
+                let mut rows = Vec::with_capacity(page.channels.len());
+                for channel in page.channels {
+                    let id = channel.id.get();
+                    let (reference, group, history) =
+                        match (channel.peer_namespace, channel.chat_type) {
+                            (Some(PeerNamespace::Chat), ChatType::Group) => {
+                                (format!("chat:{id}"), Some(GroupRef::Chat(id)), false)
+                            }
+                            (Some(PeerNamespace::Channel), ChatType::Supergroup) => (
+                                format!("supergroup:{id}"),
+                                Some(GroupRef::Supergroup(id)),
+                                true,
+                            ),
+                            (Some(PeerNamespace::Channel), ChatType::Channel) => {
+                                (format!("channel:{id}"), None, true)
+                            }
+                            _ => return Err(ApiError::new(ErrorCode::Unavailable)),
+                        };
+                    rows.push(json!({"peer_ref":reference, "name":channel.name,
+                        "history_eligible":history && hosted.config.channel_eligible(&id.to_string()),
+                        "recording_eligible":group.is_some_and(|group| hosted.groups.allows(group)),
+                    }));
+                }
+                let mut ids: Vec<_> = hosted.config.registered_clients.iter().collect();
+                ids.sort_unstable();
+                let clients: Vec<_> = ids
+                    .into_iter()
+                    .map(|id| {
+                        let mut client = json!({"id":id});
+                        if let Some(name) = hosted.config.client_names.get(id) {
+                            client["name"] = json!(name);
+                        }
+                        client
+                    })
+                    .collect();
+                Ok(json!({"conversations":rows, "total":page.total, "clients":clients}))
+            }
             Self::Channels => {
                 let page = account
                     .operations

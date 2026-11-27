@@ -17,7 +17,7 @@ use axum::http::HeaderMap;
 use axum::response::Html;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Weak};
@@ -39,6 +39,9 @@ pub struct HostedConfig {
     pub telegram: TelegramConfig,
     /// Registered owner-configurable client IDs.
     pub registered_clients: HashSet<String>,
+    /// Optional owner-facing names for registered clients.
+    #[serde(default)]
+    pub client_names: HashMap<String, String>,
     /// Optional operator ceiling for channel access. An explicit empty list denies all.
     #[serde(default, deserialize_with = "configured_allowlist")]
     pub eligible_channels: Option<HashSet<String>>,
@@ -161,6 +164,12 @@ impl Hosted {
             || config.registered_clients.is_empty()
             || config.registered_clients.len() > 1024
             || !config.registered_clients.iter().all(|id| valid_label(id))
+            || config.client_names.iter().any(|(id, name)| {
+                !config.registered_clients.contains(id)
+                    || name.trim().is_empty()
+                    || name.len() > 256
+                    || name.chars().any(char::is_control)
+            })
             || !(1..=256).contains(&config.max_accounts)
             || !(1..=1024).contains(&config.max_in_flight)
             || !(1..=3600).contains(&config.idle_seconds)

@@ -3,7 +3,10 @@
   const el = id => document.getElementById(id);
   const show = (id, visible) => { el(id).hidden = !visible; };
   const write = (id, value) => { el(id).textContent = value; };
-  const reader = createAccountReader(api);
+  const reader = createAccountReader(api,
+    () => ({ client_id: session.client_id, scopes: session.scopes, generation: accountGeneration }),
+    recheckAccount,
+    busy => { for (const id of ['settings-tab', 'manage', 'unlink']) el(id).disabled = busy; });
   const pageSize = 100;
   const maxRecordedGroups = 20;
   let session, expiryTimer, sessionEpoch = 0;
@@ -11,7 +14,7 @@
   let accountGeneration, accountState, accountCheck, returnCheck, loadedGrant, draft, grantRequest;
   const known = { channels: new Map(), groups: new Map() };
   const channelPage = { kind: 'channels' }, groupPage = { kind: 'groups' }, recordPage = { kind: 'groups' };
-  let directoryPage = channelPage, directorySequence = 0, recording, recordRequest;
+  let directorySequence = 0, recording, recordRequest;
   let activeSection = 'settings';
 
   function message(error) {
@@ -78,8 +81,6 @@
     for (const page of [channelPage, groupPage, recordPage]) resetPage(page);
     known.channels.clear();
     known.groups.clear();
-    directoryPage = channelPage;
-    renderDirectory();
   }
 
   function clearRecording() {
@@ -150,7 +151,7 @@
   }
 
   function switchSection(next) {
-    if (!linked) return;
+    if (!linked || reader.saving) return;
     activeSection = next;
     const settings = next === 'settings';
     el('settings-tab').setAttribute('aria-pressed', String(settings));
@@ -197,11 +198,11 @@
       show('retire', true);
     }
     if (linked) {
-      header('Connected', 'Read channel posts and manage client access.', true);
+      header('Connected', 'Read conversation messages and manage client access.', true);
       el('client').value = session.client_id;
       show('manage', true);
       show('sections', true);
-      switchSection('settings');
+      switchSection('messages');
     } else {
       header(state === 'linking' ? 'Linking' : 'Disconnected', 'Link Telegram to set up client permissions.');
       renderLink();
@@ -545,13 +546,6 @@
       const details = node('span', '', '');
       details.append(node('span', '', peer.name || ref),
         node('small', '', ref + (peer.eligible ? '' : ' · Excluded by the service operator')));
-      if (!values) {
-        const row = node('div', 'channel', '');
-        const mark = node('span', 'monogram', Array.from(peer.name || '#')[0].toUpperCase());
-        mark.setAttribute('aria-hidden', 'true');
-        row.append(mark, details);
-        return row;
-      }
       const row = node('label', 'check', '');
       const box = document.createElement('input');
       box.type = 'checkbox';
@@ -589,13 +583,6 @@
     write(statusId, request ? 'Loading ' + kind + '…' : error || (total === undefined ? '' : range));
   }
 
-  function renderDirectory() {
-    for (const kind of ['channels', 'groups']) {
-      el('dir-' + kind).setAttribute('aria-pressed', String(directoryPage.kind === kind));
-    }
-    renderPage(directoryPage, 'joined', 'dir-pager', 'dir-status');
-  }
-
   function renderRecording() {
     if (!recording) return;
     const { groups, snapshot, saving } = recording;
@@ -607,7 +594,6 @@
   }
 
   function renderPages() {
-    renderDirectory();
     if (draft) renderSelection();
     else if (loadedGrant) renderSummary();
     renderRecording();
@@ -677,14 +663,6 @@
         if (document.activeElement === pager && activeSection === 'settings') pager.children[0]?.focus();
       }
     }
-  }
-
-  for (const page of [channelPage, groupPage]) {
-    el('dir-' + page.kind).onclick = () => {
-      directoryPage = page;
-      renderDirectory();
-      if (!page.request && page.total === undefined) loadPage(page, 0, 'dir-pager');
-    };
   }
 
   el('load-recording').onclick = async () => {

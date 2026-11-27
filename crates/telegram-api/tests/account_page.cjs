@@ -82,6 +82,7 @@ async function boot(state = 'linked') {
   const f = fixture();
   await f.reply('/v1/session', owner);
   await f.reply('/v1/account', { state, generation: 'linked-account' });
+  if (state === 'linked') f.el('settings-tab').onclick();
   return f;
 }
 function grant(ids = ['42'], groups = ['chat:42']) {
@@ -111,13 +112,13 @@ test('signed-out owners are directed to sign in without fetching account or read
   assert.equal(f.requests.length, 1);
 });
 
-test('linked account opens settings, revalidates the reader on entry and clears on exit', async () => {
+test('linked account opens Conversations, revalidates the reader on entry and clears on exit', async () => {
   const f = await boot('linked_with_manual_revocation');
   assert.equal(f.el('client').value, 'owner-web');
-  assert.equal(f.el('linked').hidden, false);
+  assert.equal(f.el('linked').hidden, true);
   assert.equal(f.el('retire').hidden, false);
   assert.match(f.el('retire').textContent, /Devices/);
-  assert.equal(f.reader.opens, 0);
+  assert.equal(f.reader.opens, 1);
   f.el('messages-tab').onclick();
   assert.equal(f.reader.visible, true);
   f.el('messages-tab').onclick();
@@ -189,7 +190,7 @@ function pageOf(kind, rows, total = rows.length, generation = 'linked-account') 
 }
 
 function browseChannels(f) {
-  const pager = f.el('dir-pager');
+  const pager = f.el('channel-pager');
   press(pager, texts(pager).includes('Refresh') ? 'Refresh' : 'Browse channels');
 }
 
@@ -334,7 +335,7 @@ test('an expired session clears drafts, joined channels and late responses', asy
   await tick();
   assert.equal(f.reader.visible, false);
   assert.equal(f.el('sections').hidden, true);
-  assert.equal(f.el('joined').children.length, 0);
+  assert.equal(f.el('pick').children.length, 0);
   assert.equal(f.el('client').value, '');
   assert.equal(f.el('client-label').textContent, '');
   assert.equal(f.el('signin').hidden, false);
@@ -356,7 +357,7 @@ test('phone, code and password are posted to their challenge with no retained se
     await f.reply(route, result);
   }
   await f.reply('/v1/account', { state: 'linked_with_revocation_pending' });
-  assert.equal(f.el('linked').hidden, false);
+  assert.equal(f.reader.visible, true);
   assert.match(f.el('retire').textContent, /pending|ending|retry/i);
 });
 
@@ -378,18 +379,17 @@ test('directory rows from a retired generation clear on a conflicting save', asy
   await edit(f);
   browseChannels(f);
   await f.reply('/v1/account/channels?offset=0&limit=100', pageOf('channels', [{ name: 'Private', channel_id: '73', eligible: true }], 1));
-  assert.equal(f.el('joined').children.length, 1);
+  assert.equal(f.el('pick').children.length, 1);
   f.el('send').checked = true;
   f.el('send').onchange();
   f.el('grant').onsubmit(event);
   await f.reply('/v1/account/grants/reader', { error: { code: 'conflict' } }, 409);
-  assert.equal(f.el('joined').children.length, 0);
+  assert.equal(f.el('pick').children.length, 0);
 });
 
 test('a grant from a new generation invalidates an older directory request', async () => {
   const f = await boot();
   await edit(f);
-  f.el('discard').onclick();
   browseChannels(f);
   const oldDirectory = f.requests.at(-1);
   f.el('change').onclick();
@@ -397,7 +397,7 @@ test('a grant from a new generation invalidates an older directory request', asy
   await tick();
   oldDirectory.respond(pageOf('channels', [{ name: 'Old channel', channel_id: '99', eligible: true }], 1));
   await tick();
-  assert.equal(f.el('joined').children.length, 0);
+  assert.equal(f.el('pick').children.length, 0);
   assert.equal(f.el('client-label').textContent, 'other');
 });
 
@@ -411,6 +411,7 @@ test('unlink requires opening the confirmation and clears visible and pending pr
   assert.equal(f.el('connection').hidden, false);
   f.el('cancel-unlink').onclick();
   assert.equal(f.el('connection').hidden, true);
+  f.el('edit').onclick();
   browseChannels(f);
   const late = f.requests.at(-1);
   f.el('messages-tab').onclick();
@@ -422,7 +423,7 @@ test('unlink requires opening the confirmation and clears visible and pending pr
   await f.reply('/v1/account/link', { state: 'manual_revocation' });
   late.respond(pageOf('channels', [{ name: 'Expired', channel_id: '99', eligible: true }], 1));
   await tick();
-  assert.equal(f.el('joined').children.length, 0);
+  assert.equal(f.el('pick').children.length, 0);
   assert.equal(f.el('link').hidden, false);
   assert.equal(f.el('sections').hidden, true);
   assert.match(f.el('retire').textContent, /Devices/);
@@ -512,6 +513,7 @@ test('returning to settings preserves edits for the same link and clears them fo
   const f = fixture();
   await f.reply('/v1/session', owner);
   await f.reply('/v1/account', { state: 'linked', generation: 'linked-account' });
+  f.el('settings-tab').onclick();
   await edit(f);
   browseChannels(f);
   await f.reply('/v1/account/channels?offset=0&limit=100', pageOf('channels', [{ name: 'Private', channel_id: '42', eligible: true }], 1));
@@ -525,7 +527,7 @@ test('returning to settings preserves edits for the same link and clears them fo
     await checking;
     assert.equal(f.el('grant').hidden, generation === 'replacement');
   }
-  assert.equal(f.el('joined').children.length, 0);
+  assert.equal(f.el('pick').children.length, 0);
   assert.equal(f.el('client-label').textContent, '');
   assert.equal(f.el('client-form').hidden, false);
 });
@@ -537,7 +539,7 @@ test('losing access to the owner directory removes the last private page and che
   await f.reply('/v1/account/channels?offset=0&limit=100', pageOf('channels', [{ name: 'Private', channel_id: '73', eligible: true }], 1));
   browseChannels(f);
   await f.reply('/v1/account/channels?offset=0&limit=100', { error: { code: 'unavailable_resource' } }, 404);
-  assert.equal(f.el('joined').children.length, 0);
+  assert.equal(f.el('pick').children.length, 0);
   assert.equal(f.el('client-label').textContent, '');
   await f.reply('/v1/account', { state: 'unlinked' });
   assert.equal(f.el('link').hidden, false);
@@ -602,23 +604,25 @@ test('a late browser-client save refreshes the active reader without switching t
   f.el('messages-tab').onclick();
   await f.reply('/v1/account/grants/owner-web', { ...grant(), revision: 8, send_enabled: true });
   assert.equal(f.el('linked').hidden, true);
-  assert.equal(f.reader.opens, 2);
+  assert.equal(f.reader.opens, 3);
 });
 
 test('browsing groups with no results or a retryable error never changes consent or grants', async () => {
   const f = await boot();
-  f.el('dir-groups').onclick();
+  await edit(f);
+  press(f.el('group-pager'), 'Browse groups');
   await f.reply('/v1/account/groups?offset=0&limit=100', { error: { code: 'timeout' } }, 504);
-  assert.match(f.el('dir-status').textContent, /timed out/);
-  press(f.el('dir-pager'), 'Browse groups');
+  assert.match(f.el('group-status').textContent, /timed out/);
+  press(f.el('group-pager'), 'Browse groups');
   await f.reply('/v1/account/groups?offset=0&limit=100', pageOf('groups', []));
-  assert.match(f.el('dir-status').textContent, /No joined groups/);
+  assert.match(f.el('group-status').textContent, /No joined groups/);
   assert.ok(f.requests.every(req => req.options.method === 'GET'));
 });
 
 test('keyboard paging retains focus on an available control after a directory reload', async () => {
   const f = await boot();
-  const pager = f.el('dir-pager');
+  await edit(f);
+  const pager = f.el('channel-pager');
   pager.children[0].focus();
   press(pager, 'Browse channels');
   await f.reply('/v1/account/channels?offset=0&limit=100', pageOf('channels', [], 0));
@@ -668,10 +672,11 @@ test('a slower directory reply cannot reenable a group excluded by a newer reque
   f.el('load-recording').onclick();
   await f.reply('/v1/account/recordings', { generation: 'linked-account', revision: 0, group_refs: [] });
   const first = f.requests.at(-1);
-  f.el('dir-groups').onclick();
+  await edit(f);
+  press(f.el('group-pager'), 'Browse groups');
   await f.reply('/v1/account/groups?offset=0&limit=100', pageOf('groups', [{ ...groups[0], eligible: false }]));
   first.respond(pageOf('groups', [groups[0]]));
   await tick();
   assert.equal(f.el('record-pick').children[0].children[0].disabled, true);
-  assert.match(texts(f.el('joined')).join(' '), /Excluded by the service operator/);
+  assert.match(texts(f.el('group-pick')).join(' '), /Excluded by the service operator/);
 });

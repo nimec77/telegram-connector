@@ -21,6 +21,7 @@ enum Listing {
     Dialogs,
     ConfirmedChannels,
     JoinedGroups,
+    JoinedConversations,
 }
 
 impl Listing {
@@ -29,7 +30,8 @@ impl Listing {
             Self::Dialogs => true,
             Self::ConfirmedChannels => peer.id().kind() == PeerKind::Channel,
             // Group.raw retains the membership flags and forbidden variants from GetDialogs.
-            Self::JoinedGroups => {
+            Self::JoinedConversations if matches!(peer, Peer::Channel(_)) => true,
+            Self::JoinedGroups | Self::JoinedConversations => {
                 matches!(peer, Peer::Group(group) if super::ops_groups::joined_group(&group.raw))
             }
         }
@@ -44,6 +46,22 @@ impl TelegramClient {
     ) -> Result<crate::telegram::ChannelPage, Error> {
         self.channels_page(limit, offset, |_| true, Listing::JoinedGroups)
             .await
+    }
+
+    pub(crate) async fn get_joined_conversations(
+        &self,
+        limit: u32,
+        offset: u32,
+        search: &str,
+    ) -> Result<crate::telegram::ChannelPage, Error> {
+        let query = search.trim().to_lowercase();
+        self.channels_page(
+            limit,
+            offset,
+            |channel| query.is_empty() || channel.name.as_str().to_lowercase().contains(&query),
+            Listing::JoinedConversations,
+        )
+        .await
     }
 
     pub(super) async fn get_subscribed_channels_impl(
@@ -82,7 +100,7 @@ impl TelegramClient {
                 let dialogs = self.fixture_dialogs(dialogs);
                 let mut dialogs = dialogs;
                 let mut pending = Vec::new();
-                let confirm_channels = matches!(listing, Listing::ConfirmedChannels);
+                let batch_memberships = matches!(listing, Listing::ConfirmedChannels | Listing::JoinedConversations);
 
                 while let Some(dialog) = dialogs.next().await.map_err(|e| {
                     if !matches!(listing, Listing::Dialogs) {
@@ -101,14 +119,20 @@ impl TelegramClient {
                     channel.last_message_date = dialog.last_message.as_ref()
                         .filter(|message| matches!(listing, Listing::Dialogs) || message.peer_id() == peer.id())
                         .and_then(message_timestamp);
-                    if confirm_channels {
-                        if let Some(reference) = peer.to_ref().await.map_err(|_| {
-                            Error::TelegramApi("Could not read the channel reference".into())
-                        })?
-                            && reference.id == peer.id()
-                        {
-                            pending.push((reference, channel));
-                        }
+                    if batch_memberships {
+                        // The SDK normalizes forbidden broadcasts. Recheck their raw membership
+                        // in batches while preserving dialog order with already-confirmed groups.
+                        let reference = if matches!(listing, Listing::JoinedConversations) && matches!(peer, Peer::Group(_)) {
+                            None
+                        } else {
+                            let Some(reference) = peer.to_ref().await.map_err(|_| {
+                                Error::TelegramApi("Could not read the channel reference".into())
+                            })?.filter(|reference| reference.id == peer.id()) else {
+                                continue;
+                            };
+                            Some(reference)
+                        };
+                        pending.push((reference, channel));
                         if pending.len() == JOINED_LOOKUP_BATCH {
                             self.admit_confirmed_channels(&mut pending, &mut builder).await?;
                         }
@@ -136,17 +160,20 @@ impl TelegramClient {
 
     async fn admit_confirmed_channels(
         &self,
-        pending: &mut Vec<(PeerRef, crate::telegram::Channel)>,
+        pending: &mut Vec<(Option<PeerRef>, crate::telegram::Channel)>,
         builder: &mut ChannelPageBuilder,
     ) -> Result<(), Error> {
         let confirmed = self
             .current_joined_channel_ids(
-                pending.iter().map(|(reference, _)| *reference).collect(),
+                pending
+                    .iter()
+                    .filter_map(|(reference, _)| *reference)
+                    .collect(),
                 JoinedChannelKind::BroadcastOrSupergroup,
             )
             .await?;
-        for (_, channel) in pending.drain(..) {
-            if confirmed.contains(&channel.id) {
+        for (reference, channel) in pending.drain(..) {
+            if reference.is_none() || confirmed.contains(&channel.id) {
                 builder.admit(channel);
             }
         }

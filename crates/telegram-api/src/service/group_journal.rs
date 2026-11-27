@@ -10,6 +10,9 @@ use telegram_core::telegram::session_storage::prepare_private_database;
 use tokio::sync::Mutex;
 
 mod cursor;
+mod messages;
+
+pub(super) use messages::{MessagePageResult, valid_message_cursor};
 
 pub(super) use cursor::valid_cursor;
 use cursor::{CursorKeys, new_stream_id};
@@ -133,8 +136,13 @@ impl GroupJournal {
                     .await
                     .map_err(unavailable)?;
             }
-            1 => {}
+            1 | 2 => {}
             _ => return Err(StorageError::Unavailable),
+        }
+        if version < 2 {
+            db.execute_transactional_batch(include_str!("group_journal/messages.sql"))
+                .await
+                .map_err(unavailable)?;
         }
         Ok(Self {
             db: Mutex::new(db),

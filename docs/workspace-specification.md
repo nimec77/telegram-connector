@@ -61,8 +61,9 @@ basic groups and supergroups from Telegram. Preserve typed group references even
 numeric IDs collide. Directory rows expose operator eligibility independently of
 the caller's client grant. An omitted deployment allowlist permits owner selection,
 an empty array denies its category, and a populated array limits the selection.
-New client grants and recording choices start empty. Channel messages in the browser
-use the browser registration's own read grant. Merge history pages only with the
+New client grants and recording choices start empty. The Conversations reader uses
+the browser registration's own read grant for channel history and its explicit group
+grant for recorded text. Merge history pages only with the
 same account-generation and grant-revision response version, using separate cursors
 and channel-local message identities.
 

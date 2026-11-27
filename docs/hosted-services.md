@@ -56,6 +56,7 @@ Create a private API JSON file using your issuer registrations and Telegram appl
     "data_root": "/srv/telegram-private",
     "telegram": {"api_id": 12345, "api_hash": "REPLACE_WITH_PRIVATE_APP_HASH"},
     "registered_clients": ["telegram-account", "personal-reader", "remote-assistant"],
+    "client_names": {"telegram-account":"Account browser","personal-reader":"Personal reader","remote-assistant":"Remote assistant"},
     "group_changes": {"retention_seconds": 86400, "retention_bytes": 67108864},
     "discovery_clients": [],
     "sending_enabled": false,
@@ -144,11 +145,15 @@ location = /v1/uploads {
 
 Open `/account` and sign in via `/auth/start`. The callback establishes a Secure, HttpOnly, SameSite=Lax owner cookie and redirects to `/account`, where you can enter the Telegram phone number, code and optional two-step password. A link challenge lasts up to five minutes. The browser session lasts at most fifteen minutes and expires on process restart. Owner mutations require the HTTPS Origin, the session's `X-CSRF-Token` and `telegram.link`.
 
-In **Account settings**, load a registered client's permissions and choose channels or groups by name. The directories are fetched from Telegram and show whether an operator restriction applies. The page loads the grant with `GET /v1/account/grants/{client}` before replacing it with `PUT` on the same path. A new link starts with empty grants at revision 0. Copy the opaque `generation` and map the returned `revision` to `expected_revision`. Include the owner cookie, HTTPS Origin and `X-CSRF-Token` on the `PUT`. A stale generation or concurrent edit returns HTTP 409. Reload the grant and review the changes before saving.
+Open **Conversations** and search for a Telegram group or channel by name. Select it to read its messages or see which permission it needs. A supergroup appears once. Expand its details to find the typed peer reference and client IDs.
 
-The owner directories are also available through `GET /v1/account/channels` and `GET /v1/account/groups`. Each accepts `offset` and `limit` (1–100) and returns the active `generation`, a full filtered-category total, and the page's rows with an `eligible` boolean. A false value means the operator excluded that conversation. The directories require an authenticated same-origin owner session with `telegram.link`. For the combined message reader, use `GET /v1/channels` and the individual channel histories under the browser client's read grant. Match the opaque `X-Telegram-Read-Version` headers for the list and each history page before combining results.
+Under **Access and recording**, choose **Read in this browser** for the signed-in browser registration. Choose **Allow an application to read** and select the intended client to give that application access. For a supergroup, the application can receive Telegram history and recorded changes independently. Optional `hosted.client_names` entries provide display names for registered IDs. For a basic group, select **Start recording new messages** to capture future changes. Review and save the choices, then check the messages in the same panel. Sending is a separate grant in **Account settings**. Only the service operator can change deployment restrictions or the browser registration’s OAuth scopes.
 
-To read posts on the account page, grant the browser registration read access to the intended channels. The registration must have `telegram.read`. Open **Channel messages** and select one or more channels. This selection filters your view. Each post shows its source, UTC timestamp, text and attachment type when present. **Load older messages** uses each channel's own history cursor. If a request times out or returns a partial page, the reader identifies the affected channel and lets you continue.
+Broadcasts and supergroups support Telegram history. Recorded groups can show retained message text, including edits and deletions. An empty new recording shows when it started. Selections upgraded from v0.29.0 can have an unknown start time. Gaps and expired entries limit the available history. Refresh to recheck access and read the current messages. If the recording changes while you are paging back, the reader returns to the latest page so it can apply edits and deletions.
+
+The same-origin `GET /v1/account/conversations` accepts `q` (name substring), `offset` and `limit` (1–100). It returns the generation, matching total, typed peers, policy flags and registered clients. The existing `/v1/account/channels` and `/v1/account/groups` owner directories remain available. Directory access requires `telegram.link`. Reading content also requires `telegram.read` and the browser registration's own grant. For recorded text, request `GET /v1/account/groups/{group_ref}/messages` using the owner session.
+
+To edit grants directly, read `GET /v1/account/grants/{client}` and then `PUT` to the same path. A new link starts with revision 0. Include the owner cookie, HTTPS Origin, CSRF token, current `generation` and returned `revision` as `expected_revision`. On HTTP 409, reload the current grant and review the changes.
 
 ```json
 {"generation":"COPY_FROM_GRANT_RESPONSE","expected_revision":0,"read":{"kind":"channels","channel_ids":["42","73"]},"send_enabled":false}
@@ -222,7 +227,7 @@ In **Account settings**, select up to 20 joined groups for **Record changes**. T
 
 For API clients, list joined groups with `GET /v1/account/groups`. The same numeric ID can identify different peers, so retain the typed reference, for example `chat:42` or `supergroup:42`. Read the recording selection with `GET /v1/account/recordings` and replace it with `PUT /v1/account/recordings` using the returned `generation`, `revision` as `expected_revision`, and the desired `group_refs`. Saving an empty array stops recording all groups for that link. The separate client grant also uses `group_refs`. Omitting it on a grant update preserves the existing grant. Channel read grants, including `all_joined`, do not grant journal access.
 
-A supergroup can appear in both directories. Its channel ID selects ordinary message history. Its `supergroup:` reference selects recording and access to the change journal.
+A supergroup has one entry in **Conversations**. Its channel ID selects ordinary message history. Its `supergroup:` reference selects recording and access to the change journal.
 
 Capture runs while the service is active and the linked account is a member of a selected, eligible group. It continues without an HTTP reader. Applying a narrower group allowlist on restart removes excluded groups from the recording selection. If the operator permits one again, the owner can select it to start a fresh recording period. Set `max_accounts` to accommodate actively recording accounts and other concurrent users. Recording observes changes going forward. Importing historical messages is a separate operation.
 

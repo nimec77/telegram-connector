@@ -16,7 +16,7 @@ async fn owner_group_directory_is_origin_bound_charged_and_generation_scoped() {
     let root = tempfile::tempdir().expect("account root");
     let config = serde_json::from_value(json!({
         "data_root":root.path(), "telegram":{"api_id":1,"api_hash":"fixture"},
-        "registered_clients":["browser-client"], "eligible_groups":["chat:42","supergroup:99"],
+        "registered_clients":["browser-client"], "client_names":{"browser-client":"Web reader"}, "eligible_groups":["chat:42","supergroup:99"],
         "eligible_channels":["7"],
         "rate_limiting":{"max_tokens":8,"refill_rate":0.001}
     }))
@@ -198,4 +198,72 @@ async fn owner_group_directory_is_origin_bound_charged_and_generation_scoped() {
     assert_eq!(channels["channels"][1]["channel_id"], "42");
     assert_eq!(channels["channels"][1]["eligible"], false);
     assert_eq!(limiter.available_tokens().floor(), 4.);
+    let conversations = |query: &str| {
+        http.get(format!("{base}/v1/account/conversations{query}"))
+            .header(header::COOKIE, &session)
+            .header("sec-fetch-site", "same-origin")
+    };
+    for invalid in ["?limit=0".to_string(), format!("?q={}", "a".repeat(257))] {
+        assert_eq!(
+            conversations(&invalid)
+                .send()
+                .await
+                .expect("bad search")
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        conversations("")
+            .header(header::ORIGIN, "https://other.example")
+            .send()
+            .await
+            .expect("cross-origin directory")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let page: Value = conversations("")
+        .send()
+        .await
+        .expect("directory")
+        .error_for_status()
+        .expect("unified directory")
+        .json()
+        .await
+        .expect("directory body");
+    assert_eq!(page["generation"], generation.id());
+    assert_eq!(page["total"], 3);
+    assert_eq!(
+        page["conversations"],
+        json!([
+            {"peer_ref":"channel:7","name":"Broadcast","history_eligible":true,"recording_eligible":false},
+            {"peer_ref":"chat:42","name":"Small group","history_eligible":false,"recording_eligible":true},
+            {"peer_ref":"supergroup:42","name":"Book club","history_eligible":false,"recording_eligible":false},
+        ])
+    );
+    assert_eq!(
+        page["clients"],
+        json!([{"id":"browser-client","name":"Web reader"}])
+    );
+    let found: Value = conversations("?q=CLUB&limit=1")
+        .send()
+        .await
+        .expect("search")
+        .error_for_status()
+        .expect("search success")
+        .json()
+        .await
+        .expect("search result");
+    assert_eq!(found["total"], 1);
+    assert_eq!(found["conversations"][0], page["conversations"][2]);
+    assert_eq!(limiter.available_tokens().floor(), 2.);
+    assert!(
+        hosted
+            .store
+            .recordings(&generation)
+            .await
+            .expect("selections")
+            .groups
+            .is_empty()
+    );
 }

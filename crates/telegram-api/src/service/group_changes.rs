@@ -245,27 +245,14 @@ pub(super) async fn read(
         return Err(ApiError::new(ErrorCode::Unauthenticated));
     }
     let access = ReadAccess::authorize(&state, &headers).await?;
-    if !access.hosted.groups.allows(group)
-        || access.grant.group_refs.binary_search(&group_ref).is_err()
-    {
-        return Err(ApiError::new(ErrorCode::UnavailableResource));
-    }
+    require_group(&access, group, &group_ref)?;
     let deadline = access.opening_context().deadline();
     let work = async {
         let mut grant_changes = access.hosted.grant_changes.subscribe();
         let mut consent_changes = access.hosted.groups.consent_changes.subscribe();
-        let consent = access
-            .hosted
-            .store
-            .recordings(&access.generation)
-            .await?
-            .groups
-            .get(&group_ref)
-            .copied()
-            .ok_or(ApiError::new(ErrorCode::UnavailableResource))?;
+        let consent = recording(&access, &group_ref).await?;
         let current_consent = async || {
-            let recordings = access.hosted.store.recordings(&access.generation).await?;
-            if recordings.groups.get(&group_ref) == Some(&consent) {
+            if recording(&access, &group_ref).await? == consent {
                 Ok(())
             } else {
                 Err(ApiError::new(ErrorCode::UnavailableResource))
@@ -285,9 +272,7 @@ pub(super) async fn read(
         let fetch = async {
             let lease = access.lease().await?;
             require_membership(&lease, group).await?;
-            let principal = access.identity.principal();
-            let binding = serde_json::to_string(&(principal.issuer(), principal.subject()))
-                .map_err(|_| ApiError::new(ErrorCode::Unavailable))?;
+            let binding = cursor_binding(&access)?;
             let monitoring = &access.hosted.groups;
             let wait_started = Instant::now();
             // Leave time for the membership check needed to publish a waited page.
@@ -352,6 +337,42 @@ pub(super) async fn read(
         _ = access.hosted.cancellation.cancelled() => Err(ApiError::new(ErrorCode::Unavailable)),
         result = work => result,
     }
+}
+
+pub(super) fn require_group(
+    access: &ReadAccess,
+    group: GroupRef,
+    name: &str,
+) -> Result<(), ApiError> {
+    if access.hosted.groups.allows(group)
+        && access
+            .grant
+            .group_refs
+            .binary_search_by(|id| id.as_str().cmp(name))
+            .is_ok()
+    {
+        Ok(())
+    } else {
+        Err(ApiError::new(ErrorCode::UnavailableResource))
+    }
+}
+
+pub(super) async fn recording(access: &ReadAccess, name: &str) -> Result<RecordingStart, ApiError> {
+    access
+        .hosted
+        .store
+        .recordings(&access.generation)
+        .await?
+        .groups
+        .get(name)
+        .copied()
+        .ok_or(ApiError::new(ErrorCode::UnavailableResource))
+}
+
+pub(super) fn cursor_binding(access: &ReadAccess) -> Result<String, ApiError> {
+    let principal = access.identity.principal();
+    serde_json::to_string(&(principal.issuer(), principal.subject()))
+        .map_err(|_| ApiError::new(ErrorCode::Unavailable))
 }
 
 pub(super) async fn require_membership(

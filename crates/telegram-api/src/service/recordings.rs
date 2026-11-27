@@ -154,6 +154,7 @@ async fn update(
                 RecordingStart {
                     epoch: revision,
                     pts,
+                    started_at: Some(telegram_core::UtcTimestamp::now().unix_seconds()),
                 },
             );
         }

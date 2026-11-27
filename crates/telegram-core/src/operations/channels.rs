@@ -293,6 +293,30 @@ impl<T: TelegramClientTrait, R: RateLimiterTrait> AccountOperations<T, R> {
 }
 
 impl<R: RateLimiterTrait> AccountOperations<TelegramClient, R> {
+    /// Search current basic groups, supergroups and broadcast channels by display name.
+    /// Pagination applies to matching conversations in Telegram dialog order.
+    ///
+    /// # Errors
+    /// Returns a validation, admission, deadline or Telegram failure.
+    pub async fn list_conversations(
+        &self,
+        limit: u32,
+        offset: u32,
+        search: &str,
+        context: &OperationContext,
+    ) -> Result<ChannelPage, Error> {
+        if !(1..=100).contains(&limit) || search.len() > 256 {
+            return Err(Error::InvalidInput("Invalid conversation query".into()));
+        }
+        self.channel_read(
+            context,
+            self.limits.history_timeout,
+            "list_conversations",
+            self.client.get_joined_conversations(limit, offset, search),
+        )
+        .await
+    }
+
     /// List joined basic groups and supergroups in dialog order after one account charge.
     /// The offset and total count only groups whose current dialog confirms membership.
     ///

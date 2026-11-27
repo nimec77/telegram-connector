@@ -2,8 +2,16 @@ use super::*;
 use crate::service::group_journal::{PageResult, Retention};
 use telegram_core::test_helpers::{raw_tl_message, raw_tl_message_grouped, raw_tl_user};
 
-const FIRST: RecordingStart = RecordingStart { epoch: 1, pts: 0 };
-const RESUMED: RecordingStart = RecordingStart { epoch: 3, pts: 2 };
+const FIRST: RecordingStart = RecordingStart {
+    epoch: 1,
+    pts: 0,
+    started_at: None,
+};
+const RESUMED: RecordingStart = RecordingStart {
+    epoch: 3,
+    pts: 2,
+    started_at: None,
+};
 const CHAT: GroupRef = GroupRef::Chat(42);
 const SUPERGROUP: GroupRef = GroupRef::Supergroup(42);
 const GENERATION: &str = "test-generation";
@@ -628,7 +636,11 @@ async fn resumed_supergroup_rejects_delayed_differences_from_before_consent() {
         })
         .await
         .unwrap();
-    let current = RecordingStart { epoch: 3, pts: 100 };
+    let current = RecordingStart {
+        epoch: 3,
+        pts: 100,
+        started_at: None,
+    };
     capture
         .replace_selection(
             [(CHAT, FIRST), (SUPERGROUP, current)].into(),
@@ -734,7 +746,15 @@ async fn opt_in_uses_the_sampled_head_and_reports_coverage_already_passed_by_the
     let capture = Capture::new(
         journal.clone(),
         GENERATION.into(),
-        [(channel, RecordingStart { epoch: 1, pts: 100 })].into(),
+        [(
+            channel,
+            RecordingStart {
+                epoch: 1,
+                pts: 100,
+                started_at: None,
+            },
+        )]
+        .into(),
         [channel].into(),
         Arc::new(Notify::new()),
         Arc::new(AtomicBool::new(false)),

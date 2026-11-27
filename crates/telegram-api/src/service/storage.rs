@@ -121,6 +121,9 @@ pub enum RetirementOutcome {
 pub(super) struct RecordingStart {
     pub(super) epoch: u64,
     pub(super) pts: i32,
+    // Version 0.29 recordings have no known wall-clock opt-in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) started_at: Option<i64>,
 }
 
 /// Owner selection for one active generation.
@@ -896,6 +899,50 @@ mod group_grant_tests {
     };
 
     #[tokio::test]
+    async fn legacy_recording_keeps_its_consent_and_unknown_start_time() {
+        let root = tempfile::tempdir().unwrap();
+        let store = AccountStore::open(root.path()).await.unwrap();
+        let account = store.start("issuer", "owner").await.unwrap();
+        store.activate(&account, 1).await.unwrap();
+        store
+            .db
+            .lock()
+            .await
+            .execute(
+                "UPDATE generations SET recording_revision=3, recording_groups=?2 WHERE id=?1",
+                [account.id(), r#"{"chat:7":{"epoch":2,"pts":321}}"#],
+            )
+            .await
+            .unwrap();
+        drop(store);
+        let store = AccountStore::open(root.path()).await.unwrap();
+        let mut settings = store.recordings(&account).await.unwrap();
+        assert_eq!(settings.revision, 3);
+        assert_eq!(
+            settings.groups["chat:7"],
+            RecordingStart {
+                epoch: 2,
+                pts: 321,
+                started_at: None
+            }
+        );
+        settings.revision += 1;
+        settings.groups.insert(
+            "chat:8".into(),
+            RecordingStart {
+                epoch: 4,
+                pts: 322,
+                started_at: Some(1_700_000_000),
+            },
+        );
+        store.save_recordings(&account, 3, &settings).await.unwrap();
+        assert_eq!(
+            store.recordings(&account).await.unwrap().groups,
+            settings.groups
+        );
+    }
+
+    #[tokio::test]
     async fn recording_metadata_survives_restart_and_sweeps_only_selected_accounts() {
         let root = tempfile::tempdir().expect("private root");
         let store = AccountStore::open(root.path()).await.unwrap();
@@ -906,7 +953,15 @@ mod group_grant_tests {
         assert!(store.recording_accounts("").await.unwrap().is_empty());
         let settings = RecordingSettings {
             revision: 1,
-            groups: [("chat:2".to_string(), RecordingStart { epoch: 1, pts: 100 })].into(),
+            groups: [(
+                "chat:2".to_string(),
+                RecordingStart {
+                    epoch: 1,
+                    pts: 100,
+                    started_at: Some(1_700_000_000),
+                },
+            )]
+            .into(),
         };
         store.save_recordings(&first, 0, &settings).await.unwrap();
         assert!(matches!(

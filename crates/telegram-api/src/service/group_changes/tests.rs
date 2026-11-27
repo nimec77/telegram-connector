@@ -73,8 +73,12 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         admin_rights: None,
         default_banned_rights: None,
     };
+    let restricted = tl::types::Chat {
+        id: 44,
+        ..basic.clone()
+    };
     client.set_metadata_fixture(MetadataFixture {
-        dialogs: vec![basic.into(), supergroup.into()],
+        dialogs: vec![basic.into(), supergroup.into(), restricted.into()],
         ..MetadataFixture::default()
     });
     let client = Arc::new(client);
@@ -192,6 +196,61 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         .expect("select joined groups");
     assert_eq!(selected.status(), StatusCode::OK);
     assert_eq!(selected.json::<Value>().await.unwrap()["revision"], 1);
+    let browser_page_query = |group: &str, query: &str| {
+        http.get(format!("{base}/v1/account/groups/{group}/messages{query}"))
+            .header(header::COOKIE, &session)
+            .header(header::ORIGIN, "https://service.example")
+    };
+    let browser_page = |group: &str| browser_page_query(group, "");
+    assert_eq!(
+        browser_page("chat:42").send().await.unwrap().status(),
+        StatusCode::NOT_FOUND,
+        "the adapter's explicit grant cannot authorize the browser"
+    );
+    hosted
+        .store
+        .update_grant_with_groups(
+            &generation,
+            "browser-client",
+            update(0),
+            Some(vec!["chat:42".into(), "supergroup:42".into()]),
+        )
+        .await
+        .expect("grant browser access");
+    for (group, expected) in [
+        ("chat:42", "basic edit"),
+        ("supergroup:42", "supergroup edit"),
+    ] {
+        let response = browser_page(group).send().await.expect("browser messages");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["x-telegram-read-version"]
+                .to_str()
+                .unwrap(),
+            format!("{}:1", generation.id())
+        );
+        let page: Value = response.json().await.expect("recorded message page");
+        assert_eq!(page["messages"][0]["text"], expected);
+        assert!(page["recording_started_at"].is_string());
+    }
+    assert_eq!(
+        browser_page("chat:42")
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN,
+        "the browser route refuses adapter credentials"
+    );
+    assert_eq!(
+        browser_page_query("chat:42", "?limit=0")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(
         put(generation.id(), 0, json!([])).await.unwrap().status(),
         StatusCode::CONFLICT
@@ -284,6 +343,11 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         .await
         .expect("stop one group");
     assert_eq!(stopped_settings.status(), StatusCode::OK);
+    assert_eq!(
+        browser_page("chat:42").send().await.unwrap().status(),
+        StatusCode::NOT_FOUND,
+        "the browser loses access when recording stops"
+    );
     let response = tokio::time::timeout(Duration::from_secs(2), stopped)
         .await
         .expect("recording stop woke pending request")
@@ -312,11 +376,21 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         let _transition = hosted.transition.lock().await;
         hosted
             .store
+            .update_grant_with_groups(&generation, "browser-client", update(1), Some(Vec::new()))
+            .await
+            .expect("revoke browser grant");
+        hosted
+            .store
             .update_grant_with_groups(&generation, "read-client", update(1), Some(Vec::new()))
             .await
             .expect("revoke while waiting");
         let _ = hosted.grant_changes.send(());
     }
+    assert_eq!(
+        browser_page("chat:42").send().await.unwrap().status(),
+        StatusCode::NOT_FOUND,
+        "the open browser session loses its revoked read grant"
+    );
     let response = tokio::time::timeout(Duration::from_secs(2), pending)
         .await
         .expect("revocation woke the poll")
@@ -389,6 +463,82 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
     assert_eq!(expired["error"]["code"], "cursor_expired");
     assert_eq!(expired["base_seq"], "0");
     assert_ne!(expired["stream_id"], basic.stream_id);
+
+    // Choices retained from an earlier deployment can include a group the account
+    // has since left and another that the new operator policy excludes.
+    let mut settings = hosted.store.recordings(&replacement).await.unwrap();
+    let start = settings.groups["chat:42"];
+    settings.revision += 1;
+    settings.groups.insert("chat:43".into(), start);
+    settings.groups.insert("chat:44".into(), start);
+    hosted
+        .store
+        .save_recordings(&replacement, 1, &settings)
+        .await
+        .unwrap();
+    hosted
+        .store
+        .update_grant_with_groups(
+            &replacement,
+            "browser-client",
+            update(0),
+            Some(vec!["chat:42".into(), "chat:43".into(), "chat:44".into()]),
+        )
+        .await
+        .unwrap();
+    let waiting = browser_page("chat:42").send().await.unwrap();
+    assert_eq!(waiting.status(), StatusCode::OK);
+    let waiting: Value = waiting.json().await.unwrap();
+    assert_eq!(waiting["messages"], json!([]));
+    assert_eq!(waiting["has_changes"], false);
+    assert!(waiting["recording_started_at"].is_string());
+    for group in ["chat:43", "chat:44"] {
+        let denied = browser_page(group).send().await.unwrap();
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND, "{group}");
+        assert_eq!(
+            denied.json::<Value>().await.unwrap(),
+            json!({"error":{"code":"unavailable_resource"}})
+        );
+    }
+    let edits = ["101", "102"].map(|id| PendingChange {
+        source: Some(format!("edit-{id}")),
+        change: Change::Edited {
+            message_id: id.into(),
+            edited_at: "2026-11-21T10:04:01Z".into(),
+            text: format!("Text for {id}"),
+        },
+    });
+    journal
+        .append(replacement.id(), "chat:42", edits.into())
+        .await
+        .unwrap();
+    let first = browser_page_query("chat:42", "?limit=1")
+        .send()
+        .await
+        .unwrap();
+    let first: Value = first.json().await.unwrap();
+    assert_eq!(first["messages"][0]["text"], "Text for 102");
+    let before = format!("?before={}", first["next_cursor"].as_str().unwrap());
+    let second = browser_page_query("chat:42", &before).send().await.unwrap();
+    let second: Value = second.json().await.unwrap();
+    assert_eq!(second["messages"][0]["text"], "Text for 101");
+    assert_eq!(
+        put(replacement.id(), 2, json!([])).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        put(replacement.id(), 3, json!(["chat:42"]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let expired = browser_page_query("chat:42", &before).send().await.unwrap();
+    assert_eq!(expired.status(), StatusCode::GONE);
+    assert_eq!(
+        expired.json::<Value>().await.unwrap(),
+        json!({"error":{"code":"cursor_expired"}})
+    );
 
     hosted.cancellation.cancel();
 }

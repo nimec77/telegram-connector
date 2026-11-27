@@ -24,258 +24,436 @@ class Element {
   }
 }
 
+const directory = [
+  { peer_ref: 'chat:42', name: 'TaxMax', history_eligible: false, recording_eligible: true },
+  { peer_ref: 'supergroup:42', name: 'TL', history_eligible: true, recording_eligible: true },
+  { peer_ref: 'channel:9', name: 'News', history_eligible: true, recording_eligible: false },
+  { peer_ref: 'chat:8', name: 'Restricted', history_eligible: false, recording_eligible: false },
+];
+const clients = [{ id: 'web', name: 'Account browser' }, { id: 'app', name: 'Ledger' }];
+const grant = (ids = [], refs = []) => ({ generation: 'link', revision: 4,
+  read: ids.length ? { kind: 'channels', channel_ids: ids } : { kind: 'none' }, group_refs: refs, send_enabled: true });
+const recording = refs => ({ generation: 'link', revision: 3, group_refs: refs });
+const recorded = (text, id = 17) => ({ message_id: id, text, author: { display_name: 'Rowan' }, posted_at: '2026-11-27T10:10:00Z' });
+const post = (text, id = 17, channel_id = '42') => ({ channel_id, id, text, timestamp: '2026-11-27T10:10:00Z' });
+const journal = (messages, extra = {}) => ({ messages, projection_version: 'original', has_changes: messages.length > 0,
+  recording_started_at: '2026-11-26T06:30:00Z', retained_from: '2026-11-26T07:00:00Z', has_gap: false, ...extra });
+
 function fixture() {
   const script = fs.readFileSync(path.join(service, 'account-reader.js'), 'utf8');
   const markup = fs.readFileSync(path.join(service, 'account-reader.html'), 'utf8');
   const elements = new Map(Array.from(markup.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"[^>]*>/g),
     ([attrs, tag, id]) => [id, Object.assign(new Element(tag), { hidden: /\bhidden\b/.test(attrs) })]));
-  const el = id => {
-    assert.ok(elements.has(id), `Missing element ${id}`);
-    return elements.get(id);
-  };
+  const el = id => { assert.ok(elements.has(id), 'Missing element ' + id); return elements.get(id); };
   el('reader').querySelector = selector => el(selector.slice(1));
-  const requests = [];
   const document = { getElementById: el, createElement: tag => new Element(tag) };
-  const factory = vm.runInNewContext(`${script}\ncreateAccountReader`, { document, AbortController });
-  const reader = factory((url, method, body, signal) => new Promise((resolve, reject) => {
-    assert.equal(method, 'GET');
-    assert.equal(body, undefined);
-    requests.push({ url, signal, resolve: body => resolve({ readVersion: 'first-revision', ...body }), reject });
-  }));
-  const toggle = (id, checked) => {
-    const input = el('source-list').find('input').find(input => input.value === id);
-    assert.ok(input, `Missing channel ${id}`);
-    input.checked = checked;
-    input.onchange();
+  const requests = [], timers = new Map();
+  let timer = 0;
+  const factory = vm.runInNewContext(script + '\ncreateAccountReader', { document, AbortController,
+    setTimeout: fn => (timers.set(++timer, fn), timer), clearTimeout: id => timers.delete(id) });
+  const reader = factory((url, method = 'GET', body, signal) => new Promise((resolve, reject) => {
+    requests.push({ url, method, body, signal, resolve, reject });
+  }), () => ({ generation: 'link', client_id: 'web', scopes: ['telegram.read'] }));
+  const respond = (url, body) => {
+    const request = requests.find(r => r.url === url && !r.done && !r.signal?.aborted);
+    assert.ok(request, 'Expected request ' + url + ', received ' + requests.map(r => r.url));
+    request.done = true;
+    request.resolve(body);
   };
-  const open = async channels => {
-    const opening = reader.open();
-    requests.at(-1).resolve({ channels, total: channels.length });
-    await opening;
+  const open = async (peers = directory, total = peers.length) => {
+    reader.open();
+    assert.match(requests.at(-1).url, /^\/v1\/account\/conversations\?/);
+    respond(requests.at(-1).url, { generation: 'link', conversations: peers, total, clients });
+    await settled();
   };
-  return { el, reader, requests, toggle, open, posts: () => el('posts').find('article') };
+  const pick = name => {
+    const button = el('source-list').find('button').find(item => item.textContent === name);
+    assert.ok(button, 'Missing ' + name);
+    button.onclick();
+  };
+  const access = async (browser = grant(), refs = [], app = grant()) => {
+    respond('/v1/account/grants/web', browser);
+    if (requests.some(r => !r.done && !r.signal?.aborted && r.url === '/v1/account/recordings')) respond('/v1/account/recordings', recording(refs));
+    if (requests.some(r => !r.done && !r.signal?.aborted && r.url === '/v1/account/grants/app')) respond('/v1/account/grants/app', app);
+    await settled();
+  };
+  const history = async body => { respond(requests.at(-1).url, { readVersion: 'link:4', ...body }); await settled(); };
+  const check = (id, checked) => { el(id).checked = checked; el(id).onchange(); };
+  return { el, requests, reader, open, respond, pick, access, history, check, timers };
 }
 
-const channel = (channel_id, name) => ({ channel_id, name });
-const message = (channel_id, id, timestamp, text) => ({ channel_id, id, timestamp, text, has_media: false, media_type: 'none' });
-const page = (messages, extra) => ({ messages, partial: false, timed_out: false, ...extra });
-const error = (status, code) => Object.assign(new Error(code), { status, code });
-
-test('only pages through the browser grant, fetching history on selection', async () => {
-  const { el, reader, requests, toggle } = fixture();
-  const opening = reader.open();
-  assert.equal(requests[0].url, '/v1/channels?offset=0&limit=50');
-  const channels = Array.from({ length: 50 }, (_, i) => channel(String(i + 1), `Channel ${i + 1}`));
-  requests[0].resolve({ channels, total: 51 });
-  await opening;
-  assert.equal(requests.length, 1);
-  assert.equal(el('more-sources').hidden, false);
-  assert.match(el('posts').text, /select a channel/i);
-  el('more-sources').onclick();
-  assert.equal(requests[1].url, '/v1/channels?offset=50&limit=50');
-  requests[1].resolve({ channels: [channel('9007199254740993', 'Last')], total: 51 });
+test('one searchable directory uses names, stable typed peers and read-only discovery', async () => {
+  const f = fixture();
+  await f.open([...directory, directory[1]], 6);
+  assert.deepEqual(f.el('source-list').find('button').map(b => b.textContent), ['TaxMax', 'TL', 'News', 'Restricted']);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.el('more-sources').hidden, false);
+  f.el('more-sources').onclick();
+  assert.match(f.requests.at(-1).url, /offset=5/);
+  f.el('search').value = 'tax & max';
+  f.el('search-form').onsubmit({ preventDefault() {} });
+  assert.match(f.requests.at(-1).url, /q=tax%20%26%20max/);
+  f.requests.at(-1).resolve({ generation: 'link', conversations: [], total: 0, clients });
   await settled();
-  assert.equal(el('source-list').find('input').length, 51);
-  assert.equal(el('more-sources').hidden, true);
-  toggle('9007199254740993', true);
-  assert.equal(requests[2].url, '/v1/channels/9007199254740993/messages?limit=20');
-  requests[2].resolve(page([]));
+  f.requests[1].resolve({ generation: 'link', conversations: directory, total: 6, clients });
   await settled();
-  assert.match(el('posts').text, /no messages/i);
-  assert.equal(el('feed-foot').hidden, true);
+  assert.match(f.el('source-status').text, /no .*match/i);
+  assert.equal(f.el('source-list').children.length, 0);
+  assert.ok(f.requests.every(r => r.method === 'GET'));
 });
 
-test('merges by UTC timestamp, groups by UTC day and pages each selected channel independently', async () => {
-  const { el, requests, open, toggle, posts } = fixture();
-  await open([channel('42', '<img>'), channel('73', 'Second')]);
-  toggle('42', true);
-  toggle('73', true);
-  const first = message('42', 11, '2026-11-26T01:13:00+02:00', '<script>');
-  const second = { ...message('73', 11, '2026-11-26T00:01:00Z', ''), has_media: true, media_type: 'video_note' };
-  requests[2].resolve(page([second], { next_before_id: 8 }));
-  requests[1].resolve(page([first], { next_before_id: 10 }));
-  await settled();
-  assert.deepEqual(posts().map(item => item.dataset.key), ['73/11', '42/11']);
-  assert.deepEqual(el('posts').find('h3').map(item => item.textContent), ['26 November 2026', '25 November 2026']);
-  assert.match(posts()[0].text, /Video note/);
-  assert.match(posts()[1].text, /23:13/);
-  assert.match(posts()[1].text, /<script>/);
-  assert.match(posts()[1].text, /<img>/);
-  assert.equal(el('feed-foot').hidden, false);
-  el('older').onclick();
-  assert.deepEqual(requests.slice(3).map(req => req.url), [
-    '/v1/channels/42/messages?limit=20&before_id=10', '/v1/channels/73/messages?limit=20&before_id=8',
-  ]);
-  requests[3].resolve(page([first, message('42', 9, '2026-11-25T22:32:00Z', 'Earlier')]));
-  requests[4].resolve(page([]));
-  await settled();
-  assert.deepEqual(posts().map(item => item.dataset.key), ['73/11', '42/11', '42/9']);
-  assert.equal(el('older').hidden, true);
-  toggle('42', false);
-  assert.deepEqual(posts().map(item => item.dataset.key), ['73/11']);
+test('renders actual group and channel texts, with separate identities even on shared numeric IDs', async () => {
+  const f = fixture();
+  await f.open();
+  f.pick('TaxMax');
+  await f.access(grant(['42'], ['chat:42']), ['chat:42']);
+  assert.match(f.requests.at(-1).url, /groups\/chat%3A42\/messages/);
+  await f.history(journal([recorded('TaxMax test <script>')], { next_cursor: 'older/item', has_gap: true }));
+  assert.match(f.el('posts').text, /TaxMax test <script>/);
+  assert.match(f.el('feed-summary').text, /26 Nov.*2026/);
+  assert.match(f.el('feed-summary').text, /gap/i);
+  f.el('older').onclick();
+  assert.match(f.requests.at(-1).url, /before=older%2Fitem/);
+  await f.history(journal([recorded('TaxMax test <script>'), recorded('Earlier group post', 16)]));
+  assert.equal(f.el('posts').find('article').length, 2);
+  f.pick('TL');
+  assert.equal(f.el('posts').children.length, 0);
+  await f.access(grant(['42'], ['chat:42']), ['chat:42']);
+  assert.match(f.requests.at(-1).url, /channels\/42\/messages/);
+  await f.history({ messages: [post('TL test post')] });
+  assert.match(f.el('posts').text, /TL test post/);
+  assert.doesNotMatch(f.el('posts').text, /TaxMax test/);
+  f.pick('News');
+  await f.access(grant(['9']));
+  await f.history({ messages: [post('Broadcast update', 17, '9')] });
+  assert.match(f.el('posts').text, /Broadcast update/);
 });
 
-test('bounds concurrent reads and discards queued, late and deselected responses', async () => {
-  const { el, reader, requests, open, toggle, posts } = fixture();
-  const ids = ['1', '2', '3', '4'];
-  await open(ids.map(id => channel(id, `Name ${id}`)));
-  for (const id of ids) toggle(id, true);
-  assert.equal(requests.length, 4);
-  toggle('2', false);
-  assert.equal(requests[2].signal.aborted, true);
-  assert.match(requests[4].url, /\/4\/messages/);
-  toggle('2', true);
-  requests[2].resolve(page([message('2', 1, '2026-11-25T00:01:00Z', 'Old selection')]));
-  await settled();
-  assert.equal(posts().length, 0);
-  reader.reset();
-  assert.equal(el('reader').hidden, true);
-  assert.equal(el('source-list').text.trim(), '');
-  for (const req of requests.slice(1)) {
-    assert.equal(req.signal.aborted, true);
-    req.resolve(page([message('1', 1, '2026-11-25T00:01:00Z', 'Previous account')]));
-  }
-  const oldOpening = reader.open();
-  const newOpening = reader.open();
-  assert.equal(requests[5].signal.aborted, true);
-  requests[6].resolve({ channels: [], total: 0 });
-  await newOpening;
-  requests[5].resolve({ channels: [channel('99', 'Old account')], total: 1 });
-  await oldOpening;
-  await settled();
-  assert.equal(requests.length, 7);
-  assert.equal(el('source-list').find('input').length, 0);
-  assert.match(el('source-status').textContent, /read access|readable channels/i);
-  assert.equal(posts().length, 0);
+test('adapter-only visibility, service exclusion and successful waiting have distinct explanations', async () => {
+  const f = fixture();
+  await f.open();
+  f.pick('TaxMax');
+  await f.access(grant(), ['chat:42'], grant([], ['chat:42']));
+  assert.match(f.el('feed-status').text, /Read in this browser/);
+  assert.equal(f.el('app-read').checked, true);
+  assert.equal(f.requests.some(r => r.url.includes('/messages')), false);
+  f.pick('Restricted');
+  assert.match(f.el('feed-status').text, /service operator/i);
+  f.pick('TL');
+  await f.access(grant(['42']));
+  await f.history({ messages: [], partial: true });
+  assert.doesNotMatch(f.el('feed-status').text, /no messages/i);
+  f.pick('TaxMax');
+  await f.access(grant([], ['chat:42']), ['chat:42']);
+  await f.history(journal([]));
+  assert.match(f.el('feed-status').text, /Waiting for the first new message/);
+  assert.match(f.el('feed-summary').text, /26 Nov.*2026/);
 });
 
-test('retains successful posts and retries incomplete pages only on demand', async () => {
-  const { el, requests, open, toggle, posts } = fixture();
-  await open([channel('42', 'March'), channel('73', 'Notes')]);
-  toggle('42', true);
-  toggle('73', true);
-  requests[1].resolve(page([message('42', 5, '2026-11-25T00:00:00Z', 'Partial')], { partial: true, timed_out: true }));
-  requests[2].reject(error(503, 'unavailable'));
+test('revocation clears an open reader, and a late response cannot restore messages', async () => {
+  const f = fixture();
+  await f.open();
+  f.pick('TL');
+  await f.access(grant(['42']));
+  await f.history({ messages: [post('private history')], next_before_id: 17 });
+  f.el('older').onclick();
+  const old = f.requests.at(-1);
+  f.el('refresh-messages').onclick();
+  const refresh = f.requests.at(-1);
+  refresh.reject(Object.assign(new Error(), { status: 404 }));
   await settled();
-  assert.equal(requests.length, 3);
-  assert.match(el('feed-status').text, /March.*timed out/i);
-  assert.match(el('feed-status').text, /Notes/);
-  assert.equal(posts().length, 1);
-  assert.equal(el('older').hidden, false);
-  el('older').onclick();
-  assert.deepEqual(requests.slice(3).map(req => req.url), requests.slice(1, 3).map(req => req.url));
-  requests[3].resolve(page([message('42', 5, '2026-11-25T00:00:00Z', 'Complete')], { partial: true, next_before_id: 5 }));
-  requests[4].resolve(page([]));
+  old.resolve({ readVersion: 'link:4', messages: [post('stale post')] });
   await settled();
-  assert.match(el('feed-status').text, /March.*partial/i);
-  assert.equal(posts().length, 1);
-  el('older').onclick();
-  assert.match(requests.at(-1).url, /before_id=5$/);
-  requests.at(-1).resolve(page([]));
-  await settled();
-  assert.equal(el('older').hidden, true);
+  assert.equal(f.el('posts').children.length, 0);
+  assert.doesNotMatch(f.el('feed-status').text, /no messages/i);
 });
 
-test('an access change clears all cached names and messages, cancels other reads and allows relisting', async () => {
-  const { el, requests, open, toggle, posts } = fixture();
-  await open([channel('42', 'Private'), channel('73', 'Other')]);
-  toggle('42', true);
-  requests[1].resolve(page([message('42', 5, '2026-11-25T00:00:00Z', 'Private post')], { next_before_id: 5 }));
-  await settled();
-  toggle('73', true);
-  requests[2].resolve(page([], { next_before_id: 4 }));
-  await settled();
-  el('older').onclick();
-  requests[3].reject(error(404, 'unavailable_resource'));
-  await settled();
-  assert.equal(requests[4].signal.aborted, true);
-  requests[4].resolve(page([message('73', 2, '2026-11-25T00:00:00Z', 'Stale post')]));
-  await settled();
-  assert.equal(posts().length, 0);
-  assert.equal(el('source-list').find('input').length, 0);
-  assert.doesNotMatch(el('source-status').text, /Private/);
-  assert.equal(el('more-sources').hidden, false);
-  el('more-sources').onclick();
-  assert.equal(requests[5].url, '/v1/channels?offset=0&limit=50');
-  requests[5].reject(error(403, 'forbidden'));
-  await settled();
-  assert.equal(el('source-list').text.trim(), '');
-  assert.equal(el('older').hidden, true);
-});
-
-test('a grant that shrinks while listing channels removes previous pages and their messages', async () => {
-  const { el, reader, requests, toggle, posts } = fixture();
-  const opening = reader.open();
-  const channels = Array.from({ length: 50 }, (_, i) => channel(String(i + 1), `Channel ${i + 1}`));
-  requests[0].resolve({ channels, total: 51 });
-  await opening;
-  toggle('42', true);
-  requests[1].resolve(page([message('42', 1, '2026-11-25T00:00:00Z', 'Private')]));
-  await settled();
-  el('more-sources').onclick();
-  requests[2].resolve({ channels: [], total: 0 });
-  await settled();
-  assert.equal(el('source-list').find('input').length, 0);
-  assert.equal(posts().length, 0);
-  assert.match(el('source-status').text, /readable channels/i);
-});
-
-test('successful pages from a different account or grant cannot mix with previously displayed posts', async () => {
-  for (const changeDuring of ['history', 'directory']) {
-    const { el, reader, requests, toggle, posts } = fixture();
-    const opening = reader.open();
-    requests[0].resolve({ channels: [channel('42', 'Old channel')], total: 55 });
-    await opening;
-    toggle('42', true);
-    requests[1].resolve(page([message('42', 7, '2026-11-25T00:00:00Z', 'Old message')], { next_before_id: 7 }));
-    await settled();
-    if (changeDuring === 'history') {
-      el('older').onclick();
-      requests[2].resolve(page([message('42', 5, '2026-11-24T00:00:00Z', 'Another account')], { readVersion: 'changed-revision' }));
+test('records and grants only the chosen conversation after explicit review and preserves other permissions', async () => {
+  const f = fixture();
+  await f.open();
+  f.pick('TaxMax');
+  await f.access(grant(['42'], ['supergroup:42']), ['supergroup:42'], grant(['9']));
+  assert.match(f.el('feed-status').text, /Start recording new messages/);
+  f.check('record-peer', true);
+  f.check('browser-read', true);
+  f.check('app-read', true);
+  f.el('review-changes').onclick();
+  assert.match(f.el('review-list').text, /TaxMax/);
+  assert.match(f.el('review-list').text, /Ledger/);
+  assert.ok(f.requests.every(r => r.method === 'GET'));
+  f.el('confirm-changes').onclick();
+  for (let i = 0; i < 3; i++) {
+    const req = f.requests.at(-1);
+    assert.equal(req.method, 'PUT');
+    assert.equal(req.body.generation, 'link');
+    if (req.url.endsWith('/recordings')) {
+      assert.deepEqual(Array.from(req.body.group_refs), ['supergroup:42', 'chat:42']);
+      assert.equal(req.body.expected_revision, 3);
     } else {
-      el('more-sources').onclick();
-      requests[2].resolve({ channels: [channel('73', 'Different grant')], total: 55, readVersion: 'changed-revision' });
+      assert.equal(req.body.send_enabled, true);
+      assert.deepEqual(Array.from(req.body.read.channel_ids), [req.url.endsWith('/web') ? '42' : '9']);
+      assert.ok(req.body.group_refs.includes('chat:42'));
     }
+    req.resolve({});
     await settled();
-    assert.equal(posts().length, 0, changeDuring);
-    assert.equal(el('source-list').find('input').length, 0);
-    assert.equal(el('more-sources').hidden, false);
-    el('more-sources').onclick();
-    assert.match(requests[3].url, /offset=0/);
-    requests[3].resolve({ channels: [channel('73', 'New channel')], total: 1, readVersion: 'changed-revision' });
-    await settled();
-    assert.match(el('source-list').text, /New channel/);
   }
+  assert.equal(f.requests.filter(r => r.method === 'PUT').length, 3);
 });
 
-test('an unversioned page asks to reload before displaying private history', async () => {
-  const { el, requests, open, toggle, posts } = fixture();
-  await open([channel('42', 'Notes')]);
-  toggle('42', true);
-  requests[1].resolve(page([message('42', 7, '2026-11-25T00:00:00Z', 'Other account')], { readVersion: undefined }));
-  await settled();
-  assert.equal(posts().length, 0);
-  assert.equal(el('more-sources').hidden, false);
+test('existing empty grants omit group_refs on the wire and allow reviewing browser history access', async () => {
+  const f = fixture();
+  await f.open();
+  f.pick('News');
+  const empty = grant();
+  delete empty.group_refs;
+  await f.access(empty);
+  assert.match(f.el('feed-status').text, /Enable Read in this browser/);
+  f.check('browser-read', true);
+  f.el('review-changes').onclick();
+  assert.match(f.el('review-list').text, /News/);
 });
 
-test('returning restores channel selection only after a fresh list with the same read version', async () => {
-  const { el, reader, requests, open, toggle, posts } = fixture();
-  await open([channel('42', 'TL')]);
-  toggle('42', true);
-  requests[1].resolve(page([message('42', 15, '2026-11-25T00:00:00Z', 'Previous visit')]));
+test('existing recorded-only supergroup grants read the journal and an expired cursor resets the range', async () => {
+  const f = fixture();
+  await f.open();
+  f.pick('TL');
+  await f.access(grant([], ['supergroup:42']), ['supergroup:42']);
+  assert.match(f.requests.at(-1).url, /supergroup%3A42/);
+  await f.history(journal([recorded('original')], { next_cursor: 'older' }));
+  f.el('older').onclick();
+  f.requests.at(-1).reject(Object.assign(new Error(), { status: 410 }));
   await settled();
-  const mark = el('source-list').find('label')[0].children[0];
-  assert.equal(mark.textContent, 'TL');
-  assert.equal(posts()[0].children[0].className, mark.className);
-  reader.close();
-  assert.equal(posts().length, 0);
-  await open([channel('42', 'TL')]);
-  assert.equal(el('source-list').find('input')[0].checked, true);
-  assert.match(requests.at(-1).url, /channels\/42\/messages/);
-  reader.close();
-  const opening = reader.open();
-  requests.at(-1).resolve({ channels: [channel('42', 'Another account')], total: 1, readVersion: 'new-account' });
-  await opening;
-  assert.equal(el('source-list').find('input')[0].checked, false);
-  assert.match(requests.at(-1).url, /channels\?offset=0/);
+  assert.equal(f.el('posts').children.length, 0);
+  assert.match(f.el('feed-status').text, /range changed/i);
+  f.el('refresh-messages').onclick();
+  assert.doesNotMatch(f.requests.at(-1).url, /before=/);
+  await f.history(journal([recorded('edited body')]));
+  assert.match(f.el('posts').text, /edited body/);
+  f.el('refresh-messages').onclick();
+  await f.history(journal([], { has_changes: true }));
+  assert.equal(f.el('posts').children.length, 0);
+  assert.match(f.el('feed-status').text, /no messages/i);
+});
+
+test('periodic authorization check clears previously rendered messages and handles a replaced grant', async () => {
+  const f = fixture();
+  await f.open();
+  f.pick('TL');
+  await f.access(grant(['42']));
+  await f.history({ messages: [post('do not retain')] });
+  [...f.timers.values()][0]();
+  f.requests.at(-1).resolve({ readVersion: 'different-link:4', messages: [post('other owner')] });
+  await settled();
+  assert.equal(f.el('posts').children.length, 0);
+  assert.doesNotMatch(f.el('feed-status').text, /no messages/i);
+});
+
+test('failed multi-client save reports completed steps, reloads revisions and keeps the chosen application', async () => {
+  const f = fixture();
+  f.reader.open();
+  f.respond(f.requests[0].url, { generation: 'link', clients: [...clients, { id: 'tools', name: 'Reports' }],
+    total: 1, conversations: [directory[0]] });
+  await settled();
+  f.pick('TaxMax');
+  await f.access();
+  f.el('application').value = 'tools';
+  f.el('application').onchange();
+  f.respond('/v1/account/grants/tools', grant());
+  await settled();
+  f.check('browser-read', true);
+  assert.equal(f.el('record-peer').checked, true, 'starting browser reading includes required recording in the review');
+  f.check('app-read', true);
+  f.el('review-changes').onclick();
+  f.el('confirm-changes').onclick();
+  f.requests.at(-1).resolve({});
+  await settled();
+  f.requests.at(-1).reject(Object.assign(new Error(), { status: 409 }));
+  await settled();
+  assert.match(f.el('save-status').text, /saved.*browser.*review/i);
+  assert.equal(f.el('application').value, 'tools');
+  assert.ok(f.requests.at(-1).method === 'GET');
+  assert.equal(f.el('review').hidden, true);
+});
+
+test('a journal refresh while the reader stays open reflects edits and deletes on the visible first page', async () => {
+  const f = fixture();
+  await f.open();
+  f.pick('TaxMax');
+  await f.access(grant([], ['chat:42']), ['chat:42']);
+  await f.history(journal([recorded('deleted post', '18'), recorded('original text', '17')]));
+  [...f.timers.values()].at(-1)();
+  await f.history(journal([recorded('edited text', '17')], { projection_version: 'updated' }));
+  assert.match(f.el('posts').text, /edited text/);
+  assert.doesNotMatch(f.el('posts').text, /deleted post|original text/);
+});
+
+test('reopening a name search restores the peer only after directory and grant revalidation', async () => {
+  const f = fixture();
+  await f.open();
+  f.el('search').value = 'TaxMax';
+  f.el('search-form').onsubmit({ preventDefault() {} });
+  f.respond(f.requests.at(-1).url, { generation: 'link', total: 1, conversations: [directory[0]], clients });
+  await settled();
+  f.pick('TaxMax');
+  await f.access(grant([], ['chat:42']), ['chat:42']);
+  await f.history(journal([recorded('private')]));
+  f.reader.close();
+  assert.equal(f.el('posts').children.length, 0);
+  assert.equal(f.el('search').value, '');
+  f.reader.open();
+  assert.match(f.requests.at(-1).url, /q=TaxMax/);
+  f.respond(f.requests.at(-1).url, { generation: 'link', total: 1, conversations: [directory[0]], clients });
+  await settled();
+  await f.access(grant(), ['chat:42']);
+  assert.match(f.el('feed-status').text, /Read in this browser/);
+  assert.doesNotMatch(f.el('posts').text, /private/);
+});
+
+test('timed out older history without a continuation keeps the attempted cursor for retry', async () => {
+  const f = fixture();
+  await f.open();
+  f.pick('TL');
+  await f.access(grant(['42']));
+  await f.history({ messages: [post('newest')], next_before_id: 9 });
+  f.el('older').onclick();
+  const url = f.requests.at(-1).url;
+  await f.history({ messages: [post('overlap', 8)], timed_out: true });
+  assert.equal(f.el('older').hidden, false);
+  assert.match(f.el('older').text, /retry/i);
+  f.el('older').onclick();
+  assert.equal(f.requests.at(-1).url, url);
+  await f.history({ messages: [post('overlap', 8), post('earlier', 6)] });
+  assert.equal(f.el('posts').find('article').length, 3);
+  assert.equal(f.el('older').hidden, true);
+});
+
+for (const kind of ['channels', 'all_joined']) {
+  test('adds explicit supergroup application replay access without replacing ' + kind + ' history', async () => {
+    const f = fixture();
+    await f.open();
+    f.pick('TL');
+    const app = { ...grant(['42'], ['chat:42']), read: kind === 'channels'
+      ? { kind, channel_ids: ['42'] } : { kind } };
+    await f.access(grant(), ['supergroup:42'], app);
+    assert.equal(f.el('app-read').checked, kind === 'channels');
+    if (kind === 'all_joined') {
+      assert.equal(f.el('app-read').indeterminate, true);
+      assert.match(f.el('access-note').text, /direct API.*MCP/i);
+    }
+    assert.equal(f.el('app-journal').checked, false);
+    f.check('app-journal', true);
+    f.el('review-changes').onclick();
+    assert.match(f.el('review-list').text, /Ledger.*recorded changes.*TL/);
+    f.el('confirm-changes').onclick();
+    const req = f.requests.at(-1);
+    assert.equal(req.url, '/v1/account/grants/app');
+    assert.deepEqual(JSON.parse(JSON.stringify(req.body.read)), app.read);
+    assert.deepEqual(Array.from(req.body.group_refs), ['chat:42', 'supergroup:42']);
+  });
+}
+
+for (const history of [true, false]) {
+  test('removing browser access clears both supergroup rights despite partial policy, preserving basic-group collisions ' + history, async () => {
+    const f = fixture();
+    await f.open([{ ...directory[1], history_eligible: history, recording_eligible: !history }]);
+    f.pick('TL');
+    await f.access(grant(['42', '9'], ['chat:42', 'supergroup:42']), ['supergroup:42']);
+    f.check('browser-read', false);
+    f.el('review-changes').onclick();
+    f.el('confirm-changes').onclick();
+    const req = f.requests.at(-1);
+    assert.deepEqual(Array.from(req.body.group_refs), ['chat:42']);
+    assert.deepEqual(Array.from(req.body.read.channel_ids), ['9']);
+  });
+}
+
+test('a partially restricted browser grant can be removed or extended to the eligible source', async () => {
+  const f = fixture();
+  await f.open([{ ...directory[1], history_eligible: false }]);
+  f.pick('TL');
+  await f.access(grant(['42']), ['supergroup:42']);
+  assert.equal(f.el('browser-read').checked, false);
+  assert.match(f.el('access-note').text, /restricted/i);
+  f.check('remove-restricted', true);
+  f.el('review-changes').onclick();
+  f.el('confirm-changes').onclick();
+  assert.equal(f.requests.at(-1).body.read.kind, 'none');
+});
+
+test('confirmed writes finish while navigation and a page visibility change are pending', async () => {
+  const f = fixture();
+  await f.open();
+  f.pick('TaxMax');
+  await f.access();
+  f.check('browser-read', true);
+  f.check('app-read', true);
+  f.el('review-changes').onclick();
+  f.el('confirm-changes').onclick();
+  assert.equal(f.reader.saving, true);
+  f.pick('TL');
+  f.el('search-form').onsubmit({ preventDefault() {} });
+  f.reader.close();
+  assert.equal(f.el('reader').hidden, true);
+  for (let i = 0; i < 2; i++) {
+    const req = f.requests.at(-1);
+    assert.equal(req.method, 'PUT');
+    assert.equal(req.signal.aborted, false);
+    req.resolve({});
+    await settled();
+  }
+  f.requests.at(-1).reject(Object.assign(new Error(), { status: 409 }));
+  await settled();
+  assert.equal(f.reader.saving, false);
+  f.reader.open();
+  f.respond(f.requests.at(-1).url, { generation: 'link', total: directory.length, conversations: directory, clients });
+  await settled();
+  assert.match(f.el('save-status').text, /already saved.*Ledger/i);
+});
+
+test('a stale directory page cannot interrupt a confirmed sequence of grants and recording changes', async () => {
+  const f = fixture();
+  await f.open([directory[0]], 2);
+  f.pick('TaxMax');
+  await f.access();
+  f.el('more-sources').onclick();
+  const pending = f.requests.at(-1);
+  f.check('browser-read', true);
+  f.check('app-read', true);
+  f.el('review-changes').onclick();
+  f.el('confirm-changes').onclick();
+  const firstPut = f.requests.at(-1);
+  pending.resolve({ generation: 'link', total: 1, conversations: [], clients });
+  await settled();
+  assert.equal(f.reader.saving, true);
+  firstPut.resolve({});
+  await settled();
+  assert.equal(f.requests.at(-1).method, 'PUT');
+  assert.notEqual(f.requests.at(-1), firstPut);
+});
+
+test('an excluded supergroup only offers removal of saved permissions and explains service policy', async () => {
+  const f = fixture();
+  await f.open([{ ...directory[1], history_eligible: false, recording_eligible: false }]);
+  f.pick('TL');
+  await f.access(grant(['42'], ['supergroup:42']), ['supergroup:42'], grant(['42'], ['supergroup:42']));
+  assert.match(f.el('feed-status').text, /service operator/);
+  assert.doesNotMatch(f.el('access-note').text, /Recorded changes are available/);
+  assert.equal(f.el('restricted-choice').hidden, false);
+  assert.equal(f.el('browser-read').disabled, true);
+  assert.equal(f.el('app-read').checked, true);
+  assert.equal(f.el('app-journal').checked, true);
+  assert.equal(f.requests.some(r => r.url.includes('/messages')), false);
+});
+
+test('Refresh retries a failed application grant even when the browser can already read messages', async () => {
+  const f = fixture();
+  await f.open();
+  f.pick('News');
+  f.respond('/v1/account/grants/web', grant(['9']));
+  f.requests.find(req => req.url.endsWith('/grants/app')).reject(new Error('temporary'));
+  await settled();
+  await f.history({ messages: [post('broadcast', 1, '9')] });
+  assert.match(f.el('access-note').text, /Refresh/);
+  f.el('refresh-messages').onclick();
+  assert.equal(f.requests.filter(req => req.url.endsWith('/grants/app')).length, 2);
 });

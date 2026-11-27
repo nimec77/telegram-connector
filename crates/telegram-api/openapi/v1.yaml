@@ -157,6 +157,55 @@ paths:
           $ref: "#/components/responses/Throttled"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /v1/account/conversations:
+    get:
+      operationId: listOwnerConversations
+      summary: Search the linked owner's joined conversations by name
+      description: Requires a same-origin owner session with telegram.link. Results follow Telegram dialog order. Discovery has no effect on recording or client permissions.
+      security:
+        - BrowserSession: []
+      parameters:
+        - name: q
+          in: query
+          description: Case-insensitive name substring, up to 256 UTF-8 bytes.
+          schema: {type: string, maxLength: 256}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 100}
+        - name: offset
+          in: query
+          schema: {type: integer, minimum: 0, default: 0}
+      responses:
+        '200':
+          description: A page of matching memberships, operator eligibility and registered clients.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [generation, total, conversations, clients]
+                properties:
+                  generation: {type: string}
+                  total: {type: integer, minimum: 0}
+                  conversations:
+                    type: array
+                    items:
+                      type: object
+                      required: [peer_ref, name, history_eligible, recording_eligible]
+                      properties:
+                        peer_ref: {type: string, pattern: '^(chat|supergroup|channel):[1-9][0-9]*$'}
+                        name: {type: string}
+                        history_eligible: {type: boolean}
+                        recording_eligible: {type: boolean}
+                  clients:
+                    type: array
+                    items:
+                      type: object
+                      required: [id]
+                      properties:
+                        id: {type: string}
+                        name: {type: string}
+        default:
+          $ref: '#/components/responses/Error'
   /v1/account/channels:
     get:
       operationId: listOwnerChannels
@@ -227,6 +276,99 @@ paths:
                         group_ref: {$ref: '#/components/schemas/GroupRef'}
                         name: {type: string}
                         eligible: {type: boolean}
+        default:
+          $ref: '#/components/responses/Error'
+  "/v1/account/groups/{group_ref}/messages":
+    get:
+      operationId: readRecordedGroupMessages
+      summary: Read retained messages from a selected group in the account browser
+      description: >-
+        Requires a same-origin browser session with telegram.read, an active account link, current
+        Telegram membership, operator eligibility, owner recording consent and an explicit group
+        grant to the browser client. Messages are ordered by descending numeric Telegram message ID.
+        Each page reflects retained edits and deletions. Refresh from the first page to see new messages.
+      security:
+        - BrowserSession: []
+      parameters:
+        - name: group_ref
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/GroupRef'}
+        - name: before
+          in: query
+          description: Opaque next_cursor from a previous message page for this group.
+          schema: {type: string}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+      responses:
+        '200':
+          description: Retained messages and the observation range for this recording.
+          headers:
+            X-Telegram-Read-Version:
+              description: The link generation and browser grant revision, separated by a colon.
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messages, next_cursor, recording_started_at, retained_from, has_gap, has_changes, projection_version]
+                properties:
+                  messages:
+                    type: array
+                    items:
+                      type: object
+                      required: [message_id, posted_at, edited_at, author, text]
+                      properties:
+                        message_id: {$ref: '#/components/schemas/GroupTelegramId'}
+                        posted_at: {type: [string, 'null'], format: date-time}
+                        edited_at: {type: [string, 'null'], format: date-time}
+                        author:
+                          anyOf:
+                            - {$ref: '#/components/schemas/GroupAuthor'}
+                            - {type: 'null'}
+                        text: {type: string}
+                  next_cursor: {type: [string, 'null']}
+                  recording_started_at:
+                    type: [string, 'null']
+                    format: date-time
+                    description: Start of the current selection, when its time was recorded.
+                  retained_from:
+                    type: [string, 'null']
+                    format: date-time
+                    description: Observation time of the oldest retained change, when present.
+                  has_gap: {type: boolean, description: A retained marker indicates interrupted coverage.}
+                  has_changes: {type: boolean, description: The journal has observed changes in the stream.}
+                  projection_version:
+                    type: string
+                    description: >-
+                      Opaque version shared by all pages of this recording. A new opt-in, stream
+                      replacement, appended change or retention advance changes this value. Compare
+                      it on refresh to detect edits and deletions outside the current page.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          description: The linked group or access to its recording is unavailable.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '410':
+          description: The cursor has expired. Discard prior pages and fetch the first page again.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: object
+                    required: [code]
+                    properties:
+                      code: {const: cursor_expired}
+        '429':
+          $ref: '#/components/responses/Throttled'
         default:
           $ref: '#/components/responses/Error'
   /v1/account/recordings:

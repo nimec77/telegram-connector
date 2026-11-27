@@ -367,3 +367,335 @@ async fn failed_batch_advances_neither_boundary_nor_deduplication_index() {
         ["1", "2"]
     );
 }
+
+const READER_START: crate::service::storage::RecordingStart =
+    crate::service::storage::RecordingStart {
+        epoch: 1,
+        pts: 42,
+        started_at: Some(1_700_000_000),
+    };
+
+fn added(id: i32, text: &str) -> PendingChange {
+    use crate::contracts::groups::{Author, AuthorKind, ReplyKind};
+    PendingChange {
+        source: None,
+        change: Change::Added {
+            message_id: id.to_string(),
+            text: text.into(),
+            posted_at: "2026-11-21T10:00:00Z".into(),
+            author: Author {
+                kind: AuthorKind::User,
+                user_id: Some("7".into()),
+                display_name: Some("Alice".into()),
+                username: None,
+            },
+            reply_kind: ReplyKind::None,
+            reply_to_message_id: None,
+        },
+    }
+}
+
+async fn reader_page(
+    journal: &GroupJournal,
+    cursor: Option<&str>,
+    limit: usize,
+) -> serde_json::Value {
+    let MessagePageResult::Page(page) = journal
+        .messages(GENERATION, OWNER, BASIC, READER_START, cursor, limit)
+        .await
+        .unwrap()
+    else {
+        panic!("expected reader page")
+    };
+    serde_json::to_value(page).unwrap()
+}
+
+#[tokio::test]
+async fn reader_projects_retained_messages_and_paginates_in_numeric_order() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    let empty = reader_page(&journal, None, 10).await;
+    assert_eq!(empty["has_changes"], false);
+    assert_eq!(empty["recording_started_at"], "2023-11-14T22:13:20Z");
+    journal.enable(GENERATION, BASIC).await.unwrap();
+    journal
+        .append(
+            GENERATION,
+            BASIC,
+            vec![
+                added(99, "older"),
+                added(103, "remove me"),
+                added(104, "first"),
+                edit("a", "replacement\0with embedded NUL"),
+                PendingChange {
+                    source: None,
+                    change: Change::Deleted {
+                        message_id: "103".into(),
+                        deleted_at: String::new(),
+                    },
+                },
+                PendingChange {
+                    source: None,
+                    change: Change::Gap {
+                        reason: GapReason::UpstreamDisconnect,
+                    },
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let first = reader_page(&journal, None, 1).await;
+    assert_eq!(first["messages"][0]["message_id"], "104");
+    assert_eq!(
+        first["messages"][0]["text"],
+        "replacement\0with embedded NUL"
+    );
+    assert_eq!(first["messages"][0]["posted_at"], "2026-11-21T10:00:00Z");
+    assert_eq!(first["messages"][0]["author"]["display_name"], "Alice");
+    assert_eq!(first["has_gap"], true);
+    assert!(first["retained_from"].is_string());
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert!(valid_message_cursor(cursor));
+    let replay_cursor = page(&journal, BASIC, None, 1).await.base_cursor;
+    assert!(!valid_message_cursor(&replay_cursor));
+    assert!(matches!(
+        journal
+            .messages(
+                GENERATION,
+                OWNER,
+                BASIC,
+                READER_START,
+                Some(&format!("1~{replay_cursor}")),
+                20
+            )
+            .await
+            .unwrap(),
+        MessagePageResult::InvalidCursor
+    ));
+    assert!(matches!(
+        journal
+            .messages(
+                GENERATION,
+                "different owner",
+                BASIC,
+                READER_START,
+                Some(cursor),
+                20
+            )
+            .await
+            .unwrap(),
+        MessagePageResult::InvalidCursor
+    ));
+    let resumed = crate::service::storage::RecordingStart {
+        epoch: 3,
+        ..READER_START
+    };
+    assert!(matches!(
+        journal
+            .messages(GENERATION, OWNER, BASIC, resumed, Some(cursor), 20)
+            .await
+            .unwrap(),
+        MessagePageResult::Expired
+    ));
+    journal
+        .append(
+            GENERATION,
+            BASIC,
+            vec![
+                added(105, "arrived during paging"),
+                edit("b", "another edit"),
+            ],
+        )
+        .await
+        .unwrap();
+    let second = reader_page(&journal, Some(cursor), 10).await;
+    assert_eq!(second["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(second["messages"][0]["message_id"], "99");
+    assert!(second["next_cursor"].is_null());
+    assert_eq!(
+        reader_page(&journal, None, 10).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn reader_drops_pruned_bodies_and_expires_anchors_without_revealing_other_streams() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = open(
+        root.path(),
+        Retention {
+            bytes: 5000,
+            ..DEFAULT_RETENTION
+        },
+    )
+    .await;
+    journal.enable(GENERATION, BASIC).await.unwrap();
+    journal
+        .append(
+            GENERATION,
+            BASIC,
+            vec![added(99, "first"), added(104, "older body")],
+        )
+        .await
+        .unwrap();
+    let first = reader_page(&journal, None, 1).await;
+    let cursor = first["next_cursor"].as_str().unwrap();
+    journal
+        .append(
+            GENERATION,
+            BASIC,
+            vec![
+                added(105, &"x".repeat(4500)),
+                edit("orphan", "only surviving edit"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        journal
+            .messages(GENERATION, OWNER, BASIC, READER_START, Some(cursor), 10)
+            .await
+            .unwrap(),
+        MessagePageResult::Expired
+    ));
+    let refreshed = reader_page(&journal, None, 10).await;
+    let edited = refreshed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["message_id"] == "104")
+        .unwrap();
+    assert_eq!(edited["text"], "only surviving edit");
+    assert!(edited["author"].is_null());
+    assert!(edited["posted_at"].is_null());
+    assert!(edited["edited_at"].is_string());
+}
+
+#[tokio::test]
+async fn reader_migrates_v1_entries_and_bounds_escaped_text_pages() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    journal.enable(GENERATION, BASIC).await.unwrap();
+    let text = "\u{0001}".repeat(4096);
+    journal
+        .append(
+            GENERATION,
+            BASIC,
+            (1..=20).map(|id| added(id, &text)).collect(),
+        )
+        .await
+        .unwrap();
+    journal
+        .append(
+            GENERATION,
+            BASIC,
+            vec![PendingChange {
+                source: None,
+                change: Change::Deleted {
+                    message_id: "20".into(),
+                    deleted_at: String::new(),
+                },
+            }],
+        )
+        .await
+        .unwrap();
+    let original_replay = page(&journal, BASIC, None, 10).await;
+    journal
+        .db
+        .lock()
+        .await
+        .execute_transactional_batch(
+            "DROP TRIGGER group_reader_text;
+             DROP TRIGGER group_reader_deleted;
+             DROP INDEX group_reader_gaps;
+             DROP TABLE group_reader_messages;
+             PRAGMA user_version=1;",
+        )
+        .await
+        .unwrap();
+    drop(journal);
+    let migrated = open(root.path(), DEFAULT_RETENTION).await;
+    let first = reader_page(&migrated, None, 100).await;
+    assert!(serde_json::to_vec(&first).unwrap().len() <= MAX_PAGE_BYTES);
+    assert_eq!(first["messages"][0]["message_id"], "19");
+    let next = reader_page(&migrated, Some(first["next_cursor"].as_str().unwrap()), 100).await;
+    assert_eq!(
+        first["messages"].as_array().unwrap().len() + next["messages"].as_array().unwrap().len(),
+        19
+    );
+    assert_eq!(
+        serde_json::to_value(page(&migrated, BASIC, None, 10).await).unwrap(),
+        serde_json::to_value(original_replay).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn projection_version_tracks_off_page_changes_retention_recording_and_stream() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    async fn version(journal: &GroupJournal, epoch: u64, group: &str) -> String {
+        let start = crate::service::storage::RecordingStart {
+            epoch,
+            ..READER_START
+        };
+        let MessagePageResult::Page(page) = journal
+            .messages(GENERATION, OWNER, group, start, None, 1)
+            .await
+            .unwrap()
+        else {
+            panic!("versioned page")
+        };
+        serde_json::to_value(page).unwrap()["projection_version"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    let pending = version(&journal, 1, BASIC).await;
+    assert_eq!(version(&journal, 1, BASIC).await, pending);
+    assert_ne!(version(&journal, 2, BASIC).await, pending);
+    assert_ne!(version(&journal, 1, SUPERGROUP).await, pending);
+
+    journal.enable(GENERATION, BASIC).await.unwrap();
+    let before = version(&journal, 1, BASIC).await;
+    assert_ne!(before, pending);
+    journal
+        .append(
+            GENERATION,
+            BASIC,
+            vec![added(104, "old"), added(105, "visible")],
+        )
+        .await
+        .unwrap();
+    let first = version(&journal, 1, BASIC).await;
+    journal
+        .append(GENERATION, BASIC, vec![edit("200", "off-page edit")])
+        .await
+        .unwrap();
+    let changed = version(&journal, 1, BASIC).await;
+    assert_ne!(changed, first);
+    assert_ne!(changed, version(&journal, 2, BASIC).await);
+    assert_eq!(
+        reader_page(&journal, None, 1).await["messages"][0]["text"],
+        "visible"
+    );
+    drop(journal);
+    let journal = open(
+        root.path(),
+        Retention {
+            seconds: 0,
+            ..DEFAULT_RETENTION
+        },
+    )
+    .await;
+    let pruned = version(&journal, 1, BASIC).await;
+    assert_ne!(changed, pruned);
+    assert_eq!(pruned, version(&journal, 1, BASIC).await);
+    drop(journal);
+    std::fs::remove_file(root.path().join(JOURNAL_DB)).unwrap();
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    journal.enable(GENERATION, BASIC).await.unwrap();
+    assert_ne!(before, version(&journal, 1, BASIC).await);
+}
