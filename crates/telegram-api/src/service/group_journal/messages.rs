@@ -183,7 +183,7 @@ impl MessagePage {
             .query(
                 "SELECT m.message_id, m.latest_seq, e.change -> '$.text',
                     json_extract(a.change, '$.posted_at'), json_extract(e.change, '$.edited_at'),
-                    json_extract(a.change, '$.author')
+                    COALESCE(json_extract(e.change, '$.author'), json_extract(a.change, '$.author'))
              FROM group_reader_messages m
              JOIN group_entries e ON e.stream_id = m.stream_id AND e.seq = m.latest_seq
              LEFT JOIN group_entries a ON a.stream_id = m.stream_id AND a.seq = m.added_seq
@@ -230,7 +230,7 @@ impl MessagePage {
                     self.next_cursor = Some(format!("{epoch}~{}", scope.issue(&stream.id, seq)?));
                     break;
                 }
-                // Combining an independently bounded large edit and its original author
+                // Combining an independently bounded legacy edit and its original author
                 // can exceed one page. Preserve the full current text in this rare case.
                 message.author = None;
                 added_bytes = serde_json::to_vec(&message).map_err(unavailable)?.len() + 1;

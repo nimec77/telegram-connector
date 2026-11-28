@@ -323,14 +323,17 @@ impl Hosted {
                         .await?
                         .selected(&self.groups)?;
                     joined.retain(|group| before.get(group) == selected.get(group));
-                    let capture = Arc::new(Capture::new(
-                        Arc::clone(journal),
-                        generation.id().to_owned(),
-                        selected,
-                        joined,
-                        Arc::clone(&self.groups.changed),
-                        self.groups.pending_gap(generation.id())?,
-                    ));
+                    let capture = Arc::new(
+                        Capture::new(
+                            Arc::clone(journal),
+                            generation.id().to_owned(),
+                            selected,
+                            joined,
+                            Arc::clone(&self.groups.changed),
+                            self.groups.pending_gap(generation.id())?,
+                        )
+                        .with_peer_cache(&client),
+                    );
                     self.groups.register(generation.id(), &capture)?;
                     Some(capture)
                 } else {

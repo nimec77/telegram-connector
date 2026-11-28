@@ -127,6 +127,30 @@ test('renders actual group and channel texts, with separate identities even on s
   await f.access(grant(['9']));
   await f.history({ messages: [post('Broadcast update', 17, '9')] });
   assert.match(f.el('posts').text, /Broadcast update/);
+  assert.equal(f.el('posts').find('strong')[0].textContent, 'News');
+});
+
+test('recorded posts label the original sender when the journal lacks a display name', async () => {
+  const f = fixture();
+  await f.open();
+  f.pick('TaxMax');
+  await f.access(grant([], ['chat:42']), ['chat:42']);
+  const authors = [
+    { kind: 'user', display_name: 'Rowan', username: 'rowan' },
+    { kind: 'user', username: 'ro' },
+    { kind: 'unknown', user_id: '9007199254740993' },
+    { kind: 'bot', user_id: '9007199254740995' },
+    { kind: 'chat' },
+    { kind: 'unknown' },
+    null,
+  ];
+  await f.history(journal(authors.map((author, index) => ({
+    message_id: String(index + 1), text: 'Edited text', author, edited_at: '2026-11-28T08:49:31Z',
+  }))));
+  const labels = f.el('posts').find('strong').map(name => name.textContent);
+  assert.deepEqual(labels, ['Rowan', '@ro', 'User 9007199254740993', 'Bot 9007199254740995',
+    'Chat sender', 'Unknown sender', 'Unknown sender']);
+  assert.doesNotMatch(f.el('posts').text, /TaxMax/);
 });
 
 test('adapter-only visibility, service exclusion and successful waiting have distinct explanations', async () => {

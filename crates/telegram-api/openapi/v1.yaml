@@ -324,6 +324,7 @@ paths:
                         posted_at: {type: [string, 'null'], format: date-time}
                         edited_at: {type: [string, 'null'], format: date-time}
                         author:
+                          description: Original sender from the latest retained change. For an older edit without author, the reader uses the retained addition when available.
                           anyOf:
                             - {$ref: '#/components/schemas/GroupAuthor'}
                             - {type: 'null'}
@@ -1805,16 +1806,19 @@ components:
       description: Positive decimal Telegram message or user ID.
     GroupAuthor:
       type: object
+      description: Original sender as known at capture time. A user ID can be known even when the profile and bot classification are unavailable.
       required: [kind, user_id, display_name, username]
       properties:
         kind:
           enum: [user, bot, chat, unknown]
         user_id:
+          description: Exact decimal Telegram user ID when known. Chat senders have no user ID.
           anyOf:
           - "$ref": "#/components/schemas/GroupTelegramId"
           - type: 'null'
         display_name:
           type: [string, 'null']
+          description: Name or chat title observed for this sender.
         username:
           type: [string, 'null']
       if:
@@ -1860,6 +1864,9 @@ components:
           message_id:
             "$ref": "#/components/schemas/GroupTelegramId"
           edited_at: {type: string, format: date-time}
+          author:
+            "$ref": "#/components/schemas/GroupAuthor"
+            description: Original message sender as captured with this edit. Older journal entries can omit this field.
           text: {type: string}
       - type: object
         required: [type, message_id, deleted_at]

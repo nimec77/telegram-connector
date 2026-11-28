@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Hosted group recordings capture the original sender on edits, including edits to
+  messages posted before recording began. Additions and edits can reuse profiles
+  observed earlier for the same linked account. Replay preserves the captured
+  author, and the retained-message reader displays it for edit-only messages.
+  In the recorded feed, unnamed senders appear with their known ID or a chat or
+  unknown sender label.
+
 ## [0.30.1] - 2026-11-28
 
 ### Changed

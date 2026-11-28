@@ -2,26 +2,31 @@
 
 use super::group_journal::{GroupJournal, PendingChange};
 use super::storage::{RecordingStart, StorageError};
-use crate::contracts::groups::{Author, AuthorKind, Change, GapReason, GroupRef, ReplyKind};
+use crate::contracts::groups::{Change, GapReason, GroupRef, ReplyKind};
 use grammers_client::tl;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
-use telegram_core::UtcTimestamp;
 use telegram_core::error::Error;
 use telegram_core::streams::{
     ChannelCheckpoint, DifferenceStart, ReaderCheckpoint, UpdateObserver, UpdatePosition,
 };
+use telegram_core::{TelegramClient, UtcTimestamp};
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::time::Instant;
+
+mod senders;
+mod session_senders;
+use senders::{BatchProfiles, SenderProfiles};
 
 const MAX_EXCLUDED_MESSAGES: usize = 4096;
 const MEMBERSHIP_INTERVAL: Duration = Duration::from_secs(60);
 
 pub(super) struct Capture {
     journal: Arc<GroupJournal>,
+    session_owner: Weak<TelegramClient>,
     generation: String,
     channels: watch::Sender<Option<Vec<ChannelCheckpoint>>>,
     state: Mutex<CaptureState>,
@@ -37,6 +42,7 @@ struct CaptureState {
     gaps_before_rejoin: HashSet<GroupRef>,
     pending_suspensions: HashMap<GroupRef, GapReason>,
     excluded: ExcludedMessages,
+    profiles: SenderProfiles,
     membership_epoch: u64,
     membership_losses: u64,
     last_membership_probe: Instant,
@@ -110,6 +116,7 @@ impl Capture {
         let monitoring = AtomicBool::new(!initially_joined.is_empty());
         Self {
             journal,
+            session_owner: Weak::new(),
             generation,
             channels,
             state: Mutex::new(CaptureState {
@@ -119,6 +126,7 @@ impl Capture {
                 gaps_before_rejoin: HashSet::new(),
                 pending_suspensions: HashMap::new(),
                 excluded: ExcludedMessages::default(),
+                profiles: SenderProfiles::default(),
                 membership_epoch: 0,
                 membership_losses: 0,
                 last_membership_probe: Instant::now(),
@@ -127,6 +135,12 @@ impl Capture {
             changed,
             pending_journal_gap,
         }
+    }
+
+    #[must_use]
+    pub(super) fn with_peer_cache(mut self, client: &Arc<TelegramClient>) -> Self {
+        self.session_owner = Arc::downgrade(client);
+        self
     }
 
     pub(super) async fn selected(&self) -> Vec<GroupRef> {
@@ -495,9 +509,15 @@ impl UpdateObserver for Capture {
         if !recovering && start.is_none() {
             self.observe_membership(&mut state, chats).await?;
         }
+        let state = &mut *state;
+        let mut profiles = state.profiles.batch(users, chats);
         let mut batch = Batch::default();
         for (update, _) in updates {
             let (message, edit, pts) = match update {
+                tl::enums::Update::UserName(update) => {
+                    profiles.rename(update);
+                    continue;
+                }
                 tl::enums::Update::NewMessage(update) => (&update.message, false, update.pts),
                 tl::enums::Update::NewChannelMessage(update) => {
                     (&update.message, false, update.pts)
@@ -508,7 +528,7 @@ impl UpdateObserver for Capture {
                 }
                 tl::enums::Update::DeleteMessages(update) => {
                     self.record_deletions(
-                        &state,
+                        state,
                         &mut batch,
                         MessageNamespace::Common,
                         &update.messages,
@@ -520,7 +540,7 @@ impl UpdateObserver for Capture {
                 }
                 tl::enums::Update::DeleteChannelMessages(update) => {
                     self.record_deletions(
-                        &state,
+                        state,
                         &mut batch,
                         MessageNamespace::Supergroup(update.channel_id),
                         &update.messages,
@@ -540,7 +560,7 @@ impl UpdateObserver for Capture {
                 && let Some(group) = group_peer(&message.peer_id)
                 && state.active.contains(&group)
                 && after_recording_start(group, state.selected[&group].pts, pts, start)
-                && let Some(change) = decode_message(message, edit, users, chats)
+                && let Some(change) = decode_message(message, edit, &profiles)
             {
                 if !edit && pts == 0 && message.edit_date.is_some() {
                     // The SDK wraps difference snapshots as additions with no
@@ -584,9 +604,15 @@ impl UpdateObserver for Capture {
                 state.excluded.remember(namespace, id);
             }
         }
+        if let Some(client) = self.session_owner.upgrade() {
+            batch.classify_session_users(client.session()).await;
+        }
         for (group, changes) in batch.groups {
             self.append(group, changes).await?;
         }
+        // A retried batch must start with its original profile history.
+        let observed = profiles.observed;
+        state.profiles.remember(observed);
         Ok(())
     }
 
@@ -701,8 +727,7 @@ fn message_namespace(message: &tl::enums::Message) -> Option<MessageNamespace> {
 fn decode_message(
     message: &tl::types::Message,
     edit: bool,
-    users: &[tl::enums::User],
-    chats: &[tl::enums::Chat],
+    profiles: &BatchProfiles<'_>,
 ) -> Option<Change> {
     if message.message.is_empty()
         || !matches!(message.media, None | Some(tl::enums::MessageMedia::Empty))
@@ -711,10 +736,12 @@ fn decode_message(
         return None;
     }
     let message_id = message.id.to_string();
+    let author = profiles.author(message.from_id.as_ref());
     let change = if edit {
         Change::Edited {
             message_id,
             edited_at: timestamp(message.edit_date?)?,
+            author: Some(author),
             text: message.message.clone(),
         }
     } else {
@@ -722,7 +749,7 @@ fn decode_message(
         Change::Added {
             message_id,
             posted_at: timestamp(message.date)?,
-            author: author(message.from_id.as_ref(), users, chats),
+            author,
             text: message.message.clone(),
             reply_kind,
             reply_to_message_id,
@@ -755,71 +782,6 @@ fn reply(message: &tl::types::Message) -> (ReplyKind, Option<String>) {
     }
 }
 
-fn author(
-    author: Option<&tl::enums::Peer>,
-    users: &[tl::enums::User],
-    chats: &[tl::enums::Chat],
-) -> Author {
-    let mut identity = Author {
-        kind: AuthorKind::Unknown,
-        user_id: None,
-        display_name: None,
-        username: None,
-    };
-    match author {
-        Some(tl::enums::Peer::User(peer)) if peer.user_id > 0 => {
-            identity.user_id = Some(peer.user_id.to_string());
-            if let Some(user) = users.iter().find_map(|user| match user {
-                tl::enums::User::User(user) if user.id == peer.user_id => Some(user),
-                _ => None,
-            }) {
-                let name = [user.first_name.as_deref(), user.last_name.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .filter(|component| !component.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                identity.kind = if user.bot {
-                    AuthorKind::Bot
-                } else {
-                    AuthorKind::User
-                };
-                identity.username.clone_from(&user.username);
-                identity.display_name = if name.is_empty() {
-                    user.username
-                        .clone()
-                        .or_else(|| (!user.bot).then(String::new))
-                } else {
-                    Some(name)
-                };
-            }
-        }
-        Some(peer @ (tl::enums::Peer::Chat(_) | tl::enums::Peer::Channel(_))) => {
-            identity.kind = AuthorKind::Chat;
-            for chat in chats {
-                match (peer, chat) {
-                    (tl::enums::Peer::Chat(peer), tl::enums::Chat::Chat(chat))
-                        if peer.chat_id == chat.id =>
-                    {
-                        identity.display_name = Some(chat.title.clone());
-                        break;
-                    }
-                    (tl::enums::Peer::Channel(peer), tl::enums::Chat::Channel(channel))
-                        if peer.channel_id == channel.id =>
-                    {
-                        identity.display_name = Some(channel.title.clone());
-                        identity.username.clone_from(&channel.username);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Some(tl::enums::Peer::User(_)) | None => {}
-    }
-    identity
-}
-
 fn ordered_source(kind: &str, pts: i32, id: i32) -> Option<String> {
     (pts > 0).then(|| format!("{kind}:{pts}:{id}"))
 }
@@ -827,6 +789,9 @@ fn ordered_source(kind: &str, pts: i32, id: i32) -> Option<String> {
 fn journal_error(_: StorageError) -> Error {
     Error::Internal("Group journal unavailable")
 }
+
+#[cfg(test)]
+pub(super) mod fixture;
 
 #[cfg(test)]
 #[path = "group_capture/tests.rs"]

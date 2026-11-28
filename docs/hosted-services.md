@@ -242,6 +242,34 @@ GET /v1/groups/supergroup:42/changes?after=<saved-cursor>&limit=100&wait_ms=1500
 
 Save `stream_id` and `base_cursor` on the first read. Process the entries in sequence and save each entry's cursor after downstream processing succeeds. A retry replays retained entries with the same text and observation times. Use `has_more` to drain backlog. An empty poll returns the same boundary. The server returns at most 100 whole entries and 256 KiB of JSON per page. Changes cover text additions, edits, attributable deletions and coverage gaps.
 
+New additions and edits include an `author` object for the original message sender,
+even when recording began after the message was posted. The identity of the person
+who edited the message is unspecified.
+
+- A known Telegram user ID is an exact decimal string. Keep it as a string when processing
+  large IDs. With only the ID, `kind` is `unknown` and both name fields are null.
+- A user profile supplies the `user` or `bot` classification. Capture uses the sender's
+  name, falling back to their username. For `kind: "user"`, the display name is an empty
+  string when both are unavailable. When the update omits a profile, capture can reuse
+  details observed earlier for that sender within the same linked account generation.
+  The linked account's local session can still supply a bot or user classification
+  after a cold start. Capture proceeds with the ID alone if no details are available.
+- A Telegram name update can supply a name or active username before the bot
+  classification is known. In that case `kind` remains `unknown`. A public rename
+  preserves a saved contact's local display name. Capture uses passive Telegram
+  updates and local session metadata. It keeps up to 4,096 peer profiles in
+  memory per capture worker.
+- Anonymous or chat senders have `kind: "chat"` and a null `user_id`. A known chat title
+  can supply the display name. When Telegram supplies no reliable sender, `kind` is
+  `unknown` and all three identity fields are null.
+
+Replay returns the author saved with each change, including after a profile rename.
+Older saved edits omit `author`. The account's retained-message reader uses the author
+from the latest change, including an edit recorded on its own. For an older edit
+without `author`, the reader uses the retained addition's author when available and
+otherwise returns null. A legacy edit whose text and original author together exceed
+the reader's page budget also returns a null author.
+
 An authorized HTTP 410 has `error.code` set to `cursor_expired` and includes the current `stream_id`, `base_cursor` and `base_seq`. Reconcile missed coverage before adopting that boundary. A journal `gap` entry reports uncertainty during Telegram capture, including reconnects. Telegram may omit intermediate changes during an outage. For 429, honor `Retry-After`. Retry transient failures from the saved cursor. Unknown groups and groups you cannot access both return 404.
 
 The journal retains up to 24 hours or 64 MiB of encoded entries per group by default. Configure `group_changes.retention_seconds` and `group_changes.retention_bytes` to change those limits. Keep the private journal and cursor key on the persistent encrypted data root. SQLite storage also includes metadata and indexes. Treat journal files and backups as sensitive message data and keep request queries and payloads out of service and proxy logs.
