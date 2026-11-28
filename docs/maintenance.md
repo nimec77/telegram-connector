@@ -17,24 +17,19 @@ approved. Any future exception must identify the advisory, affected scope, reaso
 named owner, expiry and tracking issue. Offline compile checks do not replace fresh
 advisory data.
 
-The workspace pins an unreleased rmcp revision based on 3.11.0 that makes Chrono
-optional. Workspace defaults are disabled. The production stdio connector selects
-`base64`, `macros`, and `server`. Its loopback fixture adds
+The workspace uses rmcp 3.12.0 from crates.io with default features disabled.
+The production stdio connector selects `base64`, `macros`, and `server`. Its
+loopback fixture adds
 `transport-streamable-http-server` in dev dependencies. The production gateway
-selects `server` and `transport-streamable-http-server` directly. Both use the shared
-workspace SDK pin, with `chrono` disabled.
-[Dependency status](dependency-status.md#temporary-rmcp-pin--2026-11-20)
-
-Return to a crates.io rmcp release once a stable version can resolve the whole
-workspace without Chrono. Verify the complete graph and repeat the stdio and
-HTTP conformance checks, then remove the Rust SDK repository from the source
-allowlists in `deny.toml` and `dependency-policy.json`.
+selects `server` and `transport-streamable-http-server` directly. For SDK
+updates, verify the complete workspace graph stays Chrono-free and repeat the
+stdio and Streamable HTTP conformance checks.
+[SDK dependency](dependency-status.md#published-rmcp-sdk)
 
 `cargo deny --locked check sources advisories` checks the entire graph.
-The source policy covers crates.io and exact revisions of the official
-grammers and Rust MCP SDK repositories. All three direct grammers dependencies
-move together after review of upstream commits, TL changes, peer/session
-fixtures and wire tests.
+The source policy allows crates.io and the pinned Codeberg grammers repository.
+All three direct grammers dependencies move together after review of upstream
+commits, TL changes, peer/session fixtures and wire tests.
 
 `python3 scripts/check_dependency_policy.py` reads complete locked Cargo metadata
 (including dev/build/platform packages). The checker recognizes first-party packages
@@ -68,9 +63,8 @@ cached local checks and does not make an advisory scan fresh.
 
 Dependabot groups rmcp and rmcp-macros updates, compatible registry patches, and
 minor updates for selected stable-major dependencies. GitHub Actions have a
-separate weekly schedule. Review the temporary SDK pin and grammers revision
-changes manually. Incompatible updates stay individual. Auto-merge and write-token
-update workflows are disabled.
+separate weekly schedule. Review grammers revision changes manually. Incompatible
+updates stay individual. Auto-merge and write-token update workflows are disabled.
 
 The workflow linter is actionlint 1.7.12; its Linux release archive SHA256 is pinned
 in CI. Primary references: [checkout v7.0.1](https://github.com/actions/checkout/releases/tag/v7.0.1),

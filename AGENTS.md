@@ -108,7 +108,8 @@ the installed ast-index skill when available.
 - Stdio supports MCP 2026-07-28 and the 2025-11-25 `initialize` handshake. The
   gateway serves MCP 2026-07-28 over Streamable HTTP. Gate version-specific stdio
   response fields on the negotiated protocol and keep the connector's loopback HTTP
-  SDK feature in dev dependencies. [Temporary Chrono-optional rmcp pin](docs/dependency-status.md#temporary-rmcp-pin--2026-11-20)
+  SDK feature in dev dependencies. Use crates.io rmcp with default features
+  disabled to keep the workspace Chrono-free. [SDK dependency](docs/dependency-status.md#published-rmcp-sdk)
 - Apply the manual’s error/secret rules (§5), behavior-test workflow (§9), and
   checked-in formatter settings (§1). Never commit config/session files. The existing
   canonical MCP boundary maps typed errors to safe `ToolError` values; legacy adapters

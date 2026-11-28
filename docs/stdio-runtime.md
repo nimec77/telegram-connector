@@ -7,8 +7,8 @@ in `params._meta` under the `io.modelcontextprotocol/` prefix. Client identity i
 optional and scoped to the request. Legacy clients send `initialize` with
 2025-11-25, followed by `notifications/initialized`.
 
-The workspace pins an unreleased, Chrono-optional rmcp revision based on 3.11.0.
-See the [SDK pin and return condition](dependency-status.md#temporary-rmcp-pin--2026-11-20).
+The stdio runtime uses crates.io rmcp 3.12.0 with default features disabled.
+[SDK dependency](dependency-status.md#published-rmcp-sdk)
 
 The separately deployed `telegram-mcp-http` gateway uses only the 2026-07-28
 Streamable HTTP binding. See the [hosted MCP client guide](hosted-services.md#hosted-mcp-client).
@@ -102,7 +102,7 @@ Ordinary tool handlers receive the external `RequestContext.id`.
 
 The product does not advertise subscriptions. For custom `subscriptions/listen`
 handlers using the injectable runtime, `SubscriptionContext` retains the internal
-SDK lifecycle identity in its request context ID. The pinned SDK constructs that
+SDK lifecycle identity in its request context ID. The SDK constructs that
 context internally and uses the ID for subscription acknowledgements and sink correlation.
 Retrieve the external ID through the public, nonserialized extension instead:
 
