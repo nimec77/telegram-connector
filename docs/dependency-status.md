@@ -1,27 +1,42 @@
 # Dependency status
 
-The four local packages share a workspace release version.
-Version 0.29.0 retains the external package versions and Git revisions from
-the final workspace inventory below.
+## Published rmcp SDK
+
+On 2026-11-28 the workspace moved from the temporary Git revision to crates.io
+releases of rmcp and rmcp-macros **3.12.0**, on top of workspace release
+**0.30.0** (`4e6a91d`). The SDK's default features are disabled. The locked
+graph contains **439 packages**, including four workspace members, with Chrono
+absent. Codeberg grammers is the only approved Git source.
+On macOS, `just check`, the modern and legacy stdio fixtures, the hosted
+Streamable HTTP suite, fresh `cargo audit`, and cargo-deny source and advisory
+checks all passed.
+[rmcp 3.12.0](https://crates.io/crates/rmcp/3.12.0) ·
+[rmcp-macros 3.12.0](https://crates.io/crates/rmcp-macros/3.12.0) ·
+[Transport features and checks](maintenance.md)
+
+The hosted API and gateway now require `url` **2.5.9** or later in the 2.x
+line. The lockfile resolves **2.5.9** and its `form_urlencoded` dependency
+**1.2.3**. This clears the URL origin calculation advisory.
+[RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592.html)
 
 ## Temporary rmcp pin — 2026-11-20
 
-The current released SDK is 3.11.0. The workspace uses the exact unreleased
+At the time, the released SDK was 3.11.0. The workspace used the exact unreleased
 upstream pull-request head `9043cdfa8694d83bf506c2f3eb0313ec173edd7e`, two
-commits ahead of that release. The patch uses Jiff for internal timestamps and
-makes the Chrono dependency and Schemars integration optional. The workspace
-selects its existing transport features explicitly and leaves `chrono`
+commits ahead of that release. The patch used Jiff for internal timestamps and
+made the Chrono dependency and Schemars integration optional. The workspace
+selected its existing transport features explicitly and left `chrono`
 disabled. [Upstream pull request](https://github.com/modelcontextprotocol/rust-sdk/pull/1474)
 
-The updated lockfile resolves rmcp and rmcp-macros from the same revision.
-It removes Chrono and seven packages from its timezone dependency chain. The
-all-feature workspace graph now contains 439 packages, including 435 external
+The updated lockfile resolved rmcp and rmcp-macros from the same revision.
+It removed Chrono and seven packages from its timezone dependency chain. The
+all-feature workspace graph contained 439 packages, including 435 external
 packages. Fresh `cargo audit --deny unsound --deny yanked`, `cargo deny --locked
 check sources advisories` and the external declaration checker passed.
 
-Return to crates.io once a stable SDK can pass the workspace graph and
-transport checks with Chrono absent. Remove the Rust SDK source allowance
-as part of that change. [Maintenance policy](maintenance.md)
+The pin was temporary pending a published release that could pass the
+Chrono-free graph and transport checks. The workspace returned to crates.io
+with 3.12.0. [Published SDK](#published-rmcp-sdk)
 
 ## Final workspace dependency check — 2026-11-20
 
@@ -50,8 +65,8 @@ lines and changes from the earlier workspace inventory.
   and its requirement, including target-specific and build edges.
 - Codeberg `HEAD` remained `e61cf8585e1e9969ab81eda9fb4725a1500e2d86`, the
   shared revision for all eight resolved grammers packages. The latest stable
-  rmcp release remained **3.11.0**. Its Chrono-optional pull request is open at
-  the approved revision, and the full locked graph remains Chrono-free.
+  rmcp release remained **3.11.0**. Its Chrono-optional pull request was open at
+  the approved revision, and the full locked graph remained Chrono-free.
   [grammers upstream](https://codeberg.org/Lonami/grammers) ·
   [SDK releases](https://github.com/modelcontextprotocol/rust-sdk/releases) ·
   [Chrono-optional change](https://github.com/modelcontextprotocol/rust-sdk/pull/1474)
@@ -163,7 +178,7 @@ Task 7 reran the full metadata policy and fresh source/advisory checks; the hist
 
 ## Security update — 2026-11-15
 
-The current SDK is rmcp **3.9.0**, with rmcp-macros **3.9.0** and manifest floor
+This update adopted rmcp **3.9.0**, with rmcp-macros **3.9.0** and manifest floor
 **3.9**. The [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0462)
 was rechecked on 2026-11-15 and lists >=3.9.0 as patched. The
 [reviewed release](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.9.0)

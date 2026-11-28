@@ -18,9 +18,7 @@ missing_errors_doc = "warn"
 return_self_not_must_use = "warn"
 
 [workspace.dependencies]
-# Use the immutable upstream Chrono-optional patch (rust-sdk PR #1474).
-# Return to crates.io once a stable release supports the same Chrono-free graph.
-rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "9043cdfa8694d83bf506c2f3eb0313ec173edd7e", default-features = false }
+rmcp = { version = "3.12.0", default-features = false }
 
 # Telegram — upstream moved to Codeberg in Feb 2026; the GitHub repo is a
 # stale mirror slated for deletion. Do not point these back at github.com.

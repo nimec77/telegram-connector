@@ -6,13 +6,17 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
 
 ## Current state
 
-- **Current workspace release is 0.29.0 (2026-11-26).** The annotated tag is published at
-  `3379ec2`. Hosted services arrived in 0.27.0. The workspace
+- **Current workspace release is 0.30.0 (2026-11-27).** The annotated tag points to
+  `4e6a91d`. Hosted services arrived in 0.27.0. The workspace
   places all four packages under `crates/`. The stdio connector is the default
   member at `crates/telegram-connector`; install from that path. The core, stateful
   API and independent HTTP MCP gateway share the root lockfile. The completed plan and design are archived in
   Git at merge revision `4618221`. [Workspace specification](workspace-specification.md) ·
   [Operator guide](hosted-services.md) · [Acceptance evidence](validation/2026-11-20-workspace-services.md)
+
+- **The workspace uses crates.io rmcp and rmcp-macros 3.12.0** with SDK
+  default features disabled. The locked graph is Chrono-free. The only Git
+  source is Codeberg grammers. [Dependency status](dependency-status.md#published-rmcp-sdk)
 
 - **Owner-managed conversation access arrived in 0.29.0.** The account page discovers joined
   channels and groups by name, edits per-client grants, and reads channel history in a combined
@@ -75,8 +79,7 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
   [Task 9 evidence](validation/2026-11-01-task9-workflows.md), and
   [Rust/S1–S6 assessment](validation/2026-11-01-rust-adoption-acceptance.md).
   There are 16 default tools (18 with canonical sending enabled), json_v1 plus explicit
-  legacy reads; nightly stays 2026-10-31, rmcp is now 3.10.0,
-  and direct grammers pins stay 1e31e73cd9797790905bbea82cd75adcbe6f1242 (0.11).
+  legacy reads. The pinned nightly is 2026-10-31.
 - **Pre-artifact media-test coverage baseline (2026-11-01):** final acceptance reports 82.58%
   library lines (9,301/11,263, unfiltered including inline unit code), with the original
   ops_media.rs at 51.62% (143/277), up from the integrated 0.24.0 baseline of 81.71% overall
@@ -95,11 +98,6 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
   `len_without_is_empty`).
 
 ## Open items
-
-- **Temporary rmcp revision:** the workspace uses the Chrono-optional upstream
-  pull-request revision. Return to crates.io when a stable SDK supports the
-  same Chrono-free graph. Rerun advisory and transport checks and remove the Rust
-  SDK Git source allowance at that point. [Dependency status](dependency-status.md#temporary-rmcp-pin--2026-11-20)
 
 - **Operational limits:** chosen live model/desktop UI and Telegram/account behavior
   remain unverified; offline Rust/Python payloads and installed DeepSeek adapter
@@ -198,7 +196,7 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
   resolve breaks". Never delete `Cargo.lock` casually; prefer targeted `cargo update -p` —
   the lockfile once masked a dead dependency graph (yanked `core2`/`glass_pumpkin` chain)
   for months.
-- **Stdio protocol/runtime:** the pinned rmcp build serves the tested 2026-07-28
+- **Stdio protocol/runtime:** rmcp serves the tested 2026-07-28
   and legacy 2025-11-25 revisions. A bounded raw-frame adapter preserves readable IDs, while per-request
   context controls identity/caching/version fields. Default input cap 1MiB and 16
   nonwaiting in-flight admissions are independent of account charging/output budgets.
