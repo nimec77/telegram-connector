@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-11-28
+
 ### Added
 
 - Direct API clients with `telegram.read` can discover their readable group
