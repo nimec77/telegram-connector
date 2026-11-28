@@ -11,8 +11,10 @@ use tokio::sync::Mutex;
 
 mod cursor;
 mod messages;
+mod periods;
 
 pub(super) use messages::{MessagePageResult, valid_message_cursor};
+pub(super) use periods::{PeriodOrigin, ReplayStart};
 
 pub(super) use cursor::valid_cursor;
 use cursor::{CursorKeys, new_stream_id};
@@ -130,19 +132,34 @@ impl GroupJournal {
             .get::<i64>(0)
             .map_err(unavailable)?;
         drop(rows);
-        match version {
-            0 => {
-                db.execute_transactional_batch(SCHEMA)
+        if !(0..=3).contains(&version) {
+            return Err(StorageError::Unavailable);
+        }
+        if version < 3 {
+            // A new journal must never look like a legacy journal after a crash
+            // partway through schema initialization.
+            let migration = db.transaction().await.map_err(unavailable)?;
+            if version == 0 {
+                migration.execute_batch(SCHEMA).await.map_err(unavailable)?;
+            }
+            if version < 2 {
+                migration
+                    .execute_batch(include_str!("group_journal/messages.sql"))
                     .await
                     .map_err(unavailable)?;
             }
-            1 | 2 => {}
-            _ => return Err(StorageError::Unavailable),
-        }
-        if version < 2 {
-            db.execute_transactional_batch(include_str!("group_journal/messages.sql"))
+            migration
+                .execute_batch(include_str!("group_journal/periods.sql"))
                 .await
                 .map_err(unavailable)?;
+            migration
+                .execute(
+                    "INSERT OR REPLACE INTO group_period_restore(id, legacy) VALUES (1, ?1)",
+                    [i64::from(version > 0)],
+                )
+                .await
+                .map_err(unavailable)?;
+            migration.commit().await.map_err(unavailable)?;
         }
         Ok(Self {
             db: Mutex::new(db),
@@ -154,20 +171,16 @@ impl GroupJournal {
 
     pub(super) async fn enable(&self, generation: &str, group: &str) -> Result<bool, StorageError> {
         let db = self.db.lock().await;
-        let inserted = db
-            .execute(
-                "INSERT INTO group_streams(id, generation, group_ref)
-                 SELECT ?3, ?1, ?2 WHERE NOT EXISTS
-                     (SELECT 1 FROM group_retired_generations WHERE id = ?1)
-                 ON CONFLICT(generation, group_ref) DO NOTHING",
-                params![generation, group, new_stream_id()?],
-            )
-            .await
-            .map_err(unavailable)?;
-        if inserted == 0 {
-            load_stream(&db, generation, group).await?;
-        }
-        Ok(inserted == 1)
+        let tx = db.transaction().await.map_err(unavailable)?;
+        let fresh = create_stream(&tx, generation, group).await?;
+        let opened = tx.execute(
+            "UPDATE group_recording_periods SET awaiting_capture = 0
+             WHERE stream_id = (SELECT id FROM group_streams WHERE generation = ?1 AND group_ref = ?2)
+               AND awaiting_capture = 1",
+            [generation, group],
+        ).await.map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(fresh || opened == 1)
     }
 
     pub(super) async fn append(
@@ -389,8 +402,28 @@ impl GroupJournal {
         stream: &mut Stream,
         now: i64,
     ) -> Result<bool, StorageError> {
-        let cutoff = now.saturating_sub(self.retention_seconds);
         let previous = stream.base_seq;
+        self.apply_retention(db, stream, now).await?;
+        if stream.base_seq == previous {
+            return Ok(false);
+        }
+        db.execute(
+            "DELETE FROM group_entries WHERE stream_id = ?1 AND seq <= ?2",
+            params![stream.id.as_str(), stream.base_seq],
+        )
+        .await
+        .map_err(unavailable)?;
+        Ok(true)
+    }
+
+    /// Compute the logical boundary, including entries awaiting physical cleanup.
+    async fn apply_retention(
+        &self,
+        db: &Connection,
+        stream: &mut Stream,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        let cutoff = now.saturating_sub(self.retention_seconds);
         let mut rows = db
             .query(
                 "SELECT seq, retention_time, encoded_bytes FROM group_entries
@@ -411,17 +444,7 @@ impl GroupJournal {
                 .checked_sub(row.get(2).map_err(unavailable)?)
                 .ok_or(StorageError::Unavailable)?;
         }
-        drop(rows);
-        if stream.base_seq == previous {
-            return Ok(false);
-        }
-        db.execute(
-            "DELETE FROM group_entries WHERE stream_id = ?1 AND seq <= ?2",
-            params![stream.id.as_str(), stream.base_seq],
-        )
-        .await
-        .map_err(unavailable)?;
-        Ok(true)
+        Ok(())
     }
 
     pub(super) async fn reap(&self) -> Result<(), StorageError> {
@@ -490,6 +513,27 @@ impl GroupJournal {
         }
         Ok(generations)
     }
+}
+
+async fn create_stream(
+    db: &Connection,
+    generation: &str,
+    group: &str,
+) -> Result<bool, StorageError> {
+    let inserted = db
+        .execute(
+            "INSERT INTO group_streams(id, generation, group_ref)
+             SELECT ?3, ?1, ?2 WHERE NOT EXISTS
+                 (SELECT 1 FROM group_retired_generations WHERE id = ?1)
+             ON CONFLICT(generation, group_ref) DO NOTHING",
+            params![generation, group, new_stream_id()?],
+        )
+        .await
+        .map_err(unavailable)?;
+    if inserted == 0 {
+        load_stream(db, generation, group).await?;
+    }
+    Ok(inserted == 1)
 }
 
 async fn load_stream(

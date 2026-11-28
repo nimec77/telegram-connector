@@ -8,6 +8,7 @@ mod event_writer;
 mod events;
 mod group_capture;
 mod group_changes;
+mod group_discovery;
 mod group_journal;
 mod group_reader;
 mod http_error;
@@ -199,6 +200,7 @@ fn build_router(
             )
             .route("/v1/capabilities", get(authorization::capabilities))
             .route("/v1/events", get(events::subscribe))
+            .route("/v1/groups/recordings", get(group_discovery::list))
             .route("/v1/groups/{group_ref}/changes", get(group_changes::read))
             .route("/v1/messages/search", post(reads::search))
             .route("/v1/channels/{id}/messages", get(reads::history))

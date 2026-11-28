@@ -37,6 +37,22 @@ impl ReadAccess {
         headers: &HeaderMap,
         scope: Scope,
     ) -> Result<Self, ApiError> {
+        Self::verify(state, headers, scope, false).await
+    }
+
+    pub(super) async fn direct_read(
+        state: &Arc<ServiceState>,
+        headers: &HeaderMap,
+    ) -> Result<Self, ApiError> {
+        Self::verify(state, headers, Scope::Read, true).await
+    }
+
+    async fn verify(
+        state: &Arc<ServiceState>,
+        headers: &HeaderMap,
+        scope: Scope,
+        direct_bearer_only: bool,
+    ) -> Result<Self, ApiError> {
         let hosted = state.hosted()?;
         let started = Instant::now();
         let service_deadline = (started + Duration::from_secs(hosted.config.request_seconds))
@@ -47,12 +63,15 @@ impl ReadAccess {
                 let identity = super::bearer_identity(state, headers).await?;
                 let expiry = identity.expires_at();
                 (identity, None, expiry)
+            } else if direct_bearer_only {
+                return Err(ApiError::new(ErrorCode::Unauthenticated));
             } else {
                 let (_, owner) = state.browser.owner_read(headers)?;
                 let expiry = owner.info.expires_at_unix;
                 (owner.identity, Some(headers.clone()), expiry)
             };
-            if !identity.scopes().contains(&scope)
+            if (direct_bearer_only && identity.kind() != CredentialKind::Direct)
+                || !identity.scopes().contains(&scope)
                 || !hosted.authorized_client(identity.client_id())
             {
                 return Err(ApiError::new(ErrorCode::Forbidden));

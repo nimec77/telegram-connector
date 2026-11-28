@@ -869,6 +869,62 @@ paths:
           "$ref": "#/components/responses/Throttled"
         default:
           "$ref": "#/components/responses/Error"
+  /v1/groups/recordings:
+    get:
+      operationId: groupRecordings
+      summary: Discover the caller's readable group recordings
+      security:
+      - AccessToken: []
+      description: >-
+        Requires a direct API-audience bearer with telegram.read and an active account link.
+        Returns the complete intersection, ordered lexicographically by group_ref, of the owner-selected
+        recordings, the caller's explicit group grants, operator eligibility and current
+        group membership. Broadcast grants, including all_joined, do not confer journal access.
+        Discovery does not change recording selections or create events. An empty successful
+        result means there are no eligible recordings, not that a membership check failed.
+        A successful snapshot can become stale when authorization, selection or membership changes.
+      responses:
+        '200':
+          description: Complete snapshot of readable recordings.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/GroupRecordings"
+              example:
+                groups:
+                - group_ref: supergroup:42
+                  recording_period_id: opaque-period-A
+                  replay_start:
+                    state: known
+                    stream_id: 10000000-0000-4000-8000-000000000002
+                    base_seq: '41'
+                    base_cursor: opaque-journal-cursor
+        '401':
+          "$ref": "#/components/responses/Unauthenticated"
+        '403':
+          "$ref": "#/components/responses/Error"
+        '404':
+          description: No active account link is available to the caller.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '429':
+          "$ref": "#/components/responses/Throttled"
+        '503':
+          description: A complete snapshot could not be established, including inconclusive membership checks, concurrent settings changes or a recording reader that is not yet ready. Retry discovery.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '504':
+          description: The request deadline elapsed. Retry discovery.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        default:
+          "$ref": "#/components/responses/Error"
   "/v1/groups/{group_ref}/changes":
     get:
       operationId: groupChanges
@@ -894,7 +950,7 @@ paths:
           const: earliest
       - name: after
         in: query
-        description: Resume strictly after a cursor returned for the same group.
+        description: Resume strictly after a cursor returned by discovery or a change response for the same group.
         schema:
           "$ref": "#/components/schemas/GroupCursor"
       - name: limit
@@ -1792,9 +1848,55 @@ components:
       type: string
       pattern: '^(chat|supergroup):[1-9][0-9]*$'
       examples: ['chat:42', 'supergroup:42']
+    GroupRecordings:
+      type: object
+      additionalProperties: false
+      required: [groups]
+      properties:
+        groups:
+          type: array
+          maxItems: 20
+          items:
+            "$ref": "#/components/schemas/GroupRecording"
+    GroupRecording:
+      type: object
+      additionalProperties: false
+      required: [group_ref, recording_period_id, replay_start]
+      properties:
+        group_ref:
+          "$ref": "#/components/schemas/GroupRef"
+        recording_period_id:
+          type: string
+          description: Opaque identity of this recording period, stable across restarts and unrelated selection changes. Changes on deselection and reselection or replacement of the linked account.
+        replay_start:
+          "$ref": "#/components/schemas/GroupReplayStart"
+    GroupReplayStart:
+      description: >-
+        Known starts identify the journal boundary immediately before the first event of this
+        recording period, even if it has no events yet. Truncated starts identify the earliest
+        safe retained boundary within the period. Both can be supplied as after to the change
+        endpoint. Unknown starts cannot be proven, for example after upgrading legacy recordings.
+      oneOf:
+      - type: object
+        additionalProperties: false
+        required: [state, stream_id, base_cursor, base_seq]
+        properties:
+          state:
+            type: string
+            enum: [known, truncated]
+          stream_id: {type: string, format: uuid}
+          base_cursor:
+            "$ref": "#/components/schemas/GroupCursor"
+          base_seq:
+            "$ref": "#/components/schemas/GroupSequence"
+      - type: object
+        additionalProperties: false
+        required: [state]
+        properties:
+          state: {const: unknown}
     GroupCursor:
       type: string
-      description: Opaque cursor returned by a group change response.
+      description: Opaque cursor returned by recording discovery or a group change response.
       minLength: 1
       maxLength: 100
     GroupSequence:

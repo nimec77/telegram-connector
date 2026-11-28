@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::telegram::timeout::with_timeout;
 use grammers_client::{InvocationError, tl};
 use grammers_session::Session;
-use grammers_session::types::PeerId;
+use grammers_session::types::{PeerId, PeerKind};
 
 #[derive(Clone, Copy)]
 enum GroupKind {
@@ -21,20 +21,8 @@ impl TelegramClient {
     /// Fails for an invalid ID, an unavailable session, or a Telegram timeout.
     /// The caller owns rate-limit and admission policy.
     pub async fn joined_basic_group(&self, id: i64) -> Result<bool, Error> {
-        PeerId::chat(id).ok_or_else(invalid_group)?;
-        with_timeout("joined_basic_group", self.timeouts.resolve_secs, async {
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(fixture) = &self.metadata_fixture {
-                return Ok(confirmed(&fixture.dialogs, id, GroupKind::Basic));
-            }
-            let result = self
-                .client
-                .invoke(&tl::functions::messages::GetChats { id: vec![id] })
-                .await;
-            Ok(group_rpc(result)?
-                .is_some_and(|chats| confirmed(chat_rows(&chats), id, GroupKind::Basic)))
-        })
-        .await
+        let peer = PeerId::chat(id).ok_or_else(invalid_group)?;
+        Ok(self.group_membership(peer).await? == Some(true))
     }
 
     /// Sample the account-wide Telegram update position after confirming basic-group membership.
@@ -71,21 +59,56 @@ impl TelegramClient {
     /// Fails for an invalid ID, an unavailable session, or a Telegram timeout.
     /// The caller owns rate-limit and admission policy.
     pub async fn joined_supergroup(&self, id: i64) -> Result<bool, Error> {
-        let peer_id = PeerId::channel(id).ok_or_else(invalid_group)?;
-        with_timeout("joined_supergroup", self.timeouts.resolve_secs, async {
+        let peer = PeerId::channel(id).ok_or_else(invalid_group)?;
+        Ok(self.group_membership(peer).await? == Some(true))
+    }
+
+    /// Inspect a basic group's or supergroup's current membership.
+    ///
+    /// Returns `Some(false)` for confirmed inaccessibility and `None` for
+    /// inconclusive Telegram evidence. The caller owns rate-limit policy.
+    ///
+    /// # Errors
+    /// Returns an invalid peer, session, upstream, or timeout error.
+    pub async fn group_membership(&self, peer: PeerId) -> Result<Option<bool>, Error> {
+        let id = peer.bare_id().ok_or_else(invalid_group)?;
+        let (kind, operation) = match peer.kind() {
+            PeerKind::Chat => (GroupKind::Basic, "joined_basic_group"),
+            PeerKind::Channel => (GroupKind::Supergroup, "joined_supergroup"),
+            PeerKind::User => return Err(invalid_group()),
+        };
+        with_timeout(operation, self.timeouts.resolve_secs, async {
             #[cfg(any(test, feature = "test-support"))]
             if let Some(fixture) = &self.metadata_fixture {
-                return Ok(confirmed(&fixture.dialogs, id, GroupKind::Supergroup));
+                fixture.wait_for_group_probe().await;
+                return Ok(membership_evidence(&fixture.dialogs, id, kind));
             }
-            let Some(channel) = self.group_input_channel(peer_id).await? else {
-                return Ok(false);
+            let result = match kind {
+                GroupKind::Basic => {
+                    self.client
+                        .invoke(&tl::functions::messages::GetChats { id: vec![id] })
+                        .await
+                }
+                GroupKind::Supergroup => {
+                    let Some(channel) = self.group_input_channel(peer).await? else {
+                        // No usable target for the authoritative membership RPC.
+                        return Ok(None);
+                    };
+                    self.client
+                        .invoke(&tl::functions::channels::GetChannels { id: vec![channel] })
+                        .await
+                }
             };
-            let result = self
-                .client
-                .invoke(&tl::functions::channels::GetChannels { id: vec![channel] })
-                .await;
-            Ok(group_rpc(result)?
-                .is_some_and(|chats| confirmed(chat_rows(&chats), id, GroupKind::Supergroup)))
+            // An invalid cached peer/access hash cannot establish membership loss.
+            if result
+                .as_ref()
+                .is_err_and(|e| e.is("CHANNEL_INVALID") || e.is("CHAT_ID_INVALID"))
+            {
+                return Ok(None);
+            }
+            Ok(group_rpc(result)?.map_or(Some(false), |chats| {
+                membership_evidence(chat_rows(&chats), id, kind)
+            }))
         })
         .await
     }
@@ -100,7 +123,11 @@ impl TelegramClient {
         with_timeout("joined_supergroup_pts", self.timeouts.resolve_secs, async {
             #[cfg(any(test, feature = "test-support"))]
             if let Some(fixture) = &self.metadata_fixture {
-                return Ok(confirmed(&fixture.dialogs, id, GroupKind::Supergroup).then_some(100));
+                return Ok(
+                    (membership_evidence(&fixture.dialogs, id, GroupKind::Supergroup)
+                        == Some(true))
+                    .then_some(100),
+                );
             }
             let Some(channel) = self.group_input_channel(peer_id).await? else {
                 return Ok(None);
@@ -112,7 +139,7 @@ impl TelegramClient {
             let Some(tl::enums::messages::ChatFull::Full(result)) = group_rpc(result)? else {
                 return Ok(None);
             };
-            if !confirmed(&result.chats, id, GroupKind::Supergroup) {
+            if membership_evidence(&result.chats, id, GroupKind::Supergroup) != Some(true) {
                 return Ok(None);
             }
             match result.full_chat {
@@ -176,24 +203,32 @@ pub(super) fn joined_group(chat: &tl::enums::Chat) -> bool {
     }
 }
 
-fn confirmed(chats: &[tl::enums::Chat], id: i64, kind: GroupKind) -> bool {
-    let mut evidence = chats.iter().filter_map(|chat| match (kind, chat) {
-        (GroupKind::Basic, tl::enums::Chat::Chat(raw)) if raw.id == id => Some(joined_group(chat)),
-        (GroupKind::Basic, tl::enums::Chat::Empty(raw)) if raw.id == id => Some(false),
-        (GroupKind::Basic, tl::enums::Chat::Forbidden(raw)) if raw.id == id => Some(false),
-        (GroupKind::Supergroup, tl::enums::Chat::Channel(raw)) if raw.id == id => {
-            Some(joined_group(chat))
+fn membership_evidence(chats: &[tl::enums::Chat], id: i64, kind: GroupKind) -> Option<bool> {
+    use tl::enums::Chat;
+
+    let mut observed = None;
+    for chat in chats {
+        let joined = match (kind, chat) {
+            (GroupKind::Basic, Chat::Chat(raw)) if raw.id == id => joined_group(chat),
+            (GroupKind::Basic, Chat::Empty(raw)) if raw.id == id => return None,
+            (GroupKind::Basic, Chat::Forbidden(raw)) if raw.id == id => false,
+            (GroupKind::Supergroup, Chat::Channel(raw)) if raw.id == id => {
+                if raw.min {
+                    return None;
+                }
+                joined_group(chat)
+            }
+            (GroupKind::Supergroup, Chat::ChannelForbidden(raw)) if raw.id == id => false,
+            (GroupKind::Supergroup, Chat::Community(raw)) if raw.id == id => false,
+            (GroupKind::Supergroup, Chat::CommunityForbidden(raw)) if raw.id == id => false,
+            _ => continue,
+        };
+        if observed.is_some_and(|previous| previous != joined) {
+            return None;
         }
-        (GroupKind::Supergroup, tl::enums::Chat::ChannelForbidden(raw)) if raw.id == id => {
-            Some(false)
-        }
-        (GroupKind::Supergroup, tl::enums::Chat::Community(raw)) if raw.id == id => Some(false),
-        (GroupKind::Supergroup, tl::enums::Chat::CommunityForbidden(raw)) if raw.id == id => {
-            Some(false)
-        }
-        _ => None,
-    });
-    evidence.next() == Some(true) && evidence.all(|joined| joined)
+        observed = Some(joined);
+    }
+    observed
 }
 
 fn group_rpc<T>(response: Result<T, InvocationError>) -> Result<Option<T>, Error> {
@@ -218,6 +253,26 @@ fn invalid_group() -> Error {
 #[cfg(test)]
 mod tests {
     use super::tl;
+
+    #[test]
+    fn membership_evidence_distinguishes_incomplete_replies_from_loss() {
+        use super::{GroupKind, membership_evidence};
+
+        let mut group = crate::test_helpers::raw_tl_channel(42, "Group", None);
+        group.megagroup = true;
+        group.broadcast = false;
+        let inspect = |rows: &[_]| membership_evidence(rows, 42, GroupKind::Supergroup);
+        assert_eq!(inspect(&[]), None);
+        assert_eq!(inspect(&[group.clone().into()]), Some(true));
+        group.min = true;
+        assert_eq!(inspect(&[group.clone().into()]), None);
+        group.min = false;
+        group.left = true;
+        let left = group.clone();
+        assert_eq!(inspect(&[left.clone().into()]), Some(false));
+        group.left = false;
+        assert_eq!(inspect(&[group.into(), left.into()]), None);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn recording_boundary_times_out_when_telegram_does_not_reply() {

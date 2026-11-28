@@ -795,3 +795,212 @@ async fn projection_version_tracks_off_page_changes_retention_recording_and_stre
     journal.enable(GENERATION, BASIC).await.unwrap();
     assert_ne!(before, version(&journal, 1, BASIC).await);
 }
+
+async fn replay(journal: &GroupJournal, group: &str, epoch: u64) -> serde_json::Value {
+    serde_json::to_value(
+        journal
+            .replay_start(GENERATION, OWNER, group, epoch)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn period_replay_starts_before_first_event_and_moves_only_on_reselection() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    journal
+        .start_periods(
+            GENERATION,
+            &[(BASIC.into(), 1), (SUPERGROUP.into(), 1)],
+            PeriodOrigin::Selection,
+        )
+        .await
+        .unwrap();
+    let fresh = replay(&journal, BASIC, 1).await;
+    assert_eq!(fresh["state"], "known");
+    assert_eq!(fresh["base_seq"], "0");
+    assert!(
+        page(&journal, BASIC, fresh["base_cursor"].as_str(), 5)
+            .await
+            .entries
+            .is_empty()
+    );
+    assert!(journal.enable(GENERATION, BASIC).await.unwrap());
+    assert!(!journal.enable(GENERATION, BASIC).await.unwrap());
+    journal
+        .append(GENERATION, BASIC, vec![edit("a", "one"), edit("b", "two")])
+        .await
+        .unwrap();
+    let first = page(&journal, BASIC, fresh["base_cursor"].as_str(), 5).await;
+    assert_eq!(first.entries.len(), 2);
+    let other = replay(&journal, SUPERGROUP, 1).await;
+    journal
+        .start_periods(GENERATION, &[(BASIC.into(), 3)], PeriodOrigin::Selection)
+        .await
+        .unwrap();
+    drop(journal);
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    let restarted = replay(&journal, BASIC, 3).await;
+    assert_eq!(restarted["base_seq"], "2");
+    assert_eq!(restarted["base_cursor"], first.entries[1].cursor);
+    assert_eq!(replay(&journal, SUPERGROUP, 1).await, other);
+    assert!(!journal.enable(GENERATION, BASIC).await.unwrap());
+}
+
+#[tokio::test]
+async fn period_replay_reports_logical_retention_without_mutating_the_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = Retention {
+        seconds: 100,
+        ..DEFAULT_RETENTION
+    };
+    let journal = open(root.path(), limits).await;
+    journal
+        .start_periods(GENERATION, &[(BASIC.into(), 1)], PeriodOrigin::Selection)
+        .await
+        .unwrap();
+    let now = UtcTimestamp::now().unix_seconds();
+    journal
+        .append_at(GENERATION, BASIC, vec![edit("old", "old")], at(now - 101))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let start = replay(&journal, BASIC, 1).await;
+        assert_eq!(start["state"], "truncated");
+        assert_eq!(start["base_seq"], "1");
+        let db = journal.db.lock().await;
+        assert_eq!(
+            load_stream(&db, GENERATION, BASIC).await.unwrap().base_seq,
+            0
+        );
+    }
+    journal
+        .append(GENERATION, BASIC, vec![edit("new", "current")])
+        .await
+        .unwrap();
+    let start = replay(&journal, BASIC, 1).await;
+    let page = page(&journal, BASIC, start["base_cursor"].as_str(), 4).await;
+    assert_eq!(page.entries[0].seq, "2");
+}
+
+#[tokio::test]
+async fn legacy_periods_prove_empty_stream_starts_and_preserve_unknown_across_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    journal.enable(GENERATION, BASIC).await.unwrap();
+    journal
+        .append(GENERATION, BASIC, vec![edit("added:10", "ambiguous")])
+        .await
+        .unwrap();
+    journal
+        .start_periods(
+            GENERATION,
+            &[(BASIC.into(), 1), (SUPERGROUP.into(), 2)],
+            PeriodOrigin::Upgrade,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        replay(&journal, BASIC, 1).await,
+        serde_json::json!({"state":"unknown"})
+    );
+    assert!(journal.enable(GENERATION, SUPERGROUP).await.unwrap());
+    journal
+        .append(GENERATION, SUPERGROUP, vec![edit("added:10", "new")])
+        .await
+        .unwrap();
+    drop(journal);
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    journal
+        .start_periods(
+            GENERATION,
+            &[(BASIC.into(), 1), (SUPERGROUP.into(), 2)],
+            PeriodOrigin::Upgrade,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay(&journal, SUPERGROUP, 2).await["base_seq"], "0");
+    assert_eq!(
+        replay(&journal, BASIC, 1).await,
+        serde_json::json!({"state":"unknown"})
+    );
+}
+
+#[tokio::test]
+async fn restored_selection_with_a_missing_journal_cannot_prove_an_empty_period() {
+    use crate::service::storage::{AccountStore, RecordingSettings};
+    let root = tempfile::tempdir().unwrap();
+    let store = AccountStore::open(root.path()).await.unwrap();
+    let account = store.start("issuer", "owner").await.unwrap();
+    store.activate(&account, 1).await.unwrap();
+    store
+        .save_recordings(
+            &account,
+            0,
+            &RecordingSettings {
+                revision: READER_START.epoch,
+                groups: [(BASIC.into(), READER_START)].into(),
+            },
+        )
+        .await
+        .unwrap();
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    journal.restore_periods(&store).await.unwrap();
+    let boundary = journal
+        .replay_start(account.id(), OWNER, BASIC, READER_START.epoch)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(boundary).unwrap(),
+        serde_json::json!({"state":"unknown"})
+    );
+}
+
+#[tokio::test]
+async fn interrupted_legacy_upgrade_preserves_proof_for_remaining_empty_groups() {
+    use crate::service::storage::{AccountStore, RecordingSettings};
+    let root = tempfile::tempdir().unwrap();
+    let store = AccountStore::open(root.path()).await.unwrap();
+    let account = store.start("issuer", "owner").await.unwrap();
+    store.activate(&account, 1).await.unwrap();
+    store
+        .save_recordings(
+            &account,
+            0,
+            &RecordingSettings {
+                revision: READER_START.epoch,
+                groups: [
+                    (BASIC.into(), READER_START),
+                    (SUPERGROUP.into(), READER_START),
+                ]
+                .into(),
+            },
+        )
+        .await
+        .unwrap();
+    let legacy = open(root.path(), DEFAULT_RETENTION).await;
+    legacy.enable(account.id(), BASIC).await.unwrap();
+    legacy
+        .db
+        .lock()
+        .await
+        .execute_batch("DROP TABLE group_recording_periods; PRAGMA user_version = 2;")
+        .await
+        .unwrap();
+    drop(legacy);
+    // The process stopped after schema installation and before restoring accounts.
+    drop(open(root.path(), DEFAULT_RETENTION).await);
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    journal.restore_periods(&store).await.unwrap();
+    for group in [BASIC, SUPERGROUP] {
+        let boundary = journal
+            .replay_start(account.id(), OWNER, group, READER_START.epoch)
+            .await
+            .unwrap();
+        let json = serde_json::to_value(boundary).unwrap();
+        assert_eq!(json["state"], "known");
+        assert_eq!(json["base_seq"], "0");
+    }
+}

@@ -344,17 +344,20 @@ pub(super) fn require_group(
     group: GroupRef,
     name: &str,
 ) -> Result<(), ApiError> {
-    if access.hosted.groups.allows(group)
+    if allows_group(access, group, name) {
+        Ok(())
+    } else {
+        Err(ApiError::new(ErrorCode::UnavailableResource))
+    }
+}
+
+pub(super) fn allows_group(access: &ReadAccess, group: GroupRef, name: &str) -> bool {
+    access.hosted.groups.allows(group)
         && access
             .grant
             .group_refs
             .binary_search_by(|id| id.as_str().cmp(name))
             .is_ok()
-    {
-        Ok(())
-    } else {
-        Err(ApiError::new(ErrorCode::UnavailableResource))
-    }
 }
 
 pub(super) async fn recording(access: &ReadAccess, name: &str) -> Result<RecordingStart, ApiError> {

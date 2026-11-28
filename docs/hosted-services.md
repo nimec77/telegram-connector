@@ -225,13 +225,131 @@ Set stream limits under `hosted.events`. Closing the connection releases its acc
 
 In **Account settings**, select up to 20 joined groups for **Record changes**. This is an account-wide choice for the current Telegram link. Separately, grant a registered client access to the groups whose journals it may read. Discovering a group or granting access to a client does not start recording. A fresh link starts with no selected groups.
 
-For API clients, list joined groups with `GET /v1/account/groups`. The same numeric ID can identify different peers, so retain the typed reference, for example `chat:42` or `supergroup:42`. Read the recording selection with `GET /v1/account/recordings` and replace it with `PUT /v1/account/recordings` using the returned `generation`, `revision` as `expected_revision`, and the desired `group_refs`. Saving an empty array stops recording all groups for that link. The separate client grant also uses `group_refs`. Omitting it on a grant update preserves the existing grant. Channel read grants, including `all_joined`, do not grant journal access.
+For owner administration, list joined groups with `GET /v1/account/groups` using the same-origin owner session with `telegram.link`. The same numeric ID can identify different peers, so retain the typed reference, for example `chat:42` or `supergroup:42`. Read the recording selection with `GET /v1/account/recordings` and replace it with `PUT /v1/account/recordings` using the returned `generation`, `revision` as `expected_revision`, and the desired `group_refs`. Saving an empty array stops recording all groups for that link. The separate client grant also uses `group_refs`. Omitting it on a grant update preserves the existing grant. Channel read grants, including `all_joined`, do not grant journal access.
 
 A supergroup has one entry in **Conversations**. Its channel ID selects ordinary message history. Its `supergroup:` reference selects recording and access to the change journal.
 
 Capture runs while the service is active and the linked account is a member of a selected, eligible group. It continues without an HTTP reader. Applying a narrower group allowlist on restart removes excluded groups from the recording selection. If the operator permits one again, the owner can select it to start a fresh recording period. Set `max_accounts` to accommodate actively recording accounts and other concurrent users. Recording observes changes going forward. Importing historical messages is a separate operation.
 
 Stopping a recording also removes replay access to that group's journal, including pending long polls. The client's grant and already retained journal entries remain. If the owner enables recording again, a fresh Telegram update position excludes changes from the stopped period. Older retained entries become readable again subject to authorization and the normal retention limits. An unlink retires the recording choices with the old generation.
+
+### Discover readable recordings as a direct API client
+
+An archive worker can discover recordings with its own registered direct API bearer
+for the API resource (for example `https://service.example/v1`) with `telegram.read`.
+
+```http
+GET /v1/groups/recordings
+Authorization: Bearer <API-access-token>
+```
+
+The response lists every group that the owner selected for recording, explicitly
+granted to this client under `group_refs`, and that operator policy and current
+membership allow. Groups appear in lexical order by their typed reference.
+For example, `chat:42` and `supergroup:42` identify different groups.
+
+HTTP 200 with `{"groups":[]}` means the intersection is empty. This can happen
+when the owner saves new recording choices before updating the archive client's
+grant. Reconcile removals only after a successful poll. Keep the previous
+snapshot on error. Honor `Retry-After` on 429. Retry 503 when a reader is starting,
+membership is inconclusive, or settings change during a poll. Retry 504 when
+the request times out. HTTP 404 means the caller has no active account link.
+
+Store each opaque `recording_period_id` alongside its `group_ref` and last
+processed cursor. It stays stable over service restarts and changes to unrelated
+groups. Deselecting and reselecting a group, even between polls, starts a new
+period. Replacing the linked account also starts a new period. For a new period,
+choose the first read according to `replay_start.state`.
+
+- **`known`** gives the exact journal boundary at opt-in. Pass its `base_cursor`
+  as `after`, including when the period has no events yet.
+- **`truncated`** means retention removed part of this period. Record the
+  coverage gap, then use the supplied `base_cursor` to resume at the earliest
+  retained event. The page can be empty if all events have expired.
+- **`unknown`** carries only the state. During upgrade the service can establish
+  sequence zero when the existing journal proves that the group has never had
+  an entry. Legacy streams with untagged history and replacement journals can
+  lack proof of the boundary. Resume from a saved cursor if continuity is known,
+  or use `start=earliest` and treat the imported history as potentially spanning
+  several periods. For exact separation going forward, the owner can stop and
+  reselect the group. Changes during the stopped interval are outside capture.
+
+In this synthetic exchange, the archive first discovers the group after events
+42 and 43 have already been recorded. The advertised cursor is still at 41.
+
+```json
+{
+  "groups": [
+    {
+      "group_ref": "supergroup:42",
+      "recording_period_id": "opaque-period-A",
+      "replay_start": {
+        "state": "known",
+        "stream_id": "10000000-0000-4000-8000-000000000002",
+        "base_seq": "41",
+        "base_cursor": "opaque-journal-cursor-41"
+      }
+    }
+  ]
+}
+```
+
+Copy the returned `group_ref` into the path and URL-encode the returned opaque
+`base_cursor` in the `after` parameter. Use the same bearer for the first read.
+
+```http
+GET /v1/groups/supergroup:42/changes?after=opaque-journal-cursor-41&limit=100&wait_ms=0
+Authorization: Bearer <API-access-token>
+```
+
+```json
+{
+  "stream_id": "10000000-0000-4000-8000-000000000002",
+  "base_seq": "41",
+  "base_cursor": "opaque-journal-cursor-41",
+  "entries": [
+    {
+      "seq": "42",
+      "cursor": "opaque-journal-cursor-42",
+      "observed_at": "2026-11-27T09:00:01Z",
+      "change": {
+        "type": "added",
+        "message_id": "120",
+        "posted_at": "2026-11-27T09:00:00Z",
+        "author": {"kind":"user","user_id":"51","display_name":"Example User","username":null},
+        "text": "Example message",
+        "reply_kind": "none",
+        "reply_to_message_id": null
+      }
+    },
+    {
+      "seq": "43",
+      "cursor": "opaque-journal-cursor-43",
+      "observed_at": "2026-11-27T09:00:03Z",
+      "change": {
+        "type": "edited",
+        "message_id": "120",
+        "edited_at": "2026-11-27T09:00:02Z",
+        "author": {"kind":"user","user_id":"51","display_name":"Example User","username":null},
+        "text": "Edited example message"
+      }
+    }
+  ],
+  "has_more": false
+}
+```
+
+After processing both entries, save the last entry's cursor and use it for the
+next read (`opaque-journal-cursor-43` here). Journal sequences are decimal
+strings. Telegram update counters and message IDs have separate meanings.
+
+Keep advancing the saved cursor while discovery reports the same period. An
+HTTP 410 calls for rediscovery and reconciliation of any gap. A cursor identifies
+a position in the group's journal, which can span several recording periods.
+Periodic discovery lets the archive detect a newly selected period even when
+its old cursor still works.
+
+### Read and resume the journal
 
 Send a bearer with the API audience and `telegram.read`:
 

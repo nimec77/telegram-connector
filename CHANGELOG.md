@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Direct API clients with `telegram.read` can discover their readable group
+  recordings at `GET /v1/groups/recordings`. Each period reports where replay
+  can begin, including whether retention or missing legacy metadata limits coverage.
+
 ## [0.31.0] - 2026-11-28
 
 ### Changed

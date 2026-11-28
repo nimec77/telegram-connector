@@ -226,6 +226,26 @@ impl<C> AccountRegistry<C> {
         })
     }
 
+    /// Borrow a published client without initiating the account's capture lifecycle.
+    pub(super) fn lease_ready(
+        &self,
+        key: &AccountGeneration,
+    ) -> Result<AccountLease<C>, LeaseError> {
+        let state = self.state.lock().map_err(|_| unavailable())?;
+        let entry = state.entries.get(key).ok_or_else(unavailable)?;
+        if state.stopped || entry.cancellation.is_cancelled() || entry.client.get().is_none() {
+            return Err(unavailable());
+        }
+        let permit = Arc::clone(&entry.admitted)
+            .try_acquire_owned()
+            .map_err(|_| LeaseError::Capacity)?;
+        Ok(AccountLease {
+            entry: Arc::clone(entry),
+            _permit: permit,
+            refresh_idle: true,
+        })
+    }
+
     pub(super) fn inspect<T>(
         &self,
         key: &AccountGeneration,
