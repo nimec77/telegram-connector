@@ -1,6 +1,13 @@
+use super::fixture::{frame, message, peer, update};
 use super::*;
+use crate::contracts::groups::{Author, AuthorKind};
 use crate::service::group_journal::{PageResult, Retention};
-use telegram_core::test_helpers::{raw_tl_message, raw_tl_message_grouped, raw_tl_user};
+use telegram_core::test_helpers::{raw_tl_message, raw_tl_user};
+
+#[path = "sender_tests.rs"]
+mod sender_tests;
+#[path = "session_sender_tests.rs"]
+mod session_sender_tests;
 
 const FIRST: RecordingStart = RecordingStart {
     epoch: 1,
@@ -15,26 +22,6 @@ const RESUMED: RecordingStart = RecordingStart {
 const CHAT: GroupRef = GroupRef::Chat(42);
 const SUPERGROUP: GroupRef = GroupRef::Supergroup(42);
 const GENERATION: &str = "test-generation";
-
-fn peer(group: GroupRef) -> tl::enums::Peer {
-    match group {
-        GroupRef::Chat(chat_id) => tl::types::PeerChat { chat_id }.into(),
-        GroupRef::Supergroup(channel_id) => tl::types::PeerChannel { channel_id }.into(),
-    }
-}
-
-fn message(group: GroupRef, id: i32, text: &str) -> tl::types::Message {
-    let tl::enums::Message::Message(mut raw) = raw_tl_message_grouped(id, 1_700_000_000, 42, 123)
-    else {
-        panic!("fixture expects an ordinary message");
-    };
-    raw.peer_id = peer(group);
-    raw.from_id = Some(tl::types::PeerUser { user_id: 5 }.into());
-    raw.message = text.into();
-    raw.grouped_id = None;
-    raw.post = false;
-    raw
-}
 
 fn reply(parent_peer: Option<tl::enums::Peer>) -> tl::enums::MessageReplyHeader {
     tl::types::MessageReplyHeader {
@@ -55,46 +42,6 @@ fn reply(parent_peer: Option<tl::enums::Peer>) -> tl::enums::MessageReplyHeader 
         quote_rich: None,
     }
     .into()
-}
-
-fn update(message: tl::types::Message, group: GroupRef, pts: i32, edit: bool) -> tl::enums::Update {
-    match (group, edit) {
-        (GroupRef::Chat(_), false) => tl::types::UpdateNewMessage {
-            message: message.into(),
-            pts,
-            pts_count: 1,
-        }
-        .into(),
-        (GroupRef::Chat(_), true) => tl::types::UpdateEditMessage {
-            message: message.into(),
-            pts,
-            pts_count: 1,
-        }
-        .into(),
-        (GroupRef::Supergroup(_), false) => tl::types::UpdateNewChannelMessage {
-            message: message.into(),
-            pts,
-            pts_count: 1,
-        }
-        .into(),
-        (GroupRef::Supergroup(_), true) => tl::types::UpdateEditChannelMessage {
-            message: message.into(),
-            pts,
-            pts_count: 1,
-        }
-        .into(),
-    }
-}
-
-fn frame(update: tl::enums::Update) -> (tl::enums::Update, UpdatePosition) {
-    (
-        update,
-        UpdatePosition {
-            date: 0,
-            seq: 0,
-            message_box: None,
-        },
-    )
 }
 
 async fn fixture() -> (tempfile::TempDir, Arc<GroupJournal>, Capture) {

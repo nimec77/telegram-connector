@@ -38,7 +38,7 @@ impl std::fmt::Display for GroupRef {
     }
 }
 
-/// The source of an added message.
+/// The original sender's identity category.
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthorKind {
@@ -59,7 +59,7 @@ pub struct Author {
     pub kind: AuthorKind,
     /// Decimal user ID, when known.
     pub user_id: Option<String>,
-    /// Name supplied by the update, when known.
+    /// Display name known at capture time.
     pub display_name: Option<String>,
     /// Telegram username, when known.
     pub username: Option<String>,
@@ -114,6 +114,9 @@ pub enum Change {
         message_id: String,
         /// Telegram edit time in UTC.
         edited_at: String,
+        /// Original sender captured with this edit. Older entries omit this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<Author>,
         /// Replacement text.
         text: String,
     },

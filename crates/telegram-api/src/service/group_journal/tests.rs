@@ -15,6 +15,7 @@ fn edit(source: &str, body: &str) -> PendingChange {
         change: Change::Edited {
             message_id: "104".into(),
             edited_at: "2026-11-21T10:04:01Z".into(),
+            author: None,
             text: body.into(),
         },
     }
@@ -408,6 +409,101 @@ async fn reader_page(
         panic!("expected reader page")
     };
     serde_json::to_value(page).unwrap()
+}
+
+fn saved_edit(id: i32, text: &str, author: Option<serde_json::Value>) -> PendingChange {
+    let mut value = serde_json::json!({
+        "type": "edited",
+        "message_id": id.to_string(),
+        "edited_at": "2026-11-21T10:04:01Z",
+        "text": text
+    });
+    if let Some(author) = author {
+        value["author"] = author;
+    }
+    PendingChange {
+        source: None,
+        change: serde_json::from_value(value).expect("saved edit"),
+    }
+}
+
+#[tokio::test]
+async fn reader_uses_captured_edit_author_and_retained_addition_for_legacy_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    journal.enable(GENERATION, BASIC).await.unwrap();
+    let unknown = serde_json::json!({
+        "kind": "unknown", "user_id": null, "display_name": null, "username": null
+    });
+    journal
+        .append(
+            GENERATION,
+            BASIC,
+            vec![
+                saved_edit(1, "legacy edit only", None),
+                added(2, "old addition"),
+                saved_edit(2, "legacy edit", None),
+                added(3, "previously attributed"),
+                saved_edit(3, "sender unavailable", Some(unknown.clone())),
+            ],
+        )
+        .await
+        .unwrap();
+    drop(journal);
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    let replay = serde_json::to_value(page(&journal, BASIC, None, 100).await).unwrap();
+    assert!(replay["entries"][0]["change"].get("author").is_none());
+    assert!(replay["entries"][2]["change"].get("author").is_none());
+    let retained = reader_page(&journal, None, 100).await;
+    assert!(retained["messages"][2]["author"].is_null());
+    assert_eq!(retained["messages"][1]["author"]["display_name"], "Alice");
+    assert_eq!(retained["messages"][0]["author"], unknown);
+    assert_eq!(replay["entries"][4]["change"]["author"], unknown);
+}
+
+#[tokio::test]
+async fn escaped_edit_authors_count_toward_replay_and_reader_page_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = open(root.path(), DEFAULT_RETENTION).await;
+    journal.enable(GENERATION, BASIC).await.unwrap();
+    let author = serde_json::json!({
+        "kind": "bot", "user_id": "9007199254740993",
+        "display_name": "\u{0001}".repeat(256), "username": null
+    });
+    // Two texts fit on one page until JSON escaping expands each author's name to 1536 bytes.
+    let text = "x".repeat(MAX_PAGE_BYTES / 2 - 1024);
+    journal
+        .append(
+            GENERATION,
+            BASIC,
+            vec![
+                saved_edit(1, &text, Some(author.clone())),
+                saved_edit(2, &text, Some(author.clone())),
+            ],
+        )
+        .await
+        .unwrap();
+    let first = page(&journal, BASIC, None, 100).await;
+    assert_eq!(first.entries.len(), 1);
+    assert!(first.has_more);
+    let second = page(&journal, BASIC, Some(&first.entries[0].cursor), 100).await;
+    assert!(!second.has_more);
+    for (page, id) in [(first, "1"), (second, "2")] {
+        assert!(serde_json::to_vec(&page).unwrap().len() <= MAX_PAGE_BYTES);
+        assert_eq!(page.entries.len(), 1);
+        let change = serde_json::to_value(&page.entries[0].change).unwrap();
+        assert_eq!(change["message_id"], id);
+        assert_eq!(change["author"], author);
+    }
+    let first = reader_page(&journal, None, 100).await;
+    let second = reader_page(&journal, Some(first["next_cursor"].as_str().unwrap()), 100).await;
+    assert!(second["next_cursor"].is_null());
+    for (page, id) in [(first, "2"), (second, "1")] {
+        assert!(serde_json::to_vec(&page).unwrap().len() <= MAX_PAGE_BYTES);
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(page["messages"][0]["message_id"], id);
+        assert_eq!(page["messages"][0]["author"], author);
+    }
 }
 
 #[tokio::test]

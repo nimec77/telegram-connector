@@ -1,18 +1,19 @@
 use super::*;
-use crate::contracts::groups::{Change, Page};
+use crate::contracts::groups::{Author, AuthorKind, Change, Page, ReplyKind};
 use crate::contracts::{GrantUpdate, ReadGrant};
 use crate::identity_http::{Fixture as Issuer, browser_config};
 use crate::service::accounts::Hosted;
+use crate::service::group_capture::fixture::{frame, message, update};
 use crate::service::group_journal::PendingChange;
 use crate::service::{AccountGeneration, build_router};
 use grammers_client::tl;
 use serde_json::{Value, json};
 use telegram_core::operations::{AccountLimits, AccountOperations};
 use telegram_core::rate_limiter::RateLimiter;
-use telegram_core::streams::test_support;
+use telegram_core::streams::{UpdateObserver, test_support};
 use telegram_core::telegram::client::metadata_fixture::MetadataFixture;
 use telegram_core::telegram::client::stalled_client;
-use telegram_core::test_helpers::raw_tl_channel;
+use telegram_core::test_helpers::{raw_tl_channel, raw_tl_user};
 
 #[tokio::test]
 async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
@@ -85,27 +86,7 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
     let limiter = seed_fixture(&hosted, &generation, &client).await;
 
     let journal = hosted.groups.journal().expect("group journal");
-    for (group, text) in [
-        ("chat:42", "basic edit"),
-        ("supergroup:42", "supergroup edit"),
-    ] {
-        journal.enable(generation.id(), group).await.expect("group");
-        journal
-            .append(
-                generation.id(),
-                group,
-                vec![PendingChange {
-                    source: Some("edit-104".into()),
-                    change: Change::Edited {
-                        message_id: "104".into(),
-                        edited_at: "2026-11-21T10:04:01Z".into(),
-                        text: text.into(),
-                    },
-                }],
-            )
-            .await
-            .expect("capture edit");
-    }
+    capture_edit_only_messages(&hosted, &generation, &client).await;
     let app = build_router(verifier, browser_config(), Some(Arc::clone(&hosted))).expect("routes");
     let (base, session) = issuer.sign_in_to(app).await;
     let http = reqwest::Client::builder()
@@ -217,9 +198,15 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         )
         .await
         .expect("grant browser access");
-    for (group, expected) in [
-        ("chat:42", "basic edit"),
-        ("supergroup:42", "supergroup edit"),
+    let id_only = json!({
+        "kind":"unknown", "user_id":"9007199254740993", "display_name":null, "username":null
+    });
+    let named = json!({
+        "kind":"user", "user_id":"9007199254740993", "display_name":"Mina Ortiz", "username":"mina"
+    });
+    for (group, expected, author) in [
+        ("chat:42", "Pickup in five minutes", &id_only),
+        ("supergroup:42", "supergroup edit", &named),
     ] {
         let response = browser_page(group).send().await.expect("browser messages");
         assert_eq!(response.status(), StatusCode::OK);
@@ -230,7 +217,13 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
             format!("{}:1", generation.id())
         );
         let page: Value = response.json().await.expect("recorded message page");
-        assert_eq!(page["messages"][0]["text"], expected);
+        assert_eq!(
+            page["messages"],
+            json!([{
+                "message_id":"104", "text":expected, "posted_at":null,
+                "edited_at":"2026-11-28T08:49:31Z", "author":author
+            }])
+        );
         assert!(page["recording_started_at"].is_string());
     }
     assert_eq!(
@@ -268,12 +261,19 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
     assert_eq!(response.status(), StatusCode::OK);
     let group: Page = response.json().await.expect("supergroup page");
     assert_ne!(group.stream_id, basic.stream_id);
-    assert!(
-        matches!(&basic.entries[0].change, Change::Edited { text, .. } if text == "basic edit")
-    );
-    assert!(
-        matches!(&group.entries[0].change, Change::Edited { text, .. } if text == "supergroup edit")
-    );
+    for (page, text, author) in [
+        (&basic, "Pickup in five minutes", &id_only),
+        (&group, "supergroup edit", &named),
+    ] {
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&page.entries[0].change).unwrap(),
+            json!({
+                "type":"edited", "message_id":"104", "edited_at":"2026-11-28T08:49:31Z",
+                "text":text, "author":author
+            })
+        );
+    }
     let returned: Value = request("chat:42", &format!("after={}", basic.base_cursor))
         .send()
         .await
@@ -308,17 +308,18 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
     let before = limiter.available_tokens();
     let pending = tokio::spawn(request("chat:42", &format!("after={cursor}&wait_ms=15000")).send());
     wait_for_membership(&limiter, before).await;
+    let legacy_edit = json!({
+        "type":"edited", "message_id":"104", "edited_at":"2026-11-28T08:50:01Z",
+        "text":"second basic edit"
+    });
     journal
         .append(
             generation.id(),
             "chat:42",
             vec![PendingChange {
                 source: Some("second-edit-104".into()),
-                change: Change::Edited {
-                    message_id: "104".into(),
-                    edited_at: "2026-11-21T10:04:01Z".into(),
-                    text: "second basic edit".into(),
-                },
+                change: serde_json::from_value(legacy_edit.clone())
+                    .expect("pre-attribution journal format"),
             }],
         )
         .await
@@ -330,7 +331,9 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         .expect("poll task")
         .expect("poll response");
     assert_eq!(response.status(), StatusCode::OK);
-    let published: Page = response.json().await.expect("committed page");
+    let published: Value = response.json().await.expect("committed page");
+    assert_eq!(published["entries"][0]["change"], legacy_edit);
+    let published: Page = serde_json::from_value(published).unwrap();
     assert_eq!(published.base_cursor, *cursor);
     assert_eq!(published.entries.len(), 1);
     assert_eq!(published.entries[0].seq, "2");
@@ -500,16 +503,37 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
             json!({"error":{"code":"unavailable_resource"}})
         );
     }
+    let original = PendingChange {
+        source: Some("added:101".into()),
+        change: Change::Added {
+            message_id: "101".into(),
+            posted_at: "2026-11-21T10:03:01Z".into(),
+            author: Author {
+                kind: AuthorKind::User,
+                user_id: Some("52".into()),
+                display_name: Some("Sam".into()),
+                username: None,
+            },
+            text: "Original text".into(),
+            reply_kind: ReplyKind::None,
+            reply_to_message_id: None,
+        },
+    };
     let edits = ["101", "102"].map(|id| PendingChange {
         source: Some(format!("edit-{id}")),
         change: Change::Edited {
             message_id: id.into(),
             edited_at: "2026-11-21T10:04:01Z".into(),
             text: format!("Text for {id}"),
+            author: None,
         },
     });
     journal
-        .append(replacement.id(), "chat:42", edits.into())
+        .append(
+            replacement.id(),
+            "chat:42",
+            std::iter::once(original).chain(edits).collect(),
+        )
         .await
         .unwrap();
     let first = browser_page_query("chat:42", "?limit=1")
@@ -518,10 +542,17 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         .unwrap();
     let first: Value = first.json().await.unwrap();
     assert_eq!(first["messages"][0]["text"], "Text for 102");
+    assert_eq!(first["messages"][0]["author"], Value::Null);
     let before = format!("?before={}", first["next_cursor"].as_str().unwrap());
     let second = browser_page_query("chat:42", &before).send().await.unwrap();
     let second: Value = second.json().await.unwrap();
     assert_eq!(second["messages"][0]["text"], "Text for 101");
+    assert_eq!(
+        second["messages"][0]["author"],
+        json!({
+            "kind":"user","user_id":"52","display_name":"Sam","username":null
+        })
+    );
     assert_eq!(
         put(replacement.id(), 2, json!([])).await.unwrap().status(),
         StatusCode::OK
@@ -541,6 +572,48 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
     );
 
     hosted.cancellation.cancel();
+}
+
+async fn capture_edit_only_messages(
+    hosted: &Hosted,
+    generation: &AccountGeneration,
+    client: &Arc<TelegramClient>,
+) {
+    let basic = GroupRef::Chat(42);
+    let supergroup = GroupRef::Supergroup(42);
+    let start = RecordingStart {
+        epoch: 1,
+        pts: 0,
+        started_at: None,
+    };
+    let capture = Capture::new(
+        Arc::clone(hosted.groups.journal().unwrap()),
+        generation.id().to_owned(),
+        [(basic, start), (supergroup, start)].into(),
+        [basic, supergroup].into(),
+        Arc::clone(&hosted.groups.changed),
+        hosted.groups.pending_gap(generation.id()).unwrap(),
+    )
+    .with_peer_cache(client);
+    capture.started().await.expect("start fixture capture");
+    let user_id = 9_007_199_254_740_993;
+    let profile = raw_tl_user(user_id, Some("Mina"), Some("Ortiz"), Some("mina")).into();
+    for (group, text, users) in [
+        (basic, "Pickup in five minutes", &[][..]),
+        (
+            supergroup,
+            "supergroup edit",
+            std::slice::from_ref(&profile),
+        ),
+    ] {
+        let mut raw = message(group, 104, text);
+        raw.from_id = Some(tl::types::PeerUser { user_id }.into());
+        raw.edit_date = Some(1_795_855_771);
+        capture
+            .observe(&[frame(update(raw, group, 1, true))], users, &[], false)
+            .await
+            .expect("capture Telegram edit");
+    }
 }
 
 async fn wait_for_membership(limiter: &RateLimiter, before: f64) {

@@ -411,12 +411,21 @@ function createAccountReader(api, account, recheckAccount, onSaving) {
       + (cursor ? '&before_id=' + encodeURIComponent(cursor) : '');
   }
 
+  function senderName(s, author) {
+    if (author?.display_name) return author.display_name;
+    if (author?.username) return '@' + author.username;
+    if (s.source === 'history') return s.peer.name;
+    if (author?.kind === 'chat') return 'Chat sender';
+    if (author?.user_id) return (author.kind === 'bot' ? 'Bot ' : 'User ') + author.user_id;
+    return 'Unknown sender';
+  }
+
   function showPosts(s) {
     const posts = [];
     for (const post of s.posts.values()) {
       const entry = node('article', '', 'post');
       const info = node('div', '', 'post-info');
-      const name = post.author?.display_name || (post.author?.username && '@' + post.author.username) || s.peer.name;
+      const name = senderName(s, post.author);
       const monogram = node('span', [...name][0].toUpperCase(), 'monogram');
       monogram.setAttribute('aria-hidden', 'true');
       info.append(node('strong', name));
