@@ -1,8 +1,9 @@
 //! Owner-managed group recording, independent of per-client replay grants.
 
 use super::accounts::{Hosted, require_owner};
+use super::group_journal::PeriodOrigin;
 use super::http_error::from_telegram;
-use super::storage::{AccountGeneration, RecordingSettings, RecordingStart};
+use super::storage::{AccountGeneration, RecordingSettings, RecordingStart, StorageError};
 use super::{ApiError, ServiceState};
 use crate::contracts::ErrorCode;
 use crate::contracts::groups::GroupRef;
@@ -169,9 +170,28 @@ async fn update(
         return Err(ApiError::new(ErrorCode::UnavailableResource));
     }
     let settings = RecordingSettings { revision, groups };
-    let persist = hosted
-        .store
-        .save_recordings(&generation, request.expected_revision, &settings);
+    let new_periods: Vec<_> = additions
+        .iter()
+        .map(|group| (group.to_string(), revision))
+        .collect();
+    let persist = async {
+        if !new_periods.is_empty() {
+            // Both validations and Telegram probes preceded the transition lock.
+            // A stale save must never replace a newer active period's marker.
+            if hosted.store.recordings(&generation).await?.revision != request.expected_revision {
+                return Err(StorageError::Conflict);
+            }
+            hosted
+                .groups
+                .journal()?
+                .start_periods(generation.id(), &new_periods, PeriodOrigin::Selection)
+                .await?;
+        }
+        hosted
+            .store
+            .save_recordings(&generation, request.expected_revision, &settings)
+            .await
+    };
     if let Some(capture) = hosted.groups.capture(generation.id())? {
         capture
             .replace_selection(

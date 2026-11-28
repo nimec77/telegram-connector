@@ -220,6 +220,9 @@ impl Hosted {
         if let Some(groups) = &config.eligible_groups {
             store.restrict_recordings(groups).await?;
         }
+        if let Some(journal) = &journal {
+            journal.restore_periods(&store).await?;
+        }
         let groups = GroupMonitoring::new(journal, eligible_groups);
         store
             .replace_eligible_channels(config.eligible_channels.as_ref())
@@ -260,6 +263,13 @@ impl Hosted {
             tokio::spawn(supervise_groups(Arc::downgrade(&hosted)));
         }
         Ok(hosted)
+    }
+
+    pub(super) fn recording_lease(
+        &self,
+        generation: &super::AccountGeneration,
+    ) -> Result<AccountLease<ActiveAccount>, ApiError> {
+        Ok(self.registry.lease_ready(generation)?)
     }
 
     pub(super) async fn lease(

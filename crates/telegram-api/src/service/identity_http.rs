@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use telegram_core::operations::CancellationToken;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use url::Url;
@@ -38,6 +39,7 @@ const SECOND_PUBLIC: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0c
 struct Host {
     base: String,
     task: JoinHandle<()>,
+    shutdown: CancellationToken,
 }
 
 impl Drop for Host {
@@ -51,9 +53,19 @@ fn serve(listener: TcpListener, app: Router) -> Host {
         "http://{}",
         listener.local_addr().expect("loopback address")
     );
-    let task =
-        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve test host") });
-    Host { base, task }
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone().cancelled_owned();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(stop)
+            .await
+            .expect("serve test host")
+    });
+    Host {
+        base,
+        task,
+        shutdown,
+    }
 }
 
 struct Issuer {
@@ -131,6 +143,19 @@ impl Fixture {
 
     pub(crate) fn read_verifier(&self) -> CredentialVerifier {
         self.verifier.clone()
+    }
+
+    pub(crate) fn direct_token(&self, audience: Audience, client: &str, scope: &str) -> String {
+        let audience = match audience {
+            Audience::Api => API,
+            Audience::Mcp => MCP,
+        };
+        token(1, "1", "at+jwt", &self.claims(audience, client, scope))
+    }
+
+    pub(crate) async fn stop_api(&mut self) {
+        self.api.shutdown.cancel();
+        (&mut self.api.task).await.expect("stopped fixture server");
     }
 
     pub(crate) async fn sign_in_to(&mut self, app: Router) -> (String, String) {

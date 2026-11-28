@@ -15,6 +15,9 @@ use telegram_core::telegram::client::metadata_fixture::MetadataFixture;
 use telegram_core::telegram::client::stalled_client;
 use telegram_core::test_helpers::{raw_tl_channel, raw_tl_user};
 
+#[path = "discovery_tests.rs"]
+mod discovery_tests;
+
 #[tokio::test]
 async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
     let mut issuer = Issuer::start().await;
@@ -57,23 +60,7 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
     let mut supergroup = raw_tl_channel(42, "Fixture supergroup", None);
     supergroup.broadcast = false;
     supergroup.megagroup = true;
-    let basic = tl::types::Chat {
-        creator: false,
-        left: false,
-        deactivated: false,
-        call_active: false,
-        call_not_empty: false,
-        noforwards: false,
-        id: 42,
-        title: "Fixture chat".into(),
-        photo: tl::types::ChatPhotoEmpty {}.into(),
-        participants_count: 2,
-        date: 1,
-        version: 1,
-        migrated_to: None,
-        admin_rights: None,
-        default_banned_rights: None,
-    };
+    let basic = basic_group(42);
     let restricted = tl::types::Chat {
         id: 44,
         ..basic.clone()
@@ -83,7 +70,7 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         ..MetadataFixture::default()
     });
     let client = Arc::new(client);
-    let limiter = seed_fixture(&hosted, &generation, &client).await;
+    let limiter = seed_fixture(&hosted, &generation, &client, None).await;
 
     let journal = hosted.groups.journal().expect("group journal");
     capture_edit_only_messages(&hosted, &generation, &client).await;
@@ -433,7 +420,7 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         )
         .await
         .expect("grant to replacement link");
-    seed_fixture(&hosted, &replacement, &client).await;
+    seed_fixture(&hosted, &replacement, &client, None).await;
     journal
         .enable(replacement.id(), "chat:42")
         .await
@@ -630,6 +617,7 @@ async fn seed_fixture(
     hosted: &Hosted,
     generation: &AccountGeneration,
     client: &Arc<TelegramClient>,
+    capture: Option<Arc<Capture>>,
 ) -> Arc<RateLimiter> {
     let mut account_limiter = None;
     hosted
@@ -648,10 +636,30 @@ async fn seed_fixture(
                 client: Arc::clone(client),
                 operations,
                 streams,
-                capture: None,
+                capture,
             }
         })
         .await
         .expect("fixture account");
     account_limiter.expect("fixture limiter")
+}
+
+fn basic_group(id: i64) -> tl::types::Chat {
+    tl::types::Chat {
+        creator: false,
+        left: false,
+        deactivated: false,
+        call_active: false,
+        call_not_empty: false,
+        noforwards: false,
+        id,
+        title: "Fixture chat".into(),
+        photo: tl::types::ChatPhotoEmpty {}.into(),
+        participants_count: 2,
+        date: 1,
+        version: 1,
+        migrated_to: None,
+        admin_rights: None,
+        default_banned_rights: None,
+    }
 }

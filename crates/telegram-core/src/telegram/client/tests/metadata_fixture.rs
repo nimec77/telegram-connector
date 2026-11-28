@@ -6,6 +6,9 @@ use grammers_client::client::DialogIter;
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::{InvocationError, tl};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Notify;
 
 /// Scripted Telegram observations supplied to a stalled account.
 #[derive(Default)]
@@ -16,6 +19,33 @@ pub struct MetadataFixture {
     pub last_message_date: Option<crate::UtcTimestamp>,
     pub transcription: Option<TranscriptionOutcome>,
     pub discovery: Option<tl::enums::contacts::Found>,
+    pub group_probe: Option<Arc<GroupProbeGate>>,
+}
+
+/// Pause one membership response while a concurrent owner mutation completes.
+#[derive(Default)]
+pub struct GroupProbeGate {
+    armed: AtomicBool,
+    pub entered: Notify,
+    pub release: Notify,
+}
+
+impl GroupProbeGate {
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+}
+
+impl MetadataFixture {
+    pub(super) async fn wait_for_group_probe(&self) {
+        if let Some(gate) = &self.group_probe
+            && gate.armed.swap(false, Ordering::AcqRel)
+        {
+            let release = gate.release.notified();
+            gate.entered.notify_one();
+            release.await;
+        }
+    }
 }
 
 impl TelegramClient {

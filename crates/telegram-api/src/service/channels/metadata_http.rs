@@ -64,6 +64,7 @@ fn fixture_rows() -> MetadataFixture {
             media_type: MediaType::Voice,
             duration_seconds: Some(8),
         }),
+        ..MetadataFixture::default()
     }
 }
 
