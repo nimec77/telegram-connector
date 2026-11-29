@@ -10,18 +10,20 @@ use super::{ApiError, ServiceState};
 use crate::contracts::ErrorCode;
 use crate::contracts::groups::GroupRef;
 use axum::Json;
-use axum::extract::State;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse as _, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use grammers_client::session::types::PeerId;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 use telegram_core::error::Error;
 use telegram_core::rate_limiter::{RateLimiter, RateLimiterTrait as _};
+use telegram_core::telegram::client::GroupMembership;
 use tokio::time::{Instant, sleep_until};
 
 #[derive(Serialize)]
@@ -29,6 +31,8 @@ struct Recording {
     group_ref: String,
     recording_period_id: String,
     replay_start: ReplayStart,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -36,21 +40,34 @@ struct Snapshot {
     groups: Vec<Recording>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Include {
+    Title,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Parameters {
+    include: Option<Include>,
+}
+
 pub(super) async fn list(
     State(state): State<Arc<ServiceState>>,
+    query: Result<Query<Parameters>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let access = ReadAccess::direct_read(&state, &headers).await?;
+    let Query(parameters) = query.map_err(|_| ApiError::new(ErrorCode::InvalidRequest))?;
     tokio::select! {
         biased;
         _ = sleep_until(access.credential_deadline()) => Err(ApiError::new(ErrorCode::Unauthenticated)),
         _ = sleep_until(access.opening_context().deadline()) => Err(ApiError::new(ErrorCode::Timeout)),
         _ = access.hosted.cancellation.cancelled() => Err(ApiError::new(ErrorCode::Unavailable)),
-        result = snapshot(&access) => result,
+        result = snapshot(&access, parameters.include) => result,
     }
 }
 
-async fn snapshot(access: &ReadAccess) -> Result<Response, ApiError> {
+async fn snapshot(access: &ReadAccess, include: Option<Include>) -> Result<Response, ApiError> {
     let hosted = &access.hosted;
     let mut grants = hosted.grant_changes.subscribe();
     let mut selections = hosted.groups.consent_changes.subscribe();
@@ -97,7 +114,7 @@ async fn snapshot(access: &ReadAccess) -> Result<Response, ApiError> {
             Some(capture) => Some(capture.membership_losses().await),
             None => None,
         };
-        let groups = readable_groups(access, &lease, &candidates).await?;
+        let groups = readable_groups(access, &lease, &candidates, include).await?;
         let _transition = current().await?;
         if let (Some(capture), Some(before)) = (capture, losses)
             && capture.membership_losses().await != before
@@ -118,6 +135,7 @@ async fn readable_groups(
     access: &ReadAccess,
     lease: &AccountLease<ActiveAccount>,
     candidates: &[(GroupRef, String, u64)],
+    include: Option<Include>,
 ) -> Result<Vec<Recording>, ApiError> {
     let binding = cursor_binding(access)?;
     let generation = access.generation.id();
@@ -130,9 +148,16 @@ async fn readable_groups(
             ProbeTokens::reserve(lease.limiter(), batch.len() as u32, index != 0, deadline).await?;
         for (group, name, epoch) in batch {
             tokens.unused -= 1;
-            if !member(lease, *group).await? {
+            let Some(title) = joined_title(lease, *group).await? else {
                 continue;
-            }
+            };
+            let title = title.trim();
+            let title = match include {
+                Some(Include::Title) if !title.is_empty() => {
+                    Some(title.chars().take(256).collect())
+                }
+                _ => None,
+            };
             let replay_start = journal
                 .replay_start(generation, &binding, name, *epoch)
                 .await
@@ -142,6 +167,7 @@ async fn readable_groups(
                 group_ref: name.clone(),
                 recording_period_id: URL_SAFE_NO_PAD.encode(Sha256::digest(period)),
                 replay_start,
+                title,
             });
         }
     }
@@ -158,16 +184,19 @@ fn stale_snapshot(error: ApiError) -> ApiError {
     }
 }
 
-async fn member(lease: &AccountLease<ActiveAccount>, group: GroupRef) -> Result<bool, ApiError> {
+async fn joined_title(
+    lease: &AccountLease<ActiveAccount>,
+    group: GroupRef,
+) -> Result<Option<String>, ApiError> {
     let peer = match group {
         GroupRef::Chat(id) => PeerId::chat(id),
         GroupRef::Supergroup(id) => PeerId::channel(id),
     }
     .ok_or(ApiError::new(ErrorCode::Unavailable))?;
-    lease
+    let observation = lease
         .client()
         .client
-        .group_membership(peer)
+        .group_membership_details(peer)
         .await
         .map_err(|error| {
             let error = from_telegram(error);
@@ -175,8 +204,12 @@ async fn member(lease: &AccountLease<ActiveAccount>, group: GroupRef) -> Result<
                 ErrorCode::RateLimited | ErrorCode::Timeout => error,
                 _ => ApiError::new(ErrorCode::Unavailable),
             }
-        })?
-        .ok_or(ApiError::new(ErrorCode::Unavailable))
+        })?;
+    match observation {
+        GroupMembership::Joined { title } => Ok(Some(title)),
+        GroupMembership::NotJoined => Ok(None),
+        GroupMembership::Inconclusive => Err(ApiError::new(ErrorCode::Unavailable)),
+    }
 }
 
 // Reserve the whole batch so retrying at Retry-After can make progress.

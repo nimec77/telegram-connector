@@ -883,6 +883,11 @@ paths:
         Discovery does not change recording selections or create events. An empty successful
         result means there are no eligible recordings, not that a membership check failed.
         A successful snapshot can become stale when authorization, selection or membership changes.
+      parameters:
+      - in: query
+        name: include
+        schema: {type: string, enum: [title]}
+        description: Request the current Telegram display title for each readable recording. The default response omits titles.
       responses:
         '200':
           description: Complete snapshot of readable recordings.
@@ -899,6 +904,8 @@ paths:
                     stream_id: 10000000-0000-4000-8000-000000000002
                     base_seq: '41'
                     base_cursor: opaque-journal-cursor
+        '400':
+          "$ref": "#/components/responses/Error"
         '401':
           "$ref": "#/components/responses/Unauthenticated"
         '403':
@@ -1865,6 +1872,11 @@ components:
       properties:
         group_ref:
           "$ref": "#/components/schemas/GroupRef"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Current Telegram display title when requested and available. Blank titles are omitted. Use group_ref for identity.
         recording_period_id:
           type: string
           description: Opaque identity of this recording period, stable across restarts and unrelated selection changes. Changes on deselection and reselection or replacement of the linked account.

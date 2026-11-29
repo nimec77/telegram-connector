@@ -248,6 +248,13 @@ granted to this client under `group_refs`, and that operator policy and current
 membership allow. Groups appear in lexical order by their typed reference.
 For example, `chat:42` and `supergroup:42` identify different groups.
 
+To show Telegram group names, request `GET /v1/groups/recordings?include=title`
+with the same bearer. Each readable group can include its current `title` from
+the membership check. The API trims surrounding whitespace, limits titles to
+256 Unicode characters and omits blank titles. Use `group_ref` as the display
+fallback and keep it as the identity when a group is renamed. The default
+request omits the `title` field.
+
 HTTP 200 with `{"groups":[]}` means the intersection is empty. This can happen
 when the owner saves new recording choices before updating the archive client's
 grant. Reconcile removals only after a successful poll. Keep the previous

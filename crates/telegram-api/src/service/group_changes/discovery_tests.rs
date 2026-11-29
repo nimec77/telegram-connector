@@ -49,6 +49,12 @@ impl Owner {
             .bearer_auth(token)
     }
 
+    fn discover_with_titles(&self, token: &str) -> reqwest::RequestBuilder {
+        self.http
+            .get(format!("{}/v1/groups/recordings?include=title", self.base))
+            .bearer_auth(token)
+    }
+
     async fn snapshot(&self, token: &str) -> Value {
         let response = self.discover(token).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -269,7 +275,7 @@ async fn pending_snapshot(
     gate: &GroupProbeGate,
 ) -> tokio::task::JoinHandle<Result<reqwest::Response, reqwest::Error>> {
     gate.arm();
-    let pending = tokio::spawn(owner.discover(token).send());
+    let pending = tokio::spawn(owner.discover_with_titles(token).send());
     tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
         .await
         .expect("discovery reached membership check");
@@ -290,6 +296,7 @@ async fn discovery_requires_a_direct_read_bearer() {
         owner.http.get(&url),
         owner.owner_headers(owner.http.get(&url)),
         owner.discover(&issuer.read_token("same-user", true)),
+        owner.discover_with_titles(&issuer.read_token("same-user", true)),
         owner.discover(&issuer.send_token("same-user", "read-client")),
         owner.discover(&issuer.direct_token(Audience::Mcp, "read-client", "telegram.read")),
         owner.discover(&issuer.direct_token(Audience::Api, "unknown-client", "telegram.read")),
@@ -304,6 +311,59 @@ async fn discovery_requires_a_direct_read_bearer() {
             response.status()
         );
     }
+    hosted.cancellation.cancel();
+}
+
+#[tokio::test]
+async fn discovery_includes_joined_group_titles_only_for_readable_recordings_on_request() {
+    let mut issuer = Issuer::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let hosted = open(root.path()).await;
+    let generation = link(&hosted, &issuer).await;
+    let mut basic = basic_group(41);
+    basic.title = "  Такси 🚕  ".into();
+    let mut blank = basic_group(42);
+    blank.title = " \t ".into();
+    let mut large = supergroup(41);
+    large.title = "🚕".repeat(260);
+    let observations = MetadataFixture {
+        dialogs: vec![
+            basic.into(),
+            blank.into(),
+            large.into(),
+            supergroup(42).into(),
+        ],
+        ..MetadataFixture::default()
+    };
+    let (_, _capture) = seed(&hosted, &generation, observations).await;
+    let owner = Owner::sign_in(&mut issuer, &hosted).await;
+    let token = issuer.read_token("same-user", false);
+    let allowed = ["chat:41", "chat:42", "supergroup:41"];
+    owner
+        .select(
+            &generation,
+            0,
+            &["chat:41", "chat:42", "supergroup:41", "supergroup:42"],
+        )
+        .await;
+    owner.grant(&generation, 0, "read-client", &allowed).await;
+
+    let legacy = owner.snapshot(&token).await;
+    assert_eq!(refs(&legacy), allowed);
+    assert!(
+        legacy["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row.get("title").is_none())
+    );
+    let response = owner.discover_with_titles(&token).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let with_titles: Value = response.json().await.unwrap();
+    let mut expected = legacy;
+    expected["groups"][0]["title"] = json!("Такси 🚕");
+    expected["groups"][2]["title"] = json!("🚕".repeat(256));
+    assert_eq!(with_titles, expected);
     hosted.cancellation.cancel();
 }
 
@@ -444,7 +504,9 @@ async fn discovery_rechecks_revocation_and_selection_before_publishing() {
         (0.9..=1.0).contains(&spent),
         "only the attempted check is charged: {spent}"
     );
-    assert!(!revoked.text().await.unwrap().contains(selected[0]));
+    let body = revoked.text().await.unwrap();
+    assert!(!body.contains(selected[0]));
+    assert!(!body.contains("Joined supergroup"));
     assert_eq!(owner.snapshot(&token).await, json!({"groups":[]}));
 
     owner.grant(&generation, 2, "read-client", &selected).await;

@@ -14,6 +14,26 @@ enum GroupKind {
     Supergroup,
 }
 
+/// Current membership and group metadata from the same Telegram observation.
+pub enum GroupMembership {
+    /// Telegram confirms membership and supplies the current group title, which can be blank.
+    Joined { title: String },
+    /// Telegram confirms the account cannot read this group.
+    NotJoined,
+    /// The response cannot establish current membership.
+    Inconclusive,
+}
+
+impl GroupMembership {
+    fn is_joined(&self) -> Option<bool> {
+        match self {
+            Self::Joined { .. } => Some(true),
+            Self::NotJoined => Some(false),
+            Self::Inconclusive => None,
+        }
+    }
+}
+
 impl TelegramClient {
     /// Check current membership for a Telegram basic group.
     ///
@@ -71,6 +91,15 @@ impl TelegramClient {
     /// # Errors
     /// Returns an invalid peer, session, upstream, or timeout error.
     pub async fn group_membership(&self, peer: PeerId) -> Result<Option<bool>, Error> {
+        Ok(self.group_membership_details(peer).await?.is_joined())
+    }
+
+    /// Inspect current membership and the joined group's title in a single membership probe.
+    /// The caller owns rate-limit policy.
+    ///
+    /// # Errors
+    /// Returns an invalid peer, session, upstream, or timeout error.
+    pub async fn group_membership_details(&self, peer: PeerId) -> Result<GroupMembership, Error> {
         let id = peer.bare_id().ok_or_else(invalid_group)?;
         let (kind, operation) = match peer.kind() {
             PeerKind::Chat => (GroupKind::Basic, "joined_basic_group"),
@@ -92,7 +121,7 @@ impl TelegramClient {
                 GroupKind::Supergroup => {
                     let Some(channel) = self.group_input_channel(peer).await? else {
                         // No usable target for the authoritative membership RPC.
-                        return Ok(None);
+                        return Ok(GroupMembership::Inconclusive);
                     };
                     self.client
                         .invoke(&tl::functions::channels::GetChannels { id: vec![channel] })
@@ -104,11 +133,13 @@ impl TelegramClient {
                 .as_ref()
                 .is_err_and(|e| e.is("CHANNEL_INVALID") || e.is("CHAT_ID_INVALID"))
             {
-                return Ok(None);
+                return Ok(GroupMembership::Inconclusive);
             }
-            Ok(group_rpc(result)?.map_or(Some(false), |chats| {
-                membership_evidence(chat_rows(&chats), id, kind)
-            }))
+            Ok(
+                group_rpc(result)?.map_or(GroupMembership::NotJoined, |chats| {
+                    membership_evidence(chat_rows(&chats), id, kind)
+                }),
+            )
         })
         .await
     }
@@ -124,7 +155,7 @@ impl TelegramClient {
             #[cfg(any(test, feature = "test-support"))]
             if let Some(fixture) = &self.metadata_fixture {
                 return Ok(
-                    (membership_evidence(&fixture.dialogs, id, GroupKind::Supergroup)
+                    (membership_evidence(&fixture.dialogs, id, GroupKind::Supergroup).is_joined()
                         == Some(true))
                     .then_some(100),
                 );
@@ -139,7 +170,9 @@ impl TelegramClient {
             let Some(tl::enums::messages::ChatFull::Full(result)) = group_rpc(result)? else {
                 return Ok(None);
             };
-            if membership_evidence(&result.chats, id, GroupKind::Supergroup) != Some(true) {
+            if membership_evidence(&result.chats, id, GroupKind::Supergroup).is_joined()
+                != Some(true)
+            {
                 return Ok(None);
             }
             match result.full_chat {
@@ -203,18 +236,20 @@ pub(super) fn joined_group(chat: &tl::enums::Chat) -> bool {
     }
 }
 
-fn membership_evidence(chats: &[tl::enums::Chat], id: i64, kind: GroupKind) -> Option<bool> {
+fn membership_evidence(chats: &[tl::enums::Chat], id: i64, kind: GroupKind) -> GroupMembership {
     use tl::enums::Chat;
 
     let mut observed = None;
     for chat in chats {
         let joined = match (kind, chat) {
             (GroupKind::Basic, Chat::Chat(raw)) if raw.id == id => joined_group(chat),
-            (GroupKind::Basic, Chat::Empty(raw)) if raw.id == id => return None,
+            (GroupKind::Basic, Chat::Empty(raw)) if raw.id == id => {
+                return GroupMembership::Inconclusive;
+            }
             (GroupKind::Basic, Chat::Forbidden(raw)) if raw.id == id => false,
             (GroupKind::Supergroup, Chat::Channel(raw)) if raw.id == id => {
                 if raw.min {
-                    return None;
+                    return GroupMembership::Inconclusive;
                 }
                 joined_group(chat)
             }
@@ -223,12 +258,21 @@ fn membership_evidence(chats: &[tl::enums::Chat], id: i64, kind: GroupKind) -> O
             (GroupKind::Supergroup, Chat::CommunityForbidden(raw)) if raw.id == id => false,
             _ => continue,
         };
-        if observed.is_some_and(|previous| previous != joined) {
-            return None;
+        if observed.is_some_and(|(previous, _)| previous != joined) {
+            return GroupMembership::Inconclusive;
         }
-        observed = Some(joined);
+        observed = Some((joined, chat));
     }
-    observed
+    match observed {
+        Some((true, Chat::Chat(raw))) => GroupMembership::Joined {
+            title: raw.title.clone(),
+        },
+        Some((true, Chat::Channel(raw))) => GroupMembership::Joined {
+            title: raw.title.clone(),
+        },
+        Some((false, _)) => GroupMembership::NotJoined,
+        _ => GroupMembership::Inconclusive,
+    }
 }
 
 fn group_rpc<T>(response: Result<T, InvocationError>) -> Result<Option<T>, Error> {
@@ -261,7 +305,7 @@ mod tests {
         let mut group = crate::test_helpers::raw_tl_channel(42, "Group", None);
         group.megagroup = true;
         group.broadcast = false;
-        let inspect = |rows: &[_]| membership_evidence(rows, 42, GroupKind::Supergroup);
+        let inspect = |rows: &[_]| membership_evidence(rows, 42, GroupKind::Supergroup).is_joined();
         assert_eq!(inspect(&[]), None);
         assert_eq!(inspect(&[group.clone().into()]), Some(true));
         group.min = true;

@@ -90,6 +90,7 @@ pub mod metadata_fixture;
 #[path = "client/tests/session_upgrade_tests.rs"]
 mod session_upgrade_tests;
 
+pub use ops_groups::GroupMembership;
 pub(crate) use resolve::username_to_resolve;
 
 /// Telegram client wrapping grammers-client
