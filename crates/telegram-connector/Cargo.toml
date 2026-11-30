@@ -101,7 +101,7 @@ tempfile.workspace = true
 proptest.workspace = true
 mockall.workspace = true
 # Validate real advertised 2020-12 output unions offline; no HTTP/file resolver defaults.
-jsonschema = { version = "0.61.2", default-features = false }
+jsonschema = { version = "0.63.2", default-features = false }
 
 [lints]
 workspace = true
