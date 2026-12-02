@@ -402,3 +402,83 @@ async fn media_cached_transfer_latency_measurement() {
         nanos[99]
     );
 }
+
+#[tokio::test]
+async fn original_photo_preserves_largest_still_bytes_and_raw_lease() {
+    let (client, _runner, _directory) = super::super::client_fixture::stalled_client().await;
+    let media = photo(vec![
+        cached_size("s", 100, 100, &[1]),
+        cached_size("x", 1200, 800, &[0, 254, 255]),
+    ]);
+    let result = original::download_attachment(
+        &client.client,
+        PeerId::chat_unchecked(42),
+        Some(media),
+        3,
+        MediaDeadline::try_new(2).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.bytes, [0, 254, 255]);
+    assert_eq!(result.mime_type, "image/jpeg");
+    assert_eq!(result.media_type, MediaType::Photo);
+    assert_eq!(result.channel_id.get(), 42);
+    assert_eq!(result.peer_namespace, PeerNamespace::Chat);
+    assert!(result.lease.is_some());
+    assert!(!format!("{result:?}").contains("[0, 254, 255]"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn original_document_checks_full_size_and_downloads_past_the_thumbnail() {
+    let (client, _runner, _directory) = super::super::client_fixture::stalled_client().await;
+    for (limit, oversize) in [(3, true), (123_456, false)] {
+        let result = original::download_attachment(
+            &client.client,
+            PeerId::channel_unchecked(5),
+            Some(video(
+                VideoKind::Video,
+                Some(vec![cached_size("m", 100, 100, &[1])]),
+            )),
+            limit,
+            MediaDeadline::try_new(1).unwrap(),
+        )
+        .await;
+        if oversize {
+            assert!(matches!(
+                result,
+                Err(Error::MediaTooLarge {
+                    size_bytes: 123_456,
+                    max_bytes: 3
+                })
+            ));
+        } else {
+            assert!(
+                matches!(result, Err(Error::Timeout { secs: 1, .. })),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn originals_require_a_downloadable_attachment() {
+    let (client, _runner, _directory) = super::super::client_fixture::stalled_client().await;
+    let mut empty = video(VideoKind::Video, None);
+    if let UpstreamMedia::Document(ref mut doc) = empty {
+        doc.raw.document = None;
+    }
+    for media in [None, Some(empty), Some(photo(vec![]))] {
+        let result = original::download_attachment(
+            &client.client,
+            PeerId::channel_unchecked(5),
+            media,
+            4,
+            MediaDeadline::try_new(1).unwrap(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(Error::NoDownloadableMedia)),
+            "{result:?}"
+        );
+    }
+}

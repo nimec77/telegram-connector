@@ -27,7 +27,7 @@ impl From<AuthError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match self.0 {
-            ErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidRequest | ErrorCode::NoDownloadableMedia => StatusCode::BAD_REQUEST,
             ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
             ErrorCode::Forbidden => StatusCode::FORBIDDEN,
             ErrorCode::UnavailableResource => StatusCode::NOT_FOUND,
@@ -115,6 +115,7 @@ pub(super) fn from_telegram(error: telegram_core::error::Error) -> ApiError {
         Error::PremiumRequired => ErrorCode::PremiumRequired,
         Error::NotTranscribable { .. } => ErrorCode::NotTranscribable,
         Error::VoiceTooLong => ErrorCode::VoiceTooLong,
+        Error::NoDownloadableMedia => ErrorCode::NoDownloadableMedia,
         Error::MediaTooLarge { .. } | Error::ArtifactTooLarge => ErrorCode::PayloadTooLarge,
         _ => ErrorCode::Unavailable,
     })

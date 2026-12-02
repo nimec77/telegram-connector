@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Download original video, audio, voice, sticker and document attachments with
+  `download_message_file`. Local clients can read a private resource or export
+  a file. Hosted clients can read a caller-bound resource or fetch the bytes from
+  the HTTP API. [Download examples](docs/media-artifacts.md#download-an-original-file)
+
 ## [0.32.0] - 2026-11-28
 
 ### Added

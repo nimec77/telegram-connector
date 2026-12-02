@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 pub mod groups;
 
+/// Maximum original attachment size accepted by hosted file handles and MCP resource reads.
+pub const MAX_ORIGINAL_FILE_BYTES: usize = 6 * 1024 * 1024;
+
 /// Stable service error category.
 #[cfg_attr(feature = "schemas", derive(schemars::JsonSchema), schemars(inline))]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -29,6 +32,8 @@ pub enum ErrorCode {
     PremiumRequired,
     /// The selected message is not a supported transcription input.
     NotTranscribable,
+    /// The selected message has no downloadable attachment.
+    NoDownloadableMedia,
     /// The selected audio exceeds Telegram's transcription limit.
     VoiceTooLong,
     /// Operation exceeded its deadline.

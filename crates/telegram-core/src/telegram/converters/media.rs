@@ -380,28 +380,29 @@ pub fn select_size_candidate(
 /// `Stripped` and `Path` variants are tiny inline previews / vector outlines,
 /// not photo content; `Empty` is unavailable. All three are skipped.
 pub fn size_candidates(thumbs: &[PhotoSize]) -> Vec<SizeCandidate> {
-    thumbs
-        .iter()
-        .filter_map(|thumb| match thumb {
-            PhotoSize::Size(s) => Some(SizeCandidate {
-                width: s.width.max(0) as u32,
-                height: s.height.max(0) as u32,
-                size_bytes: s.size.max(0) as u64,
-                photo_type: thumb.photo_type(),
-            }),
-            PhotoSize::Cached(s) => Some(SizeCandidate {
-                width: s.width.max(0) as u32,
-                height: s.height.max(0) as u32,
-                size_bytes: s.bytes.len() as u64,
-                photo_type: thumb.photo_type(),
-            }),
-            PhotoSize::Progressive(s) => Some(SizeCandidate {
-                width: s.width.max(0) as u32,
-                height: s.height.max(0) as u32,
-                size_bytes: thumb.size() as u64,
-                photo_type: thumb.photo_type(),
-            }),
-            PhotoSize::Empty(_) | PhotoSize::Stripped(_) | PhotoSize::Path(_) => None,
-        })
-        .collect()
+    thumbs.iter().filter_map(size_candidate).collect()
+}
+
+pub(crate) fn size_candidate(thumb: &PhotoSize) -> Option<SizeCandidate> {
+    match thumb {
+        PhotoSize::Size(s) => Some(SizeCandidate {
+            width: s.width.max(0) as u32,
+            height: s.height.max(0) as u32,
+            size_bytes: s.size.max(0) as u64,
+            photo_type: thumb.photo_type(),
+        }),
+        PhotoSize::Cached(s) => Some(SizeCandidate {
+            width: s.width.max(0) as u32,
+            height: s.height.max(0) as u32,
+            size_bytes: s.bytes.len() as u64,
+            photo_type: thumb.photo_type(),
+        }),
+        PhotoSize::Progressive(s) => Some(SizeCandidate {
+            width: s.width.max(0) as u32,
+            height: s.height.max(0) as u32,
+            size_bytes: thumb.size() as u64,
+            photo_type: thumb.photo_type(),
+        }),
+        PhotoSize::Empty(_) | PhotoSize::Stripped(_) | PhotoSize::Path(_) => None,
+    }
 }

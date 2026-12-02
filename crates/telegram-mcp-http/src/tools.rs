@@ -1,7 +1,7 @@
 //! Stateless MCP dispatch backed by current origin-client grants.
 
 use crate::catalog::{TOOLS, handle, is_preview, scope, tool};
-use crate::delegation::{Caller, Failure, Gateway};
+use crate::delegation::{Caller, Failure, Gateway, MediaResource};
 use axum::http::request::Parts;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use telegram_api::contracts::Scope;
 
 const PROTOCOLS: &[ProtocolVersion] = &[ProtocolVersion::V_2026_07_28];
-const RESOURCE_PREFIX: &str = "telegram-media://preview/";
+const PREVIEW_PREFIX: &str = "telegram-media://preview/";
+const FILE_PREFIX: &str = "telegram-media://file/";
 
 fn caller(context: &RequestContext<RoleServer>) -> Result<&Caller, ErrorData> {
     context
@@ -57,7 +58,7 @@ fn render(name: &str, mut data: Value) -> Result<CallToolResult, Failure> {
                 if !handle(id) {
                     return Err(Failure::UNAVAILABLE);
                 }
-                let uri = format!("{RESOURCE_PREFIX}{id}");
+                let uri = format!("{PREVIEW_PREFIX}{id}");
                 links.push(ContentBlock::resource_link(
                     Resource::new(uri.clone(), "Telegram message preview")
                         .with_mime_type("image/jpeg"),
@@ -65,6 +66,17 @@ fn render(name: &str, mut data: Value) -> Result<CallToolResult, Failure> {
                 item["resource_uri"] = json!(uri);
             }
         }
+    } else if name == "download_message_file" {
+        let id = data["handle"]
+            .as_str()
+            .filter(|id| handle(id))
+            .ok_or(Failure::UNAVAILABLE)?;
+        let mime_type = data["mime_type"].as_str().ok_or(Failure::UNAVAILABLE)?;
+        let uri = format!("{FILE_PREFIX}{id}");
+        links.push(ContentBlock::resource_link(
+            Resource::new(uri.clone(), "Telegram attachment").with_mime_type(mime_type.to_owned()),
+        ));
+        data["resource_uri"] = json!(uri);
     }
     let mut result =
         CallToolResult::structured(json!({"schema_version":"1","data":data,"error":null}));
@@ -197,26 +209,33 @@ impl ServerHandler for Gateway {
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let auth = caller(&context)?;
-        let unavailable = || ErrorData::resource_not_found("Preview unavailable", None);
-        let id = request
-            .uri
-            .strip_prefix(RESOURCE_PREFIX)
-            .filter(|id| handle(id))
-            .ok_or_else(unavailable)?;
+        let unavailable = || ErrorData::resource_not_found("Media unavailable", None);
+        let (kind, id) = [
+            (MediaResource::Preview, PREVIEW_PREFIX),
+            (MediaResource::File, FILE_PREFIX),
+        ]
+        .into_iter()
+        .find_map(|(kind, prefix)| request.uri.strip_prefix(prefix).map(|id| (kind, id)))
+        .filter(|(_, id)| handle(id))
+        .ok_or_else(unavailable)?;
         let fetch = async {
             let delegated = self.delegate(auth, &[Scope::Read]).await?;
             let available = self.capabilities(auth, &delegated).await?;
-            if !available.iter().any(|name| is_preview(name)) {
+            let authorized = available.iter().any(|name| match kind {
+                MediaResource::Preview => is_preview(name),
+                MediaResource::File => name == "download_message_file",
+            });
+            if !authorized {
                 return Err(Failure::DENIED);
             }
-            self.preview(id, auth, &delegated).await
+            self.media_resource(kind, id, auth, &delegated).await
         };
-        let bytes = tokio::select! {
+        let (mime_type, bytes) = tokio::select! {
             _=context.ct.cancelled()=>return Err(unavailable()),
             result=tokio::time::timeout_at(auth.deadline,fetch)=>result.ok().and_then(Result::ok).ok_or_else(unavailable)?,
         };
-        let resource = ResourceContents::blob(STANDARD.encode(bytes), request.uri)
-            .with_mime_type("image/jpeg");
+        let resource =
+            ResourceContents::blob(STANDARD.encode(bytes), request.uri).with_mime_type(mime_type);
         Ok(ReadResourceResult::new(vec![resource])
             .with_cache_scope(CacheScope::Private)
             .with_ttl_ms(0)

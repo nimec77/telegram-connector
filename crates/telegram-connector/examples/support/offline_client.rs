@@ -10,7 +10,7 @@ use telegram_connector::telegram::types::sending::{
 use telegram_connector::telegram::types::{
     AccountStatus, Channel, ChannelId, ChannelIdentity, ChannelPage, ChannelResolution,
     ChannelStats, HistoryParams, MediaBatch, MediaDownload, MediaFetchError, MediaFetchOutcome,
-    MediaType, Message, MessageBatch, PeerNamespace, SearchParams, SearchResult,
+    MediaType, Message, MessageBatch, OriginalMediaFile, PeerNamespace, SearchParams, SearchResult,
     TranscriptionOutcome,
 };
 use telegram_connector::{Error, TelegramClientTrait};
@@ -194,6 +194,32 @@ impl TelegramClientTrait for OfflineClient {
     }
     async fn resolve_channel_identity(&self, _channel_ref: &str) -> Result<ChannelIdentity, Error> {
         unavailable()
+    }
+    async fn download_message_file(
+        &self,
+        channel_ref: &str,
+        message_id: i32,
+        max_bytes: u64,
+    ) -> Result<OriginalMediaFile, Error> {
+        if !self.media || channel_ref != "100" || message_id != 7 {
+            return unavailable();
+        }
+        let bytes = b"\x00\x00\x00\x18ftypmp42\x00\xff";
+        if bytes.len() as u64 > max_bytes {
+            return Err(Error::MediaTooLarge {
+                size_bytes: bytes.len() as u64,
+                max_bytes,
+            });
+        }
+        Ok(OriginalMediaFile {
+            channel_id: ChannelId::new(100)?,
+            peer_namespace: PeerNamespace::Channel,
+            media_type: MediaType::Video,
+            mime_type: "video/mp4".into(),
+            file_name: Some("clip.mp4".into()),
+            bytes: bytes.to_vec(),
+            lease: None,
+        })
     }
     async fn download_message_media(
         &self,

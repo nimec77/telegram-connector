@@ -84,6 +84,14 @@ numeric and username references. Hosted reads use the verified joined
 channel identity and hosted sends supply a final dispatch gate. Transport
 adapters handle response framing, image delivery and private upload staging.
 
+`AccountOperations::download_file_by_reference` and `download_joined_file`
+return `telegram::types::OriginalMediaFile`. Keep its raw-memory lease with the
+bytes while writing or processing them. Existing client implementations inherit
+a default failure for the new `TelegramClientTrait::download_message_file` and
+`JoinedMediaSource::joined_file` methods until they implement original downloads.
+Exhaustive matches on the core `Error`, stdio `mcp::tools::types::contract::ErrorCode`,
+and hosted `contracts::ErrorCode` must handle `NoDownloadableMedia`.
+
 Open a streaming client with `TelegramClient::new_with_streams`, then construct
 `AccountStreams` using the account's same client and limiter. Share a
 `StreamBudget` across account readers to cap queued and in-flight encoded bytes.

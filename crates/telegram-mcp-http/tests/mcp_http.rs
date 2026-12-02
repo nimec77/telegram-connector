@@ -270,7 +270,10 @@ async fn api(
             return Json(json!({"tools":["search_messages","send_message"]})).into_response();
         }
         if identity.client_id() == "complete" {
-            return Json(json!({"tools":["get_subscribed_channels","get_channel_info","resolve_channels","get_channel_stats","generate_message_link","transcribe_voice_message","get_message_media","get_messages_media_batch","search_public_channels"]})).into_response();
+            if api.restricted.load(Ordering::SeqCst) != 0 {
+                return Json(json!({"tools":["get_message_media"]})).into_response();
+            }
+            return Json(json!({"tools":["get_subscribed_channels","get_channel_info","resolve_channels","get_channel_stats","generate_message_link","transcribe_voice_message","get_message_media","get_messages_media_batch","download_message_file","search_public_channels"]})).into_response();
         }
         if identity.client_id() == "writer" {
             let tools = if api.restricted.load(Ordering::SeqCst) == 0 {
@@ -293,6 +296,12 @@ async fn api(
         "/v1/messages/send" if args["text"]=="lost" => StatusCode::BAD_GATEWAY.into_response(),
         "/v1/messages/send" | "/v1/messages/send-media" => Json(json!({"delivery_state":"sent","message_id":5,"recipient":args["recipient"]})).into_response(),
         "/v1/media/previews"=>Json(json!({"items":[{"message_id":3,"handle":"one_preview-9"}]})).into_response(),
+        "/v1/media/files" if args == json!({"channel_id":"42","message_id":3}) =>
+            Json(json!({"handle":"one_file-9","channel_id":"42","message_id":3,"mime_type":"audio/ogg","media_type":"voice","file_name":null,"size_bytes":6})).into_response(),
+        "/v1/media/files/one_file-9" =>
+            ([(header::CONTENT_TYPE,"audio/ogg")], b"OggS\x00\xff".as_slice()).into_response(),
+        "/v1/media/files/too_large" =>
+            ([(header::CONTENT_TYPE,"video/mp4")], vec![0; 6 * 1024 * 1024 + 1]).into_response(),
         "/v1/media/one_preview-9"=> {
             let mut bytes=vec![0;1_179_648];
             bytes[..3].copy_from_slice(&[0xff,0xd8,0xff]);
@@ -764,6 +773,52 @@ async fn gateway_enforces_budgets_and_preserves_safe_rate_limit_errors() {
         .status();
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(f.api.reads.load(Ordering::SeqCst), calls);
+}
+
+#[tokio::test]
+async fn original_file_link_reads_exact_audio_with_current_grant() {
+    let f = Fixture::start().await;
+    let owner = f.login("complete").await;
+    let call = f
+        .call(
+            &owner,
+            "download_message_file",
+            json!({"channel_id":"42","message_id":3}),
+        )
+        .await;
+    let result = &call["result"];
+    let uri = "telegram-media://file/one_file-9";
+    assert_eq!(
+        result["structuredContent"]["data"]["resource_uri"], uri,
+        "{call}"
+    );
+    assert_eq!(result["content"][1]["uri"], uri);
+    assert_eq!(result["content"][1]["mimeType"], "audio/ogg");
+    let read = |token: &str| {
+        f.rpc(token, "resources/read", json!({"uri":uri}))
+            .header("Mcp-Name", uri)
+            .send()
+    };
+    let reply: Value = read(&owner).await.unwrap().json().await.unwrap();
+    let blob = &reply["result"]["contents"][0];
+    assert_eq!(blob["mimeType"], "audio/ogg");
+    assert_eq!(blob["blob"], "T2dnUwD/");
+    let oversized = "telegram-media://file/too_large";
+    let reply: Value = f
+        .rpc(&owner, "resources/read", json!({"uri":oversized}))
+        .header("Mcp-Name", oversized)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(reply.get("error").is_some());
+    f.api.restricted.store(1, Ordering::SeqCst);
+    let requests = f.api.reads.load(Ordering::SeqCst);
+    let reply: Value = read(&owner).await.unwrap().json().await.unwrap();
+    assert!(reply.get("error").is_some());
+    assert_eq!(f.api.reads.load(Ordering::SeqCst), requests);
 }
 
 #[tokio::test]

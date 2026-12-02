@@ -313,7 +313,7 @@ impl<T: TelegramClientTrait + 'static, R: RateLimiterTrait + 'static> McpServer<
         Ok(output)
     }
 
-    fn media_context(&self) -> Result<(MediaDeadline, OperationContext), Error> {
+    pub(super) fn media_context(&self) -> Result<(MediaDeadline, OperationContext), Error> {
         let deadline = MediaDeadline::try_new(self.download_timeout_seconds)?;
         Ok((
             deadline,
@@ -533,8 +533,8 @@ async fn process_download(
                         kind: ArtifactKind::ProcessedJpeg,
                         mime_type: "image/jpeg".into(),
                         size_bytes: stored.size_bytes,
-                        width: stored.width,
-                        height: stored.height,
+                        width: processed.width,
+                        height: processed.height,
                         expires_at: stored.expires_at,
                         resource_uri: delivery.resource().then(|| stored.uri.clone()),
                         resource_content_index: None,

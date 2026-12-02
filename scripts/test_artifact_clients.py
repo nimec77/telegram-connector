@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent NDJSON checks for opt-in processed JPEG artifacts; no credentials."""
+"""Independent NDJSON checks for preview artifacts and original attachment downloads."""
 import base64
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -68,7 +68,7 @@ def error(reply, discriminator, numeric):
 def check_modes(binary, modern):
     with fixture(binary, modern) as (proc, root):
         tools = send(proc, 1, "tools/list", {}, modern)["result"]["tools"]
-        assert len(tools) == 16
+        assert "download_message_file" in {tool["name"] for tool in tools}
         for method, key in (("resources/list", "resources"),
                             ("resources/templates/list", "resourceTemplates")):
             reply = send(proc, 2, method, {}, modern)
@@ -135,6 +135,39 @@ def check_modes(binary, modern):
     print(f"artifact modes/bytes/indices/errors/cache hints/EOF cleanup: {'modern' if modern else 'legacy'} PASS")
 
 
+def check_original(binary, modern):
+    with fixture(binary, modern) as (proc, root):
+        reply = send(proc, 1, "tools/call", {
+            "name": "download_message_file",
+            "arguments": {"channel_id": "100", "message_id": 7, "delivery": "resource_and_file",
+                          "recovery_key": "original-video"},
+        }, modern)
+        assert "result" in reply, reply
+        data = body(reply, True)
+        original = b"\x00\x00\x00\x18ftypmp42\x00\xff"
+        assert data["media_type"] == "video" and data["mime_type"] == "video/mp4"
+        assert data["file_name"] == "clip.mp4" and data["size_bytes"] == len(original)
+        link = reply["result"]["content"][data["resource_content_index"]]
+        assert link["type"] == "resource_link" and link["uri"] == data["resource_uri"]
+        assert link["mimeType"] == "video/mp4"
+        result = send(proc, 2, "resources/read", {"uri": link["uri"]}, modern)["result"]
+        resource = result["contents"][0]
+        assert resource["mimeType"] == "video/mp4"
+        assert base64.b64decode(resource["blob"], validate=True) == original
+        exported = Path(data["file_path"])
+        assert exported.parent == root and exported.read_bytes() == original
+        assert exported.stat().st_mode & 0o777 == 0o600
+        recovered = send(proc, 3, "tools/call", {
+            "name": "get_last_responses",
+            "arguments": {"recovery_keys": ["original-video"], "include_binary": True},
+        }, modern)
+        entry = body(recovered, True)["responses"][0]
+        assert entry["recovery_key"] == "original-video"
+        assert entry["response"].get("omitted")
+        assert data["resource_uri"] not in str(entry) and str(exported) not in str(entry)
+    print(f"original video resource, file bytes and cleanup: {'modern' if modern else 'legacy'} PASS")
+
+
 def check_expiry_storage(binary, modern):
     with fixture(binary, modern, ttl=1) as (proc, _):
         item = body(call(proc, modern, "resource_and_file"), True)["items"][0]
@@ -156,6 +189,8 @@ def check_expiry_storage(binary, modern):
 def check_unavailable(binary, modern):
     for canonical, enabled in ((True, False), (False, True)):
         with fixture(binary, modern, canonical=canonical, enabled=enabled) as (proc, root):
+            tools = send(proc, 1, "tools/list", {}, modern)["result"]["tools"]
+            assert "download_message_file" not in {tool["name"] for tool in tools}
             reply = call(proc, modern, "resource")
             assert reply["result"]["isError"] is True, reply
             if canonical:
@@ -166,6 +201,7 @@ def check_unavailable(binary, modern):
 
 if __name__ == "__main__":
     for modern_protocol in (True, False):
+        check_original(sys.argv[1], modern_protocol)
         check_modes(sys.argv[1], modern_protocol)
         check_expiry_storage(sys.argv[1], modern_protocol)
         check_unavailable(sys.argv[1], modern_protocol)

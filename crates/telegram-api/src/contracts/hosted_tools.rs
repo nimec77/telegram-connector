@@ -151,3 +151,26 @@ pub struct Previews {
     pub message_ids: Vec<u32>,
     pub max_dimension: Option<u32>,
 }
+
+/// Retrieve an original attachment from one message in a granted channel.
+#[cfg_attr(feature = "schemas", derive(schemars::JsonSchema), schemars(inline))]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadFile {
+    pub channel_id: String,
+    #[cfg_attr(feature = "schemas", schemars(range(min = 1, max = 2147483647)))]
+    pub message_id: u32,
+}
+
+/// Metadata for an original attachment retained under a caller-bound handle.
+/// The service supplies its native media enum, which serializes as a wire string.
+#[derive(Deserialize, Serialize)]
+pub struct OriginalFile<T = String> {
+    pub channel_id: String,
+    pub message_id: u32,
+    pub handle: String,
+    pub mime_type: String,
+    pub media_type: T,
+    pub file_name: Option<String>,
+    pub size_bytes: usize,
+}

@@ -19,6 +19,23 @@ impl JoinedMediaSource for Images {
         Ok(())
     }
 
+    async fn joined_file(
+        &self,
+        channel_id: ChannelId,
+        _: i32,
+        _: u64,
+    ) -> Result<crate::telegram::types::OriginalMediaFile, Error> {
+        Ok(crate::telegram::types::OriginalMediaFile {
+            channel_id,
+            peer_namespace: PeerNamespace::Chat,
+            bytes: vec![1, 2],
+            media_type: MediaType::Document,
+            mime_type: "application/octet-stream".into(),
+            file_name: None,
+            lease: None,
+        })
+    }
+
     async fn joined_media(
         &self,
         channel_id: ChannelId,
@@ -109,4 +126,35 @@ async fn shaped_and_delivered_previews_spend_only_their_distinct_item_charge() {
         27.0,
         "processing and delivery failures refunded once"
     );
+}
+
+#[tokio::test]
+async fn original_joined_file_validates_before_charging_and_refuses_wrong_peer() {
+    let limiter = Arc::new(RateLimiter::new(&RateLimitConfig {
+        max_tokens: 30,
+        refill_rate: 0.0,
+        ..RateLimitConfig::default()
+    }));
+    let account = AccountOperations {
+        client: Arc::new(Images),
+        limiter: limiter.clone(),
+        limits: AccountLimits::default(),
+    };
+    let channel = ChannelId::new(42).unwrap();
+    let context = OperationContext::new(
+        Instant::now() + Duration::from_secs(5),
+        CancellationToken::new(),
+    );
+    for (id, limit) in [(0, 1), (1, 0)] {
+        let result = account
+            .download_joined_file(channel, id, limit, 3, &context)
+            .await;
+        assert!(matches!(result, Err(Error::InvalidInput(_))));
+        assert_eq!(limiter.available_tokens(), 30.0);
+    }
+    let result = account
+        .download_joined_file(channel, 1, 5, 3, &context)
+        .await;
+    assert!(matches!(result, Err(Error::UnsupportedPeer)));
+    assert_eq!(limiter.available_tokens(), 27.0);
 }

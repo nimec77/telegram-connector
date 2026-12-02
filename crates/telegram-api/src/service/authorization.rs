@@ -310,6 +310,7 @@ pub(super) async fn capabilities(
                 "transcribe_voice_message",
                 "get_message_media",
                 "get_messages_media_batch",
+                "download_message_file",
             ]);
             if access.can_discover() {
                 tools.push("search_public_channels");

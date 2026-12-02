@@ -80,6 +80,7 @@ pub enum ErrorCode {
     TelegramError,
     DownloadFailed,
     NoVisualMedia,
+    NoDownloadableMedia,
     MediaTooLarge,
     PayloadCapReached,
     PremiumRequired,
@@ -233,6 +234,12 @@ impl From<Error> for ToolError {
             Error::DownloadFailed(_) => (
                 ErrorCode::DownloadFailed,
                 "Media transfer or processing failed",
+                false,
+                None,
+            ),
+            Error::NoDownloadableMedia => (
+                ErrorCode::NoDownloadableMedia,
+                "Message has no downloadable attachment",
                 false,
                 None,
             ),

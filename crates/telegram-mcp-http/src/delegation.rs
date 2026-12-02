@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use telegram_api::contracts::{ErrorCode, ErrorResponse, Scope};
+use telegram_api::contracts::{ErrorCode, ErrorResponse, MAX_ORIGINAL_FILE_BYTES, Scope};
 use telegram_api::identity::{Audience, CredentialKind, CredentialVerifier, VerifiedIdentity};
 use tokio::time::Instant;
 use url::Url;
@@ -17,6 +17,12 @@ const ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
 const API_BODY_BYTES: usize = 512 * 1024;
 // The API caps each processed JPEG at 1,152 KiB before base64 framing.
 const PREVIEW_BYTES: usize = 1152 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaResource {
+    Preview,
+    File,
+}
 
 #[derive(Clone)]
 pub(crate) struct Gateway {
@@ -85,6 +91,10 @@ impl Failure {
             ErrorCode::NotTranscribable => {
                 Self::new("not_transcribable", "The message has no supported audio")
             }
+            ErrorCode::NoDownloadableMedia => Self::new(
+                "no_downloadable_media",
+                "The message has no downloadable attachment",
+            ),
             ErrorCode::VoiceTooLong => Self::new(
                 "voice_too_long",
                 "The audio exceeds Telegram's transcription limit",
@@ -220,6 +230,7 @@ impl Gateway {
         caller: &Caller,
         delegation: &Delegation,
     ) -> Result<Value, Failure> {
+        use telegram_api::contracts::hosted_tools::OriginalFile;
         use telegram_api::contracts::{BatchResponse, HistoryResponse, SearchResponse};
         let response = self.send(request, caller, delegation).await?;
         let data = match name {
@@ -231,6 +242,9 @@ impl Gateway {
             }
             "get_messages_batch" => {
                 serde_json::to_value(bounded::<BatchResponse>(response, API_BODY_BYTES).await?)
+            }
+            "download_message_file" => {
+                serde_json::to_value(bounded::<OriginalFile>(response, API_BODY_BYTES).await?)
             }
             _ => Ok(bounded::<Value>(response, API_BODY_BYTES).await?),
         }
@@ -265,32 +279,38 @@ impl Gateway {
         Ok(data)
     }
 
-    pub async fn preview(
+    pub async fn media_resource(
         &self,
+        kind: MediaResource,
         handle: &str,
         caller: &Caller,
         delegation: &Delegation,
-    ) -> Result<Vec<u8>, Failure> {
+    ) -> Result<(String, Vec<u8>), Failure> {
+        let (path, limit) = match kind {
+            MediaResource::Preview => ("v1/media", PREVIEW_BYTES),
+            MediaResource::File => ("v1/media/files", MAX_ORIGINAL_FILE_BYTES),
+        };
         let endpoint = self
             .api
-            .join(&format!("v1/media/{handle}"))
+            .join(&format!("{path}/{handle}"))
             .map_err(|_| Failure::UNAVAILABLE)?;
         let response = self
             .send(self.http.get(endpoint), caller, delegation)
             .await?;
-        if response
+        let mime_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            != Some("image/jpeg")
-        {
+            .ok_or(Failure::UNAVAILABLE)?
+            .to_owned();
+        if kind == MediaResource::Preview && mime_type != "image/jpeg" {
             return Err(Failure::UNAVAILABLE);
         }
-        let bytes = bounded_bytes(response, PREVIEW_BYTES).await?;
-        if !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        let bytes = bounded_bytes(response, limit).await?;
+        if kind == MediaResource::Preview && !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
             return Err(Failure::UNAVAILABLE);
         }
-        Ok(bytes)
+        Ok((mime_type, bytes))
     }
 
     async fn send(

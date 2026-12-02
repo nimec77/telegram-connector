@@ -36,6 +36,7 @@ pub(crate) mod canonical;
 pub mod contract;
 
 pub(crate) mod media_contract;
+pub(crate) mod original_file;
 
 #[cfg(test)]
 #[path = "types/tests/sending_tests.rs"]

@@ -34,6 +34,35 @@ pub struct BufferedResponse {
 pub const OVERSIZED_PAYLOAD_STUB: &str =
     r#"{"omitted":"payload exceeded max_buffered_payload_bytes"}"#;
 
+impl BufferedResponse {
+    fn prepare_for_retention(&mut self, max_bytes: usize) {
+        if self.payload.len() > max_bytes {
+            self.payload = OVERSIZED_PAYLOAD_STUB.into();
+        } else if self.contains_private_media() {
+            self.payload = r#"{"omitted":"private media download"}"#.into();
+        }
+    }
+
+    fn contains_private_media(&self) -> bool {
+        match self.tool_name.as_str() {
+            "download_message_file" => {
+                // Only the canonical renderer sets isError. Filename and path text
+                // can contain arbitrary strings that resemble this discriminator.
+                !serde_json::from_str::<serde_json::Value>(&self.payload).is_ok_and(|frame| {
+                    frame
+                        .pointer("/result/isError")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                })
+            }
+            "resources/read" => self
+                .payload
+                .contains(crate::mcp::artifacts::ORIGINAL_URI_PREFIX),
+            _ => false,
+        }
+    }
+}
+
 /// A consistent replay snapshot and its total retained entry count.
 #[derive(Debug)]
 pub struct ResponseSnapshot {
@@ -77,9 +106,7 @@ impl ResponseBuffer {
         if self.capacity == 0 {
             return Ok(());
         }
-        if entry.payload.len() > self.max_payload_bytes {
-            entry.payload = OVERSIZED_PAYLOAD_STUB.to_string();
-        }
+        entry.prepare_for_retention(self.max_payload_bytes);
         let mut entries = self
             .entries
             .lock()

@@ -10,7 +10,8 @@ use crate::error::Error;
 use crate::telegram::trait_def::TelegramClientTrait;
 use crate::telegram::transcription::TranscriptionDeadline;
 use crate::telegram::types::{
-    AccountStatus, HistoryParams, MediaDownload, SearchParams, SearchResult, TranscriptionOutcome,
+    AccountStatus, HistoryParams, MediaDownload, OriginalMediaFile, SearchParams, SearchResult,
+    TranscriptionOutcome,
 };
 use grammers_client::Client;
 use grammers_session::storages::SqliteSession;
@@ -202,6 +203,16 @@ impl TelegramClientTrait for TelegramClient {
         channel_ref: &str,
     ) -> Result<crate::telegram::ChannelIdentity, Error> {
         self.resolve_channel_identity_impl(channel_ref).await
+    }
+
+    async fn download_message_file(
+        &self,
+        channel_ref: &str,
+        message_id: i32,
+        max_bytes: u64,
+    ) -> Result<OriginalMediaFile, Error> {
+        self.download_message_file_impl(channel_ref, message_id, max_bytes)
+            .await
     }
 
     async fn download_message_media(

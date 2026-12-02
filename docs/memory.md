@@ -154,6 +154,13 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
   manual cleanup or a fresh root. Client attachment copies follow client retention.
   Direct getrandom 0.4.3 reuses the locked CSPRNG identity, with no graph expansion.
 
+- **Original attachments:** `download_message_file` retrieves document bytes or the largest
+  available still of a photo. The native iterator uses the file location and data center
+  without a size hint so underreported Telegram sizes cannot truncate the transfer.
+  Check the declared size before transfer and count observed bytes through EOF.
+  Local exports share artifact quota and TTL. Hosted handles bind to the caller,
+  account generation, grant revision and media kind. [Media guide](media-artifacts.md#download-an-original-file)
+
 - **Task 8 output/recovery:** message budgets measure complete serialized JSON-RPC,
   including identity, real request IDs and duplicated JSON fallback. Metadata-only overflow
   fails small; one oversized message remains only when all real metadata fits. Media has

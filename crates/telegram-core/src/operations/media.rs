@@ -5,8 +5,10 @@ use super::{AccountOperations, BoundedOperation, OperationContext};
 use crate::error::Error;
 use crate::rate_limiter::RateLimiterTrait;
 use crate::telegram::TelegramClientTrait;
+use crate::telegram::types::media::validate_file_request;
 use crate::telegram::types::{
-    ChannelId, MediaBatch, MediaDownload, MediaFetchError, MediaType, MessageId, PeerNamespace,
+    ChannelId, MediaBatch, MediaDownload, MediaFetchError, MediaType, MessageId, OriginalMediaFile,
+    PeerNamespace,
 };
 use futures::StreamExt as _;
 use std::borrow::Cow;
@@ -72,6 +74,23 @@ pub trait JoinedMediaSource: Send + Sync {
     /// # Errors
     /// Returns channel-unavailable or a typed provider failure.
     async fn verify_media_channel(&self, channel_id: ChannelId) -> Result<(), Error>;
+
+    /// Fetch one original attachment from the identified joined channel.
+    ///
+    /// # Errors
+    /// Returns a download failure for unsupported implementations, or membership,
+    /// missing attachment, transfer, size or timeout errors.
+    async fn joined_file(
+        &self,
+        channel_id: ChannelId,
+        message_id: i32,
+        max_bytes: u64,
+    ) -> Result<OriginalMediaFile, Error> {
+        let _ = (channel_id, message_id, max_bytes);
+        Err(Error::DownloadFailed(
+            "original downloads are unavailable".into(),
+        ))
+    }
 
     /// Prepare raw media from only the requested joined channel.
     ///
@@ -180,6 +199,34 @@ impl<T, R: RateLimiterTrait> AccountOperations<T, R> {
 }
 
 impl<T: TelegramClientTrait, R: RateLimiterTrait> AccountOperations<T, R> {
+    /// Charge once and return one original attachment from a local channel reference.
+    ///
+    /// # Errors
+    /// Returns validation, account admission, cancellation, deadline or transfer failures.
+    pub async fn download_file_by_reference(
+        &self,
+        channel: &str,
+        id: i32,
+        max_bytes: u64,
+        cost: u32,
+        context: &OperationContext,
+    ) -> Result<OriginalMediaFile, Error> {
+        super::validation::parse_channel_reference(channel).map_err(Error::InvalidInput)?;
+        validate_file_request(id, max_bytes)?;
+        let timing = context.bound(Duration::MAX, "download_message_file");
+        let mut charge = self.reserve_media(cost, &timing).await?;
+        let file = timing
+            .run(async {
+                charge.retained = cost;
+                self.client
+                    .download_message_file(channel, id, max_bytes)
+                    .await
+            })
+            .await?;
+        validate_file_size(&file, max_bytes)?;
+        Ok(file)
+    }
+
     /// Resolve and download one local media preview under the caller deadline.
     ///
     /// # Errors
@@ -245,6 +292,17 @@ impl<T: TelegramClientTrait, R: RateLimiterTrait> AccountOperations<T, R> {
     }
 }
 
+fn validate_file_size(file: &OriginalMediaFile, max_bytes: u64) -> Result<(), Error> {
+    let size_bytes = file.bytes.len() as u64;
+    if size_bytes > max_bytes {
+        return Err(Error::MediaTooLarge {
+            size_bytes,
+            max_bytes,
+        });
+    }
+    Ok(())
+}
+
 fn validate_local_media(channel: &str, ids: &[i32], max_dimension: u32) -> Result<(), Error> {
     super::validation::parse_channel_reference(channel).map_err(Error::InvalidInput)?;
     if !(1..=MAX_IDS).contains(&ids.len())
@@ -258,6 +316,34 @@ fn validate_local_media(channel: &str, ids: &[i32], max_dimension: u32) -> Resul
 }
 
 impl<T: JoinedMediaSource, R: RateLimiterTrait> AccountOperations<T, R> {
+    /// Charge once and download an original attachment from a joined channel.
+    ///
+    /// # Errors
+    /// Returns validation, admission, channel identity, deadline or transfer failures.
+    pub async fn download_joined_file(
+        &self,
+        channel_id: ChannelId,
+        id: i32,
+        max_bytes: u64,
+        cost: u32,
+        context: &OperationContext,
+    ) -> Result<OriginalMediaFile, Error> {
+        validate_file_request(id, max_bytes)?;
+        let timing = context.bound(Duration::MAX, "download_message_file");
+        let mut charge = self.reserve_media(cost, &timing).await?;
+        let file = timing
+            .run(async {
+                charge.retained = cost;
+                self.client.joined_file(channel_id, id, max_bytes).await
+            })
+            .await?;
+        if file.channel_id != channel_id || file.peer_namespace != PeerNamespace::Channel {
+            return Err(Error::UnsupportedPeer);
+        }
+        validate_file_size(&file, max_bytes)?;
+        Ok(file)
+    }
+
     /// Recheck qualified channel membership before returning a stored hosted preview.
     ///
     /// # Errors

@@ -20,12 +20,12 @@ pub(crate) use channel::{
     subscription_evidence,
 };
 pub use channel::{convert_discovered_peer, convert_peer_to_channel};
-pub(crate) use media::matches_media_filter_raw;
 pub use media::{
     convert_media_filter, convert_media_to_type, extract_audio_duration, extract_audio_info,
     extract_document_info, extract_poll_info, extract_video_info, select_size_candidate,
     size_candidates,
 };
+pub(crate) use media::{matches_media_filter_raw, size_candidate};
 #[doc(hidden)]
 pub use message::convert_raw_message;
 pub(crate) use message::{message_timestamp, timestamp_from_raw};

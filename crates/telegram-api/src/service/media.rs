@@ -1,16 +1,19 @@
-//! Charged preview generation and caller-bound JPEG handles.
+//! Bounded, caller-bound handles for JPEG previews and original attachments.
+
+mod files;
+pub(super) use files::create_file;
 
 use super::accounts::positive_channel_id;
 use super::authorization::ReadAccess;
 use super::http_error::from_telegram;
 use super::{AccountGeneration, ApiError, ServiceState, json_error};
-use crate::contracts::ErrorCode;
 use crate::contracts::hosted_tools::Previews;
+use crate::contracts::{ErrorCode, MAX_ORIGINAL_FILE_BYTES};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -25,12 +28,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 const TTL: Duration = Duration::from_secs(300);
-const MAX_PREVIEW_CALLS: usize = 8;
+const MAX_MEDIA_CALLS: usize = 8;
 
 pub(super) struct MediaStore {
     state: Mutex<StateCache>,
     global: Quota,
-    active_previews: Semaphore,
+    active_downloads: Semaphore,
 }
 
 impl Default for MediaStore {
@@ -38,7 +41,7 @@ impl Default for MediaStore {
         Self {
             state: Mutex::new(StateCache::default()),
             global: Quota::new(256, 64 * 1024 * 1024),
-            active_previews: Semaphore::new(MAX_PREVIEW_CALLS),
+            active_downloads: Semaphore::new(MAX_MEDIA_CALLS),
         }
     }
 }
@@ -74,14 +77,36 @@ impl MediaOwner {
 
 struct Stored {
     owner: MediaOwner,
-    channel: ChannelId,
     expires_at: Instant,
-    jpeg: Bytes,
+    object: MediaObject,
 }
 
-struct PreviewObject {
+#[derive(Clone)]
+struct MediaObject {
     channel: ChannelId,
-    jpeg: Bytes,
+    format: MediaFormat,
+    bytes: Bytes,
+}
+
+#[derive(Clone)]
+enum MediaFormat {
+    Preview,
+    Original(HeaderValue),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandleKind {
+    Preview,
+    Original,
+}
+
+impl MediaFormat {
+    fn kind(&self) -> HandleKind {
+        match self {
+            Self::Preview => HandleKind::Preview,
+            Self::Original(_) => HandleKind::Original,
+        }
+    }
 }
 
 struct Quota {
@@ -109,16 +134,16 @@ impl Quota {
     }
 }
 
-struct RetainedJpeg {
-    jpeg: Vec<u8>,
+struct RetainedMedia {
+    bytes: Vec<u8>,
     _global: [OwnedSemaphorePermit; 2],
     _client: [OwnedSemaphorePermit; 2],
     _client_quota: Arc<Quota>,
 }
 
-impl AsRef<[u8]> for RetainedJpeg {
+impl AsRef<[u8]> for RetainedMedia {
     fn as_ref(&self) -> &[u8] {
-        &self.jpeg
+        &self.bytes
     }
 }
 
@@ -127,13 +152,18 @@ impl MediaStore {
         &self,
         owner: &MediaOwner,
         channel: ChannelId,
-        jpeg: Vec<u8>,
+        format: MediaFormat,
+        bytes: Vec<u8>,
         expires_at: Instant,
     ) -> Result<String, ApiError> {
-        if jpeg.len() > MAX_PREVIEW_JPEG_BYTES {
+        let limit = match &format {
+            MediaFormat::Preview => MAX_PREVIEW_JPEG_BYTES,
+            MediaFormat::Original(_) => MAX_ORIGINAL_FILE_BYTES,
+        };
+        if bytes.len() > limit {
             return Err(ApiError::new(ErrorCode::PayloadTooLarge));
         }
-        if !jpeg.starts_with(&[0xff, 0xd8]) {
+        if matches!(format, MediaFormat::Preview) && !bytes.starts_with(&[0xff, 0xd8]) {
             return Err(ApiError::new(ErrorCode::Unavailable));
         }
         let mut random = [0_u8; 24];
@@ -161,27 +191,35 @@ impl MediaStore {
             .get(&key)
             .and_then(Weak::upgrade)
             .unwrap_or_else(|| Arc::new(Quota::new(32, 12 * 1024 * 1024)));
-        let global = self.global.reserve(jpeg.capacity())?;
-        let client = client_quota.reserve(jpeg.capacity())?;
+        let global = self.global.reserve(bytes.capacity())?;
+        let client = client_quota.reserve(bytes.capacity())?;
         state.clients.insert(key, Arc::downgrade(&client_quota));
         state.objects.insert(
             handle.clone(),
             Stored {
                 owner: owner.clone(),
-                channel,
                 expires_at,
-                jpeg: Bytes::from_owner(RetainedJpeg {
-                    jpeg,
-                    _global: global,
-                    _client: client,
-                    _client_quota: client_quota,
-                }),
+                object: MediaObject {
+                    channel,
+                    format,
+                    bytes: Bytes::from_owner(RetainedMedia {
+                        bytes,
+                        _global: global,
+                        _client: client,
+                        _client_quota: client_quota,
+                    }),
+                },
             },
         );
         Ok(handle)
     }
 
-    fn lookup(&self, owner: &MediaOwner, handle: &str) -> Result<PreviewObject, ApiError> {
+    fn lookup(
+        &self,
+        owner: &MediaOwner,
+        handle: &str,
+        kind: HandleKind,
+    ) -> Result<MediaObject, ApiError> {
         if handle.len() != 32
             || !handle
                 .bytes()
@@ -201,12 +239,10 @@ impl MediaStore {
                 entry.owner.generation == owner.generation
                     && entry.owner.client == owner.client
                     && entry.owner.revision == owner.revision
+                    && entry.object.format.kind() == kind
             })
             .ok_or(ApiError::new(ErrorCode::UnavailableResource))?;
-        Ok(PreviewObject {
-            channel: found.channel,
-            jpeg: found.jpeg.clone(),
-        })
+        Ok(found.object.clone())
     }
 
     pub(super) fn purge_expired(&self) {
@@ -264,6 +300,13 @@ struct PreviewError {
     code: &'static str,
 }
 
+fn granted_channel(access: &ReadAccess, id: &str) -> Result<ChannelId, ApiError> {
+    access.require_channel(id)?;
+    positive_channel_id(id)
+        .and_then(|value| ChannelId::new(value).ok())
+        .ok_or(ApiError::new(ErrorCode::InvalidRequest))
+}
+
 pub(super) async fn previews(
     State(state): State<Arc<ServiceState>>,
     headers: HeaderMap,
@@ -271,10 +314,7 @@ pub(super) async fn previews(
 ) -> Result<Response, ApiError> {
     let access = ReadAccess::authorize(&state, &headers).await?;
     let Json(request) = request.map_err(json_error)?;
-    access.require_channel(&request.channel_id)?;
-    let channel = positive_channel_id(&request.channel_id)
-        .and_then(|value| ChannelId::new(value).ok())
-        .ok_or(ApiError::new(ErrorCode::InvalidRequest))?;
+    let channel = granted_channel(&access, &request.channel_id)?;
     let ids = request
         .message_ids
         .into_iter()
@@ -285,7 +325,7 @@ pub(super) async fn previews(
         MediaPreviewRequest::try_new(channel, ids, request.max_dimension).map_err(from_telegram)?;
     let store = &access.hosted.media;
     let _admitted = store
-        .active_previews
+        .active_downloads
         .try_acquire()
         .map_err(|_| ApiError::new(ErrorCode::RateLimited))?;
     let lease = access.lease().await?;
@@ -316,7 +356,13 @@ pub(super) async fn previews(
                 Err(error) => return failed_item(id, preview_failure(error)),
             };
             let size_bytes = preview.jpeg.len();
-            match store.insert(&owner, channel, preview.jpeg, expires_at) {
+            match store.insert(
+                &owner,
+                channel,
+                MediaFormat::Preview,
+                preview.jpeg,
+                expires_at,
+            ) {
                 Ok(handle) => {
                     delivered += 1;
                     PreviewItem::Ready {
@@ -355,13 +401,28 @@ pub(super) async fn download(
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, ApiError> {
+    serve_handle(state, headers, path, HandleKind::Preview).await
+}
+
+pub(super) async fn download_file(
+    State(state): State<Arc<ServiceState>>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    serve_handle(state, headers, path, HandleKind::Original).await
+}
+
+async fn serve_handle(
+    state: Arc<ServiceState>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+    kind: HandleKind,
+) -> Result<Response, ApiError> {
     let access = ReadAccess::authorize(&state, &headers).await?;
     let Path(handle) = path.map_err(|_| ApiError::new(ErrorCode::UnavailableResource))?;
     let owner = MediaOwner::current(&access);
     let store = &access.hosted.media;
-    let candidate = store.lookup(&owner, &handle)?;
-    let channel = candidate.channel;
-    drop(candidate);
+    let channel = store.lookup(&owner, &handle, kind)?.channel;
     access.require_channel(&channel.to_string())?;
     let lease = access.lease().await?;
     let context = access.context(&lease);
@@ -373,15 +434,29 @@ pub(super) async fn download(
         .map_err(from_telegram)?;
 
     let _transition = access.current().await?;
-    let preview = store.lookup(&owner, &handle)?;
-    Ok((
-        [
-            (header::CACHE_CONTROL, "private, no-store"),
-            (header::CONTENT_TYPE, "image/jpeg"),
-        ],
-        preview.jpeg,
-    )
-        .into_response())
+    let object = store.lookup(&owner, &handle, kind)?;
+    let mut response = object.bytes.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    let mime = match object.format {
+        MediaFormat::Preview => HeaderValue::from_static("image/jpeg"),
+        MediaFormat::Original(mime) => {
+            headers.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment"),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            mime
+        }
+    };
+    headers.insert(header::CONTENT_TYPE, mime);
+    Ok(response)
 }
 
 fn failed_item(message_id: i32, code: &'static str) -> PreviewItem {

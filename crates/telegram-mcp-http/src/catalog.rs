@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use telegram_api::contracts::hosted_tools::{
-    ChannelInfo, ChannelStats, DiscoverChannels, ListChannels, MessageLink, Previews,
+    ChannelInfo, ChannelStats, DiscoverChannels, DownloadFile, ListChannels, MessageLink, Previews,
     ResolveChannels, SendMedia, SendMessage, Transcription,
 };
 use telegram_api::contracts::{
@@ -30,6 +30,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "transcribe_voice_message",
     "get_message_media",
     "get_messages_media_batch",
+    "download_message_file",
     "search_public_channels",
     "send_message",
     "send_media",
@@ -114,6 +115,10 @@ pub(crate) fn tool(name: &str) -> Option<Tool> {
         "get_messages_media_batch" => (
             "Create caller-bound message previews",
             schema_for_type::<Previews>(),
+        ),
+        "download_message_file" => (
+            "Download one original Telegram attachment up to 6 MiB and return a resource link",
+            schema_for_type::<DownloadFile>(),
         ),
         "search_public_channels" => (
             "Search the public Telegram channel directory",
@@ -253,6 +258,14 @@ impl Gateway {
                 .http
                 .post(endpoint("v1/channels/discover")?)
                 .json(&decode::<DiscoverChannels>(args)?),
+            "download_message_file" => {
+                let q: DownloadFile = decode(args)?;
+                channel(&q.channel_id)?;
+                if !(1..=i32::MAX as u32).contains(&q.message_id) {
+                    return Err(Failure::INVALID);
+                }
+                self.http.post(endpoint("v1/media/files")?).json(&q)
+            }
             "get_message_media" | "get_messages_media_batch" => {
                 let q: Previews = if name == "get_message_media" {
                     let single: Preview = decode(args)?;

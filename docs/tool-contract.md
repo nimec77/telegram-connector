@@ -29,7 +29,7 @@ per-item failures in data. Each advertised outputSchema is the complete JSON Sch
 Error codes are stable snake_case: invalid_input, rate_limited, timeout, unauthenticated,
 unavailable, message_not_found, channel_not_found, ambiguous_channel, unsupported_peer,
 unsupported_platform, desktop_open_failed, internal_error, all_channels_failed,
-telegram_error, download_failed, no_visual_media, media_too_large, payload_cap_reached,
+telegram_error, download_failed, no_visual_media, no_downloadable_media, media_too_large, payload_cap_reached,
 premium_required, transcription_failed, voice_too_long, not_transcribable, response_too_large, duplicate_recovery_key,
 recovery_capacity_reached, response_pending and response_unavailable. A rate-limit
 error includes integer retry_after_seconds and is retryable; read timeouts are retryable.
@@ -47,7 +47,7 @@ required-field requests fail. Non-object arguments, malformed call envelopes and
 tools remain JSON-RPC errors. Existing read scalar coercions and unknown-field acceptance remain
 at the request boundary; new writes reject unknown fields at every object/variant level.
 Known disabled send names refuse with a safe canonical sending_disabled/not_sent error.
-See [sending](sending.md) for opt-in catalogs (16/18), strict recipients, local media inputs
+See [sending](sending.md) for send-tool discovery, strict recipients, local media inputs
 and typed receipts. Legacy reads remain supported; enabling legacy writes is invalid. Uncorrelated protocol errors retain the SDK’s permitted omitted id.
 
 ## IDs, dates and partial data
@@ -110,12 +110,13 @@ corrupt stored JSON is a tool failure, not an empty/nullable success.
 | get_message_by_link | One message with explicit channel association |
 | get_last_responses | Typed diagnostic entries with UTC dates and opaque stored JSON-RPC payloads |
 | get_message_media, get_messages_media_batch | Ordered items plus requested/returned/failed and base64-budget summary |
+| download_message_file | Resolved source, message ID, attachment type, MIME type, optional display filename, byte count, expiry and requested handles |
 | transcribe_voice_message | Resolved identity, text, partial flag, media type and optional duration |
 | get_messages_batch | Resolved source, messages, typed missing entries and optional omitted IDs |
 | resolve_channels | Ordered identifier/channel-or-error outcomes and counts |
 | get_channel_stats | String channel_id, numeric statistics and UTC sample bounds |
 
-Media’s first block is the JSON envelope; image blocks and requested resource links follow.
+For the two preview tools, the first block is the JSON envelope. Image blocks and requested resource links follow.
 `content_index` is a zero-based index into the actual MCP content array, so the first image
 is index 1. JSON contains metadata
 only; base64 occurs once in standard image blocks. Request order and every-ID accounting
@@ -128,8 +129,11 @@ follows its image, with `resource_content_index` pointing into the actual conten
 All modes retain previews and per-item errors. Legacy output refuses non-inline delivery
 before charging or RPCs. Enabled stores expose empty resource discovery and bounded
 cache-only reads, with modern private cache hints and safe protocol error discriminators.
-See [media artifacts](media-artifacts.md) for configuration, resource/file contracts,
-cleanup and DeepSeek prerequisites. These are previews rather than original attachments.
+The separate canonical `download_message_file` tool returns metadata in the first
+block, followed by a resource link when requested. Open `data.file_path` for a local
+export or use `resources/read` with `data.resource_uri` for the original file bytes.
+Successful original-file handles and their resource blobs are omitted from replay,
+including when `include_binary` is true. [Media artifact configuration and limits](media-artifacts.md)
 
 Desktop launch is bounded by ten seconds and tested with a fake launcher, not the real app.
 Its annotation declares side effects; transcription is not advertised as harmless/idempotent

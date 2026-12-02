@@ -1,4 +1,4 @@
-use crate::contracts::{GrantUpdate, ReadGrant};
+use crate::contracts::{GrantUpdate, MAX_ORIGINAL_FILE_BYTES, ReadGrant};
 use crate::identity_http::Fixture as Issuer;
 use crate::service::accounts::{ActiveAccount, Hosted};
 use crate::service::{BrowserConfig, build_router};
@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use telegram_core::error::Error;
 use telegram_core::operations::{AccountLimits, AccountOperations, JoinedMediaSource};
-use telegram_core::rate_limiter::RateLimiterTrait as _;
+use telegram_core::rate_limiter::{RateLimiter, RateLimiterTrait as _};
 use telegram_core::telegram::types::{
-    ChannelId, MediaBatch, MediaDownload, MediaFetchOutcome, MediaType, PeerNamespace,
+    ChannelId, MediaBatch, MediaDownload, MediaFetchOutcome, MediaType, OriginalMediaFile,
+    PeerNamespace,
 };
 use tokio::net::TcpListener;
 
@@ -32,6 +33,31 @@ impl JoinedMediaSource for JoinedImages {
             return Err(Error::ChannelNotFound(channel.to_string()));
         }
         Ok(())
+    }
+
+    async fn joined_file(
+        &self,
+        channel: ChannelId,
+        message_id: i32,
+        max_bytes: u64,
+    ) -> Result<OriginalMediaFile, Error> {
+        self.verify_media_channel(channel).await?;
+        assert_eq!(max_bytes, MAX_ORIGINAL_FILE_BYTES as u64);
+        let bytes = match message_id {
+            104 => b"OggS\x00\xff".to_vec(),
+            105 => return Err(Error::NoDownloadableMedia),
+            106 => vec![0; MAX_ORIGINAL_FILE_BYTES + 1],
+            _ => panic!("unexpected fixture message"),
+        };
+        Ok(OriginalMediaFile {
+            channel_id: channel,
+            peer_namespace: PeerNamespace::Channel,
+            media_type: MediaType::Audio,
+            mime_type: "audio/ogg".into(),
+            file_name: Some("track.ogg".into()),
+            bytes,
+            lease: None,
+        })
     }
 
     async fn joined_media(
@@ -81,8 +107,27 @@ impl JoinedMediaSource for JoinedImages {
     }
 }
 
-#[tokio::test]
-async fn media_http_renders_charges_and_rechecks_membership_before_serving_cached_jpeg() {
+struct MediaHttp {
+    hosted: Arc<Hosted>,
+    images: Arc<JoinedImages>,
+    limiter: Arc<RateLimiter>,
+    base: String,
+    http: reqwest::Client,
+    token: String,
+    server: tokio::task::JoinHandle<()>,
+    _issuer: Issuer,
+    _root: tempfile::TempDir,
+    _session: tempfile::TempDir,
+}
+
+impl Drop for MediaHttp {
+    fn drop(&mut self) {
+        self.hosted.cancellation.cancel();
+        self.server.abort();
+    }
+}
+
+async fn start() -> (MediaHttp, impl Send) {
     let issuer = Issuer::start().await;
     let verifier = issuer.read_verifier();
     let root = tempfile::tempdir().expect("data root");
@@ -165,9 +210,38 @@ async fn media_http_renders_charges_and_rechecks_membership_before_serving_cache
         .build()
         .expect("client");
     let token = issuer.read_token("listener", false);
+    (
+        MediaHttp {
+            hosted,
+            images,
+            limiter,
+            base,
+            http,
+            token,
+            server,
+            _issuer: issuer,
+            _root: root,
+            _session,
+        },
+        _runner,
+    )
+}
+
+#[tokio::test]
+async fn media_http_renders_charges_and_rechecks_membership_before_serving_cached_jpeg() {
+    let (fixture, _runner) = start().await;
+    let MediaHttp {
+        hosted,
+        images,
+        limiter,
+        base,
+        http,
+        token,
+        ..
+    } = &fixture;
     let response = http
         .post(format!("{base}/v1/media/previews"))
-        .bearer_auth(&token)
+        .bearer_auth(token)
         .json(&json!({"channel_id":"42","message_ids":[104,105,104],"max_dimension":64}))
         .send()
         .await
@@ -191,9 +265,16 @@ async fn media_http_renders_charges_and_rechecks_membership_before_serving_cache
     );
     assert_eq!(limiter.available_tokens().floor(), 7.0);
     let handle = items[0]["handle"].as_str().expect("opaque handle");
+    let wrong_route = http
+        .get(format!("{base}/v1/media/files/{handle}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_route.status(), StatusCode::NOT_FOUND);
     let get = || {
         http.get(format!("{base}/v1/media/{handle}"))
-            .bearer_auth(&token)
+            .bearer_auth(token)
     };
     let response = get()
         .send()
@@ -231,6 +312,111 @@ async fn media_http_renders_charges_and_rechecks_membership_before_serving_cache
     assert_eq!(limiter.available_tokens().floor(), 5.0);
     assert_eq!(images.checks.load(Ordering::Relaxed), 3);
     assert_eq!(images.downloads.load(Ordering::Relaxed), 1);
-    hosted.cancellation.cancel();
-    server.abort();
+}
+
+#[tokio::test]
+async fn originals_return_caller_bound_handles_and_serve_exact_typed_attachments() {
+    let (fixture, _runner) = start().await;
+    let MediaHttp {
+        hosted,
+        images,
+        limiter,
+        base,
+        http,
+        token,
+        ..
+    } = &fixture;
+    let create = |id: u32| {
+        http.post(format!("{base}/v1/media/files"))
+            .bearer_auth(token)
+            .json(&json!({"channel_id":"42","message_id":id}))
+    };
+    for invalid_id in [0, u32::MAX] {
+        assert_eq!(
+            create(invalid_id).send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(limiter.available_tokens().floor(), 10.0);
+    let response = create(104)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    let metadata: Value = response.json().await.unwrap();
+    let handle = metadata["handle"].as_str().unwrap();
+    assert_eq!(
+        metadata,
+        json!({
+            "channel_id":"42", "message_id":104, "handle":handle, "media_type":"audio",
+            "mime_type":"audio/ogg", "file_name":"track.ogg", "size_bytes":6
+        })
+    );
+    assert_eq!(limiter.available_tokens().floor(), 7.0);
+    let get = || {
+        http.get(format!("{base}/v1/media/files/{handle}"))
+            .bearer_auth(token)
+    };
+    let wrong_route = http
+        .get(format!("{base}/v1/media/{handle}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_route.status(), StatusCode::NOT_FOUND);
+    let body = get().send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(body.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(body.headers()[header::CONTENT_TYPE], "audio/ogg");
+    assert_eq!(body.headers()[header::CONTENT_DISPOSITION], "attachment");
+    assert_eq!(body.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(body.bytes().await.unwrap().as_ref(), b"OggS\x00\xff");
+    images.left.store(true, Ordering::Release);
+    assert_eq!(get().send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    images.left.store(false, Ordering::Release);
+    hosted
+        .media
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .get_mut(handle)
+        .unwrap()
+        .expires_at = tokio::time::Instant::now();
+    assert_eq!(get().send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(limiter.available_tokens().floor(), 5.0);
+}
+
+#[tokio::test]
+async fn file_creation_reports_missing_attachments_and_refuses_oversized_source_bytes() {
+    let (fixture, _runner) = start().await;
+    let MediaHttp {
+        hosted,
+        base,
+        http,
+        token,
+        ..
+    } = &fixture;
+    for (id, status, code) in [
+        (105, StatusCode::BAD_REQUEST, "no_downloadable_media"),
+        (106, StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+    ] {
+        let response = http
+            .post(format!("{base}/v1/media/files"))
+            .bearer_auth(token)
+            .json(&json!({"channel_id":"42","message_id":id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":{"code":code}})
+        );
+    }
+    assert!(hosted.media.state.lock().unwrap().objects.is_empty());
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::mcp::observability::OVERSIZED_PAYLOAD_STUB;
 use std::time::SystemTime;
 
 fn response(payload: &str) -> BufferedResponse {
@@ -116,4 +117,42 @@ fn task8_key_selection_rejects_duplicates_and_excessive_result_fanout() {
     );
     assert!(buffer.select_keys(&["invalid\n".into()]).is_err());
     assert!(buffer.select_keys(&[" ".into()]).is_ok());
+}
+
+#[test]
+fn original_file_payloads_never_enter_diagnostic_or_keyed_history() {
+    let buffer = Arc::new(ResponseBuffer::new(4, 1024));
+    let uri = format!("telegram-media://file/{}", "0".repeat(48));
+    for (name, payload) in [
+        (
+            "download_message_file",
+            r#"{"result":{"isError":false,"structuredContent":{"data":{"file_name":"\"isError\":true","file_path":"/private/handle.bin"}}}}"#
+                .into(),
+        ),
+        (
+            "resources/read",
+            format!(r#"{{"result":{{"contents":[{{"uri":"{uri}","blob":"c2VjcmV0"}}]}}}}"#),
+        ),
+    ] {
+        let mut entry = response(&payload);
+        entry.tool_name = name.into();
+        buffer.try_push(entry.clone()).expect("store diagnostic");
+        buffer
+            .reserve_key(name)
+            .expect("key")
+            .complete(entry)
+            .expect("complete");
+        for retained in [
+            buffer.last(Some(1)).remove(0),
+            selected(&buffer, name).expect("retained"),
+        ] {
+            assert_eq!(retained.size_bytes, payload.len());
+            let stub: serde_json::Value =
+                serde_json::from_str(&retained.payload).expect("stub JSON");
+            assert!(
+                stub["omitted"].is_string(),
+                "sensitive original download output retained"
+            );
+        }
+    }
 }

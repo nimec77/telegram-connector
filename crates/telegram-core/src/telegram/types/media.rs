@@ -1,5 +1,6 @@
 //! Media type enums for message content and search filtering.
 
+use crate::error::Error;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -150,6 +151,43 @@ pub enum MediaFilter {
     Url,
     /// Pinned messages only (inputMessagesFilterPinned)
     Pinned,
+}
+
+pub(crate) fn validate_file_request(id: i32, max_bytes: u64) -> Result<(), Error> {
+    if id <= 0 || max_bytes == 0 {
+        return Err(Error::InvalidInput(
+            "message ID and file byte cap must be positive".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// An original document or the largest available still of a Telegram photo.
+pub struct OriginalMediaFile {
+    /// Numeric identity of the resolved source.
+    pub channel_id: super::ids::ChannelId,
+    /// Source peer namespace.
+    pub peer_namespace: super::ids::PeerNamespace,
+    /// Telegram classification of the original attachment.
+    pub media_type: MediaType,
+    /// Validated MIME type, defaulting to application/octet-stream.
+    pub mime_type: String,
+    /// Optional display basename, independent of any local storage path.
+    pub file_name: Option<String>,
+    /// Unmodified bytes returned by Telegram.
+    pub bytes: Vec<u8>,
+    /// Production memory reservation and absolute download deadline.
+    pub lease: Option<crate::telegram::media_pipeline::RawMediaLease>,
+}
+
+impl std::fmt::Debug for OriginalMediaFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OriginalMediaFile")
+            .field("channel_id", &self.channel_id)
+            .field("media_type", &self.media_type)
+            .field("size_bytes", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Raw media bytes downloaded from Telegram plus source metadata.

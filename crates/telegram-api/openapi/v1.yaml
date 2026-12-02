@@ -1555,6 +1555,92 @@ paths:
           "$ref": "#/components/responses/Throttled"
         default:
           "$ref": "#/components/responses/Error"
+  "/v1/media/files":
+    post:
+      operationId: createOriginalFile
+      summary: Prepare the original attachment from one granted channel message
+      description: >-
+        Requires telegram.read and current channel access. Downloads the document or largest available
+        photo up to the smaller of 6 MiB and the configured Telegram download limit. The opaque handle
+        is bound to the account generation, caller and grant revision, and expires after at most five minutes.
+      security:
+      - AccessToken: []
+      - BrowserSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [channel_id, message_id]
+              properties:
+                channel_id:
+                  "$ref": "#/components/schemas/ReadChannelId"
+                message_id:
+                  "$ref": "#/components/schemas/ReadMessageId"
+      responses:
+        '200':
+          description: Private handle and attachment metadata
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/OriginalFile"
+        '400':
+          description: Invalid input or a message without a downloadable attachment (no_downloadable_media)
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/ErrorResponse"
+        '401':
+          "$ref": "#/components/responses/Unauthenticated"
+        '403':
+          "$ref": "#/components/responses/Error"
+        '404':
+          "$ref": "#/components/responses/Error"
+        '413':
+          "$ref": "#/components/responses/Error"
+        '429':
+          "$ref": "#/components/responses/Throttled"
+        default:
+          "$ref": "#/components/responses/Error"
+  "/v1/media/files/{handle}":
+    get:
+      operationId: downloadOriginalFile
+      summary: Read an original attachment after rechecking the caller, grant and Telegram membership
+      security:
+      - AccessToken: []
+      - BrowserSession: []
+      parameters:
+      - name: handle
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: "^[A-Za-z0-9_-]{32}$"
+      responses:
+        '200':
+          description: Original bytes with the MIME type returned at creation
+          headers:
+            Content-Disposition:
+              schema: {type: string, const: attachment}
+            X-Content-Type-Options:
+              schema: {type: string, const: nosniff}
+            Cache-Control:
+              schema: {type: string, const: 'private, no-store'}
+          content:
+            '*/*':
+              schema: {type: string, format: binary}
+        '401':
+          "$ref": "#/components/responses/Unauthenticated"
+        '403':
+          "$ref": "#/components/responses/Error"
+        '404':
+          "$ref": "#/components/responses/Error"
+        '429':
+          "$ref": "#/components/responses/Throttled"
+        default:
+          "$ref": "#/components/responses/Error"
   "/v1/media/{handle}":
     get:
       operationId: downloadPreview
@@ -1836,7 +1922,7 @@ components:
           properties:
             code:
               type: string
-              enum: [invalid_request, unauthenticated, forbidden, unavailable_resource, conflict, payload_too_large, rate_limited, unavailable, premium_required, not_transcribable, voice_too_long, timeout]
+              enum: [invalid_request, unauthenticated, forbidden, unavailable_resource, conflict, payload_too_large, rate_limited, unavailable, premium_required, not_transcribable, no_downloadable_media, voice_too_long, timeout]
             retry_after_seconds:
               type: integer
               minimum: 0
@@ -2366,6 +2452,29 @@ components:
           - type: string
             format: date-time
           - type: 'null'
+    OriginalFile:
+      type: object
+      required: [channel_id, message_id, handle, mime_type, media_type, size_bytes]
+      properties:
+        channel_id:
+          "$ref": "#/components/schemas/ReadChannelId"
+        message_id:
+          "$ref": "#/components/schemas/ReadMessageId"
+        handle:
+          type: string
+          pattern: "^[A-Za-z0-9_-]{32}$"
+        mime_type:
+          type: string
+        media_type:
+          type: string
+          enum: [photo, video, document, audio, voice, video_note, animation, sticker]
+        file_name:
+          type: [string, 'null']
+          description: Safe optional display filename from Telegram.
+        size_bytes:
+          type: integer
+          minimum: 0
+          maximum: 6291456
     PreviewRequest:
       type: object
       required:

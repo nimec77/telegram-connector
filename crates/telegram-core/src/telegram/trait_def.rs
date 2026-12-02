@@ -7,8 +7,8 @@ use crate::error::Error;
 use crate::telegram::transcription::TranscriptionDeadline;
 use crate::telegram::types::{
     AccountStatus, Channel, ChannelIdentity, ChannelPage, ChannelResolution, ChannelStats,
-    HistoryParams, MediaDownload, Message, MessageBatch, SearchParams, SearchResult,
-    TranscriptionOutcome,
+    HistoryParams, MediaDownload, Message, MessageBatch, OriginalMediaFile, SearchParams,
+    SearchResult, TranscriptionOutcome,
 };
 
 /// Injectable Telegram operations; deliberately unsealed for external clients.
@@ -202,6 +202,23 @@ pub trait TelegramClientTrait: Send + Sync {
     /// Invalid/missing reference, resolve timeout or upstream failure. The
     /// returned optional username has no display sentinel substitution.
     async fn resolve_channel_identity(&self, channel_ref: &str) -> Result<ChannelIdentity, Error>;
+
+    /// Download one original attachment under the smaller of the caller and native byte caps.
+    ///
+    /// # Errors
+    /// Returns validation, resolution, missing attachment, transfer, size or timeout errors.
+    /// Implementations without original-file support return a download failure.
+    async fn download_message_file(
+        &self,
+        channel_ref: &str,
+        message_id: i32,
+        max_bytes: u64,
+    ) -> Result<OriginalMediaFile, Error> {
+        let _ = (channel_ref, message_id, max_bytes);
+        Err(Error::DownloadFailed(
+            "original downloads are unavailable".into(),
+        ))
+    }
 
     /// Download the visual media of a message: the photo itself, or the
     /// server-side thumbnail for video-like media (video, animation, video note).

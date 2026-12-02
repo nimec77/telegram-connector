@@ -1,4 +1,6 @@
 //! Single and ordered streaming media downloads, sharing one operation deadline.
+mod original;
+
 use super::TelegramClient;
 use super::guard::require_found;
 use super::resolve::{peer_to_ref, validate_channel_identifier};
@@ -8,7 +10,10 @@ use crate::telegram::converters::{
 };
 use crate::telegram::media_pipeline::{self, MediaDeadline};
 use crate::telegram::timeout::with_timeout;
-use crate::telegram::types::{MediaBatch, MediaDownload, MediaFetchError, MediaType};
+use crate::telegram::types::media::validate_file_request;
+use crate::telegram::types::{
+    MediaBatch, MediaDownload, MediaFetchError, MediaType, OriginalMediaFile,
+};
 use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use grammers_client::media::Media;
 
@@ -25,21 +30,9 @@ impl TelegramClient {
             .run(async {
                 let peer = self.resolve_peer(channel_ref).await?;
                 let peer_ref = peer_to_ref(&peer).await?;
-                let messages =
-                    with_timeout("get_messages_by_id", self.timeouts.history_secs, async {
-                        self.client
-                            .get_messages_by_id(peer_ref, &[message_id])
-                            .await
-                            .map_err(|error| {
-                                Error::TelegramApi(format!("Failed to get media messages: {error}"))
-                            })
-                    })
+                let message = self
+                    .fetch_media_message(peer_ref, channel_ref, message_id)
                     .await?;
-                let message = require_found(
-                    messages.into_iter().next().flatten(),
-                    channel_ref,
-                    message_id,
-                )?;
                 let lease = media_pipeline::acquire_raw(self.max_download_bytes, deadline).await?;
                 let mut image = download_visual_media(
                     &self.client,
@@ -62,6 +55,71 @@ impl TelegramClient {
                 Ok(image)
             })
             .await?
+    }
+
+    async fn fetch_media_message(
+        &self,
+        peer: grammers_session::types::PeerRef,
+        channel_ref: &str,
+        message_id: i32,
+    ) -> Result<grammers_client::message::Message, Error> {
+        let messages = with_timeout("get_messages_by_id", self.timeouts.history_secs, async {
+            self.client
+                .get_messages_by_id(peer, &[message_id])
+                .await
+                .map_err(|error| {
+                    Error::TelegramApi(format!("Failed to get media messages: {error}"))
+                })
+        })
+        .await?;
+        require_found(
+            messages.into_iter().next().flatten(),
+            channel_ref,
+            message_id,
+        )
+    }
+
+    pub(super) async fn download_message_file_impl(
+        &self,
+        channel_ref: &str,
+        message_id: i32,
+        max_bytes: u64,
+    ) -> Result<OriginalMediaFile, Error> {
+        validate_channel_identifier(channel_ref)?;
+        validate_file_request(message_id, max_bytes)?;
+        let deadline = MediaDeadline::try_new(self.timeouts.download_secs)?;
+        deadline
+            .run(async {
+                let peer = self.resolve_peer(channel_ref).await?;
+                let peer_ref = peer_to_ref(&peer).await?;
+                self.download_file_for_peer(peer_ref, channel_ref, message_id, max_bytes, deadline)
+                    .await
+            })
+            .await?
+    }
+
+    async fn download_file_for_peer(
+        &self,
+        peer: grammers_session::types::PeerRef,
+        channel_ref: &str,
+        message_id: i32,
+        max_bytes: u64,
+        deadline: MediaDeadline,
+    ) -> Result<OriginalMediaFile, Error> {
+        let message = self
+            .fetch_media_message(peer, channel_ref, message_id)
+            .await?;
+        if message.peer_id() != peer.id || message.id() != message_id {
+            return Err(Error::UnsupportedPeer);
+        }
+        original::download_attachment(
+            &self.client,
+            peer.id,
+            message.media(),
+            max_bytes.min(self.max_download_bytes),
+            deadline,
+        )
+        .await
     }
 
     // Compatibility collection for Rust consumers. The caller owns retained batch
@@ -214,6 +272,40 @@ impl crate::operations::JoinedMediaSource for TelegramClient {
         .map(|_| ())
     }
 
+    async fn joined_file(
+        &self,
+        channel_id: crate::telegram::types::ChannelId,
+        message_id: i32,
+        max_bytes: u64,
+    ) -> Result<OriginalMediaFile, Error> {
+        validate_file_request(message_id, max_bytes)?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(source) = &self.media_source {
+            return source.joined_file(channel_id, message_id, max_bytes).await;
+        }
+        let deadline = MediaDeadline::try_new(self.timeouts.download_secs)?;
+        deadline
+            .run(async {
+                let joined = self
+                    .joined_channel_peers(
+                        &[channel_id],
+                        super::stream_source::JoinedChannelKind::BroadcastOrSupergroup,
+                    )
+                    .await?
+                    .remove(&channel_id)
+                    .ok_or_else(|| Error::ChannelNotFound(channel_id.to_string()))?;
+                self.download_file_for_peer(
+                    joined.reference,
+                    &channel_id.to_string(),
+                    message_id,
+                    max_bytes,
+                    deadline,
+                )
+                .await
+            })
+            .await?
+    }
+
     async fn joined_media(
         &self,
         channel_id: crate::telegram::types::ChannelId,
@@ -286,8 +378,7 @@ async fn download_visual_media(
     })?;
     let media_type = convert_media_to_type(&media);
 
-    // Photos are downloaded directly; video-like media contributes only its
-    // server-side thumbnail (the spec forbids full video downloads).
+    // Preview requests use a photo variant or a server-side video thumbnail.
     let (thumbs, is_thumbnail) = match &media {
         Media::Photo(photo) => (photo.thumbs(), false),
         Media::Document(doc)
@@ -394,25 +485,34 @@ async fn collect_download<S>(chunks: S, bounds: DownloadBounds) -> Result<Vec<u8
 where
     S: Stream<Item = Result<Vec<u8>, Error>>,
 {
-    with_timeout("download_media", bounds.timeout_secs, async {
-        futures::pin_mut!(chunks);
-        let mut data = Vec::new();
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk?;
-            let observed = data.len().saturating_add(chunk.len()) as u64;
-            if observed > bounds.max_bytes {
-                return Err(Error::MediaTooLarge {
-                    size_bytes: observed,
-                    max_bytes: bounds.max_bytes,
-                });
-            }
-            data.try_reserve_exact(chunk.len())
-                .map_err(|_| Error::DownloadFailed("raw image allocation failed".into()))?;
-            data.extend_from_slice(&chunk);
-        }
-        Ok(data)
-    })
+    with_timeout(
+        "download_media",
+        bounds.timeout_secs,
+        collect_chunks(chunks, bounds.max_bytes),
+    )
     .await
+}
+
+async fn collect_chunks<S>(chunks: S, max_bytes: u64) -> Result<Vec<u8>, Error>
+where
+    S: Stream<Item = Result<Vec<u8>, Error>>,
+{
+    futures::pin_mut!(chunks);
+    let mut data = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
+        let observed = data.len().saturating_add(chunk.len()) as u64;
+        if observed > max_bytes {
+            return Err(Error::MediaTooLarge {
+                size_bytes: observed,
+                max_bytes,
+            });
+        }
+        data.try_reserve_exact(chunk.len())
+            .map_err(|_| Error::DownloadFailed("raw media allocation failed".into()))?;
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
 }
 
 #[cfg(test)]

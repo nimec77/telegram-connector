@@ -170,7 +170,7 @@ impl<T: TelegramClientTrait + 'static, R: RateLimiterTrait + 'static> McpServer<
         )
     }
 
-    /// Initialize optional private preview storage without Telegram RPCs.
+    /// Initialize optional private media storage without Telegram RPCs.
     ///
     /// # Errors
     /// Rejects invalid settings and unavailable or non-private storage with safe errors.
@@ -204,6 +204,7 @@ impl<T: TelegramClientTrait + 'static, R: RateLimiterTrait + 'static> McpServer<
             None
         };
         self.media_artifacts_config = config.clone();
+        self.refresh_tool_router();
         Ok(self)
     }
 
@@ -308,6 +309,25 @@ impl<T: TelegramClientTrait + 'static, R: RateLimiterTrait + 'static> McpServer<
     /// storage; use fallible snapshots rather than compatibility emptiness getters.
     pub fn response_buffer(&self) -> Arc<ResponseBuffer> {
         Arc::clone(&self.response_buffer)
+    }
+
+    fn refresh_tool_router(&mut self) {
+        self.tool_router = Self::tool_router();
+        if self.output_format != crate::config::OutputFormat::JsonV1
+            || self.media_artifacts.is_none()
+        {
+            self.tool_router.map.remove("download_message_file");
+        }
+        if !self.sending_enabled() {
+            self.tool_router
+                .map
+                .retain(|name, _| !impl_send::send_name(name));
+        }
+        if self.output_format == crate::config::OutputFormat::Legacy {
+            for route in self.tool_router.map.values_mut() {
+                route.attr.output_schema = None;
+            }
+        }
     }
 
     /// `tools/list` payload with SEP-2549 cache hints. The tool list is static
@@ -466,6 +486,7 @@ mod impl_legacy;
 mod impl_links;
 mod impl_media;
 mod impl_message_batch;
+mod impl_original_file;
 mod impl_recovery;
 mod impl_resolve;
 mod impl_resources;
@@ -475,6 +496,21 @@ mod impl_status;
 
 #[tool_router]
 impl<T: TelegramClientTrait + 'static, R: RateLimiterTrait + 'static> McpServer<T, R> {
+    #[tool(name = "download_message_file", description = "Download the full original Telegram attachment, including video and audio. A photo returns the largest downloadable still. Request a private resource (default, up to 6 MiB), a local file, or both. File delivery requires explicit export permission. Charged media_download_cost tokens.",
+        input_schema = crate::mcp::tools::types::contract::recoverable_schema(rmcp::handler::server::common::schema_for_input::<crate::mcp::tools::types::original_file::DownloadMessageFileRequest>().expect("request schema is an object")),
+        output_schema = crate::mcp::tools::types::contract::output_schema::<crate::mcp::tools::types::original_file::DownloadedFile>(),
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = true))]
+    async fn download_message_file_wire(
+        &self,
+        arguments: rmcp::model::JsonObject,
+        id: RequestId,
+    ) -> CallToolResult {
+        use crate::mcp::tools::types::contract::{decode, render};
+        let invocation = ToolInvocation::start("download_message_file", id);
+        let result = async { self.download_message_file_data(decode(arguments)?).await }.await;
+        render(self.output_format, invocation.finish(result))
+    }
+
     #[tool(name = "send_message", description = "Send plain text immediately as the authenticated Telegram account. Requires enabled canonical sending. One recipient; use a unique recovery_key. Unknown delivery must not be automatically retried. Telegram applies ordinary channel posting identity; no sender override is offered.",
         input_schema = crate::mcp::tools::types::contract::recoverable_schema(rmcp::handler::server::common::schema_for_input::<crate::mcp::tools::types::sending::SendMessageRequest>().expect("request schema is an object")),
         output_schema = crate::mcp::tools::types::contract::send_output_schema(),

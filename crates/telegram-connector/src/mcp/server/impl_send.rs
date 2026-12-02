@@ -88,17 +88,6 @@ impl<T: TelegramClientTrait + 'static, R: RateLimiterTrait + 'static> McpServer<
         }
         Ok(())
     }
-    pub(super) fn refresh_tool_router(&mut self) {
-        self.tool_router = Self::tool_router();
-        if !self.sending_enabled() {
-            self.tool_router.map.retain(|name, _| !send_name(name));
-        }
-        if self.output_format == OutputFormat::Legacy {
-            for route in self.tool_router.map.values_mut() {
-                route.attr.output_schema = None;
-            }
-        }
-    }
     fn sending_policy(&self) -> Result<&SendingRuntimeConfig, SendFailure> {
         self.validate_sending_mode()?;
         self.sending_config

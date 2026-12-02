@@ -1,11 +1,11 @@
 # Media artifacts and DeepSeek Harness
 
-The two media tools in the local `telegram-mcp` stdio connector can retain their
-processed JPEG previews in a private, bounded per-process store. Every delivery mode
-returns the inline preview. Each artifact contains the selected photo variant or
-video thumbnail after preview processing.
+The local `telegram-mcp` stdio connector can retain processed JPEG previews and
+original Telegram attachments in a private, bounded per-process store. The preview
+tools return an inline JPEG in every delivery mode. Use `download_message_file` for
+the bytes of the attachment.
 
-The HTTP gateway uses caller-scoped preview resource links. See
+The HTTP gateway uses caller-scoped resource links for previews and originals. See
 [hosted media retrieval](hosted-services.md#read-preview-and-send).
 
 ## Enable the store
@@ -30,13 +30,41 @@ in [README](../README.md#configuration). A custom config file does not relocate 
 Enabling artifacts requires verified Unix ownership/mode checks; other platforms refuse
 the opt-in while retaining default inline behavior. Validation has run on macOS.
 
-Limits are per server process: TTL 1–3600 seconds, 1–1000 entries, and 1–1073741824
-total JPEG bytes. The defaults above are 10 minutes, 100 entries and 256 MiB. Each stored
-JPEG is limited to 20 MiB. Existing preview/download/response budgets still apply.
+Limits are per server process. Originals and previews share a TTL of 1–3600 seconds,
+1–1000 entries, and 1–1073741824 stored bytes. The defaults above are 10 minutes,
+100 entries and 256 MiB. Each processed JPEG is limited to 20 MiB.
 `check_mcp_status` reports configuration, read limits and reserved usage, including
 unavailable-state information; it exposes neither paths nor a cache catalog.
 
-## Request delivery
+## Download an original file
+
+Enable the store and use the default `json_v1` output mode. Call `download_message_file`
+with the channel and message ID. Videos, round videos, animations, music, voice notes,
+stickers and documents retain their Telegram file bytes. For a photo, the tool downloads
+the largest still variant Telegram makes available.
+
+```json
+{"name":"download_message_file","arguments":{"channel_id":"100","message_id":42}}
+```
+
+Read `data.resource_uri` with `resources/read`, then base64-decode `contents[0].blob`
+to obtain the file. The result includes the MIME type, byte count and original display
+filename when available. Resource reads accept up to 6 MiB.
+
+To download a larger attachment on the same host, enable `file_export_enabled`
+and request a file path.
+
+```json
+{"name":"download_message_file","arguments":{"channel_id":"100","message_id":42,"delivery":"file"}}
+```
+
+Open or copy `data.file_path` before expiry. The store generates a private `.bin` path. Use the
+returned MIME type and optional `file_name` when saving your own copy. Local exports
+obey `[telegram] max_download_bytes` (20 MiB by default, configurable up to 80 MiB)
+and the store's byte quota. With `delivery: "resource_and_file"`, the file path
+also works above the 6 MiB resource-read limit.
+
+## Request preview delivery
 
 Use canonical `[server] output_format = "json_v1"` (the default). Both
 `get_message_media` and `get_messages_media_batch` accept these four choices:
@@ -72,13 +100,13 @@ have no image/artifact indices. See [the tool contract](tool-contract.md).
 
 ## Resource URI versus file path
 
-Use `resources/read` with the exact `telegram-media://artifact/<48 lowercase hex>` URI.
+Use `resources/read` with the exact returned URI. Preview URIs start with
+`telegram-media://artifact/` and original attachments use `telegram-media://file/`.
 For example, a client's resource adapter receives `{"server":"telegram","uri":"<returned resource_uri>"}`.
-The URI is an opaque cache handle, not a filesystem address. Reads return JPEG base64
-in `contents[].blob`, without a Telegram RPC or account charge. Discovery lists are
-empty; no subscriptions or change notifications are advertised.
+The response contains the MIME type and base64 bytes in `contents[].blob`. Local reads
+use the cache and spend no Telegram tokens. Resource discovery lists are empty.
 
-Resource reads allow at most 6 MiB of JPEG (8 MiB base64), with a five-second deadline
+Resource reads allow at most 6 MiB of file data (8 MiB base64), with a five-second deadline
 including blocking-worker admission. Larger cached previews require an explicit file
 mode or a new, explicitly requested smaller preview. MCP 2026-07-28 responses
 include private cache hints bounded by the remaining TTL.
@@ -125,7 +153,7 @@ was exercised; those remain separate operational checks.
 
 ## Ownership, lifetime and cleanup
 
-Use a dedicated empty private root: directories are 0700, generated JPEGs and the process
+Use a dedicated empty private root: directories are 0700, generated files and the process
 lock are 0600. Existing permissions are verified without widening them. The server rejects
 symlinks at the leaf root and linked/nonregular artifact entries. Safe ancestor aliases
 are canonicalized; physical ancestry must satisfy the ownership, mode and macOS ACL

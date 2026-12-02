@@ -93,7 +93,7 @@ impl<T: TelegramClientTrait + 'static, R: RateLimiterTrait + 'static> McpServer<
             use base64::Engine as _;
             let read = store.read(&lookup, MAX_RESOURCE_BYTES)?;
             let blob = base64::engine::general_purpose::STANDARD.encode(read.bytes);
-            Ok::<_, StoreError>((blob, read.expires_at))
+            Ok::<_, StoreError>((blob, read.mime_type, read.expires_at))
         });
         let timeout = || {
             ErrorData::new(
@@ -102,18 +102,19 @@ impl<T: TelegramClientTrait + 'static, R: RateLimiterTrait + 'static> McpServer<
                 Some(serde_json::json!({"code":"artifact_timeout"})),
             )
         };
-        let (blob, expires_at) = tokio::time::timeout_at(deadline, job)
+        let (blob, mime_type, expires_at) = tokio::time::timeout_at(deadline, job)
             .await
             .map_err(|_| timeout())?
             .map_err(|_| resource_error(StoreError::Unavailable))?
             .map_err(resource_error)?;
-        complete_read(uri, blob, expires_at, deadline, version)
+        complete_read(uri, blob, mime_type, expires_at, deadline, version)
     }
 }
 
 fn complete_read(
     uri: String,
     blob: String,
+    mime_type: String,
     expires_at: Instant,
     deadline: Instant,
     version: Option<ProtocolVersion>,
@@ -130,7 +131,7 @@ fn complete_read(
         return Err(resource_error(StoreError::Missing));
     }
     let mut result = ReadResourceResult::new(vec![
-        ResourceContents::blob(blob, uri).with_mime_type("image/jpeg"),
+        ResourceContents::blob(blob, uri).with_mime_type(mime_type),
     ]);
     if modern(version) {
         result.ttl_ms = Some(
@@ -159,6 +160,7 @@ mod tests {
             let error = complete_read(
                 "sensitive handle".into(),
                 "aGVsbG8=".into(),
+                "image/jpeg".into(),
                 expiry,
                 deadline,
                 Some(ProtocolVersion::V_2026_07_28),
@@ -169,6 +171,7 @@ mod tests {
         let result = complete_read(
             "sensitive handle".into(),
             "aGVsbG8=".into(),
+            "image/jpeg".into(),
             now + Duration::from_millis(19),
             now + Duration::from_secs(5),
             Some(ProtocolVersion::V_2026_07_28),

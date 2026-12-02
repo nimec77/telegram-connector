@@ -124,6 +124,9 @@ pub enum Error {
         /// Observed media type in the existing caller-facing vocabulary.
         media_type: String,
     },
+    /// The message has no downloadable photo or document attachment.
+    #[error("message has no downloadable attachment")]
+    NoDownloadableMedia,
     /// Media transfer, decode or encode failure.
     #[error("media download failed: {0}")]
     DownloadFailed(String),

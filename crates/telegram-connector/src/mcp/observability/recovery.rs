@@ -1,5 +1,5 @@
 //! Explicit, bounded caller-selected recovery separate from diagnostic history.
-use super::{BufferedResponse, OVERSIZED_PAYLOAD_STUB, ResponseBuffer};
+use super::{BufferedResponse, ResponseBuffer};
 use crate::error::{Error, StateUnavailable};
 use std::sync::Arc;
 use std::time::Duration;
@@ -123,9 +123,7 @@ impl ResponseBuffer {
 
 impl RecoveryReservation {
     pub(crate) fn complete(mut self, mut response: BufferedResponse) -> Result<(), Error> {
-        if response.payload.len() > self.buffer.max_payload_bytes {
-            response.payload = OVERSIZED_PAYLOAD_STUB.into();
-        }
+        response.prepare_for_retention(self.buffer.max_payload_bytes);
         let mut entries = self
             .buffer
             .keyed

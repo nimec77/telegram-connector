@@ -169,6 +169,21 @@ Use the API bearer in an Authorization header. Channel IDs are positive decimal 
 
 `POST /v1/media/previews` accepts a channel, message IDs and an optional maximum dimension (default 1280 px, clamped to 64–2048). Successful items carry an opaque handle and JPEG metadata. An item can fail independently. Fetch a successful result at `GET /v1/media/{handle}` under the same caller and current grant. Handles expire within five minutes or at credential expiry. The MCP equivalents return `telegram-media://preview/{handle}` links that clients read using `resources/read`. Opening a link checks authorization again.
 
+To download one full attachment, call `POST /v1/media/files` with a read-authorized
+API bearer and the channel-local message ID.
+
+```json
+{"channel_id":"42","message_id":123}
+```
+
+The response includes `handle`, `mime_type`, `size_bytes` and an optional display
+filename. Fetch `GET /v1/media/files/{handle}` with the same caller credentials
+to receive the binary file. Original downloads support up to 6 MiB, subject to
+the configured Telegram download limit. The handle expires within five minutes
+or at credential expiry. Opening it checks the current grant and channel access.
+MCP clients call `download_message_file` with the same arguments, then read the
+returned `data.resource_uri` using `resources/read` and base64-decode the blob.
+
 Sending requires `hosted.sending_enabled`, the originating client's account-generation `send_enabled` grant and an API or MCP credential with `telegram.send`. A send-only client can target any supported peer writable by that linked account, including a peer outside its read grant. Choose the recipient per call. Send plain text with `POST /v1/messages/send` or the MCP `send_message` tool.
 
 ```json
@@ -426,7 +441,7 @@ gateway origin. [MCP Streamable HTTP](https://modelcontextprotocol.io/specificat
 
 `tools/list` reflects current grants, and every call rechecks them before
 submitting its API operation. Read `structuredContent` or its matching first
-text block. A media preview can add resource links after that block. Continuous
+text block. Media downloads can add resource links after that block. Continuous
 subscriptions use the API's SSE endpoint.
 
 ## Installation verification

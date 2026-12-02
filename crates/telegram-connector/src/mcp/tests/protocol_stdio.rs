@@ -499,3 +499,7 @@ async fn artifact_media_wire_matches_advertised_schema_and_text_across_protocols
         wire.close().await;
     }
 }
+
+#[cfg(unix)]
+#[path = "original_files.rs"]
+mod original_files;

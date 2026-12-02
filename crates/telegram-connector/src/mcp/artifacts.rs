@@ -1,4 +1,4 @@
-//! Private process-owned processed JPEG artifacts.
+//! Private process-owned media artifacts.
 //!
 //! Call synchronous operations only inside `runtime::image_job`. Started blocking writes retain
 //! their slot through cancellation and may finish as bounded entries without a delivered handle.
@@ -26,19 +26,30 @@ pub(crate) struct StoreConfig {
     pub(crate) max_entries: usize,
     pub(crate) max_bytes: u64,
 }
-#[derive(Debug)]
 pub(crate) struct StoredArtifact {
     pub(crate) uri: String,
     pub(crate) path: PathBuf,
     pub(crate) size_bytes: usize,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
     pub(crate) expires_at: crate::UtcTimestamp,
 }
-#[derive(Debug)]
+impl std::fmt::Debug for StoredArtifact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredArtifact")
+            .field("size_bytes", &self.size_bytes)
+            .finish_non_exhaustive()
+    }
+}
 pub(crate) struct ArtifactRead {
     pub(crate) bytes: Vec<u8>,
+    pub(crate) mime_type: String,
     pub(crate) expires_at: tokio::time::Instant,
+}
+impl std::fmt::Debug for ArtifactRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArtifactRead")
+            .field("size_bytes", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct StoreSnapshot {
@@ -57,6 +68,7 @@ pub(crate) enum StoreError {
     Unavailable,
 }
 const PREFIX: &str = "telegram-media://artifact/";
+pub(crate) const ORIGINAL_URI_PREFIX: &str = "telegram-media://file/";
 const MAX_JPEG_BYTES: usize = 20 * 1024 * 1024;
 /// A response-owned eviction pin. Dropping it performs no locking, I/O or task scheduling.
 /// The store keeps only a Weak token, so cancellation releases capacity even after a worker
@@ -74,6 +86,7 @@ impl ArtifactPin {
 struct Entry {
     uri: String,
     file: OwnedFile,
+    mime_type: String,
     expires: Instant,
     pin: Weak<ArtifactPin>,
 }
@@ -175,13 +188,34 @@ impl ArtifactStore {
         width: u32,
         height: u32,
     ) -> Result<(StoredArtifact, Arc<ArtifactPin>), StoreError> {
-        let mut guard = self.state()?;
-        let state = guard.as_mut().ok_or(StoreError::Unavailable)?;
-        if bytes.len() > MAX_JPEG_BYTES || bytes.len() as u64 > self.config.max_bytes {
+        if bytes.len() > MAX_JPEG_BYTES {
             return Err(StoreError::TooLarge);
         }
         if bytes.is_empty() || width == 0 || height == 0 {
             return Err(StoreError::Unavailable);
+        }
+        self.insert_bytes(bytes, PREFIX, "jpg", "image/jpeg")
+    }
+
+    pub(crate) fn insert_original(
+        &self,
+        bytes: &[u8],
+        mime_type: &str,
+    ) -> Result<(StoredArtifact, Arc<ArtifactPin>), StoreError> {
+        self.insert_bytes(bytes, ORIGINAL_URI_PREFIX, "bin", mime_type)
+    }
+
+    fn insert_bytes(
+        &self,
+        bytes: &[u8],
+        prefix: &str,
+        extension: &str,
+        mime_type: &str,
+    ) -> Result<(StoredArtifact, Arc<ArtifactPin>), StoreError> {
+        let mut guard = self.state()?;
+        let state = guard.as_mut().ok_or(StoreError::Unavailable)?;
+        if bytes.len() as u64 > self.config.max_bytes {
+            return Err(StoreError::TooLarge);
         }
         self.verify_contents(state)?;
         self.cleanup_expired(state)?;
@@ -197,8 +231,8 @@ impl ArtifactStore {
             remove_entry(state, index, self.uid)?;
         }
         let id = random_id()?;
-        let uri = format!("{PREFIX}{id}");
-        let path = self.config.root.join(format!("{id}.jpg"));
+        let uri = format!("{prefix}{id}");
+        let path = self.config.root.join(format!("{id}.{extension}"));
         // Reserve before touching disk; a failed create may still have created an empty inode.
         state.bytes += bytes.len() as u64;
         let (mut file, mut handle) =
@@ -248,6 +282,7 @@ impl ArtifactStore {
         state.entries.push_back(Entry {
             uri: uri.clone(),
             file,
+            mime_type: mime_type.to_owned(),
             expires,
             pin: Arc::downgrade(&pin),
         });
@@ -256,8 +291,6 @@ impl ArtifactStore {
                 uri,
                 path,
                 size_bytes: bytes.len(),
-                width,
-                height,
                 expires_at,
             },
             pin,
@@ -288,6 +321,7 @@ impl ArtifactStore {
         }
         Ok(ArtifactRead {
             bytes,
+            mime_type: entry.mime_type.clone(),
             expires_at: entry.expires,
         })
     }
@@ -418,7 +452,10 @@ fn random_id() -> Result<String, StoreError> {
     Ok(id)
 }
 fn validate_uri(uri: &str) -> Result<(), StoreError> {
-    let id = uri.strip_prefix(PREFIX).ok_or(StoreError::InvalidUri)?;
+    let id = uri
+        .strip_prefix(PREFIX)
+        .or_else(|| uri.strip_prefix(ORIGINAL_URI_PREFIX))
+        .ok_or(StoreError::InvalidUri)?;
     if id.len() != 48
         || !id
             .bytes()

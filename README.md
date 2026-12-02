@@ -23,8 +23,8 @@ advertises tools according to the caller's current grants. [Output contract](doc
   subscribed channel, or a fan-out of up to 20 subscribed channels
 - **Recent history by time window** (no search query needed), with media-type filtering,
   date ranges, album collapsing, and drift-free pagination cursors
-- **Media retrieval** — photos and video thumbnails returned as MCP image content blocks,
-  downscaled to fit configurable byte budgets
+- **Media retrieval** — get JPEG previews or download the full video, audio recording,
+  voice note, or document attached to a message. [Original file downloads](docs/media-artifacts.md#download-an-original-file)
 - **Voice transcription** via Telegram's server-side API (requires Telegram Premium;
   `check_mcp_status` reports `data.premium` when the cached observation is known)
 - **Channel tools** — subscribed-channel listing, public directory search, batch identifier
@@ -101,7 +101,7 @@ phone_number = "+1234567890"
 [rate_limiting]
 # max_tokens = 60
 # refill_rate = 2.0                # Tokens per second; must be > 0.
-# media_download_cost = 3        # Tokens charged per image returned by media tools.
+# media_download_cost = 3        # Token cost for a single media download.
 
 [limits]
 # response_byte_budget = 40000           # Byte cap per message-stream response; over-budget
@@ -199,8 +199,8 @@ This catalog describes the local stdio connector. See the operator guide for the
 
 Required parameters are marked `*`. Tool schemas are self-describing over MCP; this table
 summarizes the default `json_v1` output. Legacy mode retains historical text shapes.
-There are 16 default tools; the two sending tools appear only when canonical sending
-is explicitly enabled.
+There are 16 default tools. In canonical mode, enabling the private artifact store adds
+`download_message_file`. Enabling sending adds two send tools.
 
 | Tool | Purpose | Key parameters |
 |------|---------|----------------|
@@ -214,6 +214,7 @@ is explicitly enabled.
 | `get_message_by_link` | Resolve a t.me message link straight to the full message object (costs 1 token). | `link`* (`https://t.me/username/12345`, `https://t.me/c/channel_id/12345`, `t.me/username/12345`) |
 | `get_last_responses` | Recover only explicit caller keys in json_v1; last-N remains a legacy diagnostic. Images are omitted unless requested. No Telegram RPCs. | `recovery_keys` (required in json_v1), `n` (legacy), `include_binary` |
 | `get_message_media` | Return a message's photo (or video thumbnail) as an MCP image content block (JPEG, downscaled) plus a JSON metadata text block. | `channel_id`*, `message_id`*, `max_dimension` (longest side px, clamped 64–2048), `delivery` (see [media artifacts](docs/media-artifacts.md)) |
+| `download_message_file` (opt-in) | Download one original attachment. Returns file metadata and a private MCP resource link or local file path. | `channel_id`*, `message_id`*, `delivery` (default `resource`, also `file` or `resource_and_file`) |
 | `get_messages_media_batch` | Fetch photos/thumbnails for up to 10 messages from one channel in one call; returns a JSON envelope followed by indexed image blocks (legacy mode retains image/metadata pairs). | `channel_id`*, `message_ids`* (1–10, deduped), `max_dimension`, `delivery` |
 | `transcribe_voice_message` | Transcribe a voice message or video note via Telegram's server-side API (requires Telegram Premium; costs 5 tokens by default). | `channel_id`*, `message_id`*, `timeout_seconds` (default cap 120; configurable in `[transcription]`) |
 | `search_public_channels` | Search Telegram's public directory (`contacts.search`) for channels/groups beyond your subscriptions. | `query`*, `limit` |
@@ -230,7 +231,7 @@ and safe recovery after uncertain delivery.
 
 ### Behavior notes
 
-- **Tool output migration:** the 16 default tools and optional sending tools use a versioned JSON envelope in
+- **Tool output migration:** canonical tools use a versioned JSON envelope in
   `structuredContent` and matching text: `schema_version: "1"`, with exactly one of
   `data` or `error` non-null. Channel/user IDs are decimal strings; message IDs remain
   integers. Tool errors carry stable codes and set `isError: true`; partial successes

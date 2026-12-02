@@ -10,7 +10,7 @@ pub struct Config {
     /// Explicit opt-in outgoing message/media policy.
     #[serde(default)]
     pub sending: SendingConfig,
-    /// Optional private processed-preview storage.
+    /// Optional private storage for JPEG previews and original Telegram attachments.
     #[serde(default)]
     pub media_artifacts: MediaArtifactsConfig,
     /// MTProto session, credentials, download bounds and RPC budgets.
@@ -203,7 +203,7 @@ impl Default for ObservabilityConfig {
     }
 }
 
-/// Private processed-JPEG cache and optional local export settings.
+/// Private cache and local export settings for processed previews and original attachments.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct MediaArtifactsConfig {

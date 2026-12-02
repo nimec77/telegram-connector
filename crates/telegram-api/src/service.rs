@@ -54,6 +54,7 @@ pub use browser_auth::BrowserConfig;
 
 const MAX_IN_FLIGHT: usize = 256;
 const MAX_BODY_BYTES: usize = 16 * 1024;
+const ORIGINAL_FILE_PATH: &str = "/v1/media/files";
 
 tokio::task_local! {
     static REQUEST_DEADLINE: tokio::time::Instant;
@@ -222,6 +223,8 @@ fn build_router(
             .route("/v1/messages/send-media", post(sends::media))
             .route("/v1/uploads", post(uploads::upload))
             .route("/v1/media/previews", post(media::previews))
+            .route(ORIGINAL_FILE_PATH, post(media::create_file))
+            .route("/v1/media/files/{handle}", get(media::download_file))
             .route("/v1/media/{handle}", get(media::download))
             .route(
                 "/v1/account/link",
@@ -261,10 +264,18 @@ async fn admit(State(state): State<Arc<ServiceState>>, request: Request, next: N
     let Ok(_permit) = state.admission.try_acquire() else {
         return ApiError::new(ErrorCode::RateLimited).into_response();
     };
-    let seconds = state
-        .hosted
-        .as_ref()
-        .map_or(30, |hosted| hosted.config.request_seconds);
+    let original_file =
+        request.method() == Method::POST && request.uri().path() == ORIGINAL_FILE_PATH;
+    let seconds = state.hosted.as_ref().map_or(30, |hosted| {
+        let config = &hosted.config;
+        if original_file {
+            config
+                .request_seconds
+                .min(config.telegram.timeouts.download_secs)
+        } else {
+            config.request_seconds
+        }
+    });
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
     REQUEST_DEADLINE
         .scope(deadline, async move {
@@ -285,7 +296,14 @@ async fn admit(State(state): State<Arc<ServiceState>>, request: Request, next: N
             } else {
                 request
             };
-            next.run(request).await
+            let handler = next.run(request);
+            if original_file {
+                tokio::time::timeout_at(deadline, handler)
+                    .await
+                    .unwrap_or_else(|_| ApiError::new(ErrorCode::Timeout).into_response())
+            } else {
+                handler.await
+            }
         })
         .await
 }
