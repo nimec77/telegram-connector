@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.1] - 2026-12-07
+
 ### Changed
 
 - Update rmcp and rmcp-macros to 3.12.1, including upstream fixes for peer
