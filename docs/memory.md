@@ -6,8 +6,8 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
 
 ## Current state
 
-- **Current workspace release is 0.30.0 (2026-11-27).** The annotated tag points to
-  `4e6a91d`. Hosted services arrived in 0.27.0. The workspace
+- **Current workspace version is 0.33.0 (2026-12-02).** The annotated tag points to
+  `d9f5f53`. Hosted services arrived in 0.27.0. The workspace
   places all four packages under `crates/`. The stdio connector is the default
   member at `crates/telegram-connector`; install from that path. The core, stateful
   API and independent HTTP MCP gateway share the root lockfile. The completed plan and design are archived in
@@ -159,7 +159,8 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
   without a size hint so underreported Telegram sizes cannot truncate the transfer.
   Check the declared size before transfer and count observed bytes through EOF.
   Local exports share artifact quota and TTL. Hosted handles bind to the caller,
-  account generation, grant revision and media kind. [Media guide](media-artifacts.md#download-an-original-file)
+  account generation, grant revision and media kind. The completed design and
+  plan are archived in Git at `d6f8cd6`. [Media guide](media-artifacts.md#download-an-original-file)
 
 - **Task 8 output/recovery:** message budgets measure complete serialized JSON-RPC,
   including identity, real request IDs and duplicated JSON fallback. Metadata-only overflow
