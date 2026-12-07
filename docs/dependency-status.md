@@ -14,6 +14,27 @@ checks all passed.
 [rmcp-macros 3.12.0](https://crates.io/crates/rmcp-macros/3.12.0) ·
 [Transport features and checks](maintenance.md)
 
+On 2026-12-07 the workspace advanced both SDK packages to **3.12.1**.
+The patch keeps peer messaging active during response drain and improves
+bootstrap notification handling. The connector retains its bounded raw-frame
+transport and explicitly advertised capabilities; the gateway remains stateless.
+SDK default features stay disabled.
+[Upstream release](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.12.1)
+
+The fresh audit also identified two advisories in the previously locked
+serde_json 1.0.154 and a yanked pin-project-lite 0.2.18. All four workspace
+packages now require serde_json **1.0.157** or later in the 1.x line, and the
+lockfile resolves pin-project-lite **0.2.19**. Only these two packages and the
+two SDK packages changed versions; the graph remains at 439 packages (435
+external), with no Chrono and unchanged Git sources.
+[RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html) ·
+[RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)
+
+On macOS, the final lockfile passed `just check` (1,376 tests and doctests,
+17 ignored), the modern and legacy offline stdio process and client fixtures,
+the hosted gateway suite, the gateway production dependency boundary, 57 browser
+controller tests, 31 dependency policy fixtures, and fresh `just security`.
+
 The hosted API and gateway now require `url` **2.5.9** or later in the 2.x
 line. The lockfile resolves **2.5.9** and its `form_urlencoded` dependency
 **1.2.3**. This clears the URL origin calculation advisory.

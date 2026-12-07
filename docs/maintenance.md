@@ -17,7 +17,7 @@ approved. Any future exception must identify the advisory, affected scope, reaso
 named owner, expiry and tracking issue. Offline compile checks do not replace fresh
 advisory data.
 
-The workspace uses rmcp 3.12.0 from crates.io with default features disabled.
+The workspace uses rmcp 3.12.1 from crates.io with default features disabled.
 The production stdio connector selects `base64`, `macros`, and `server`. Its
 loopback fixture adds
 `transport-streamable-http-server` in dev dependencies. The production gateway

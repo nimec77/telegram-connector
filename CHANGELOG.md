@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Update rmcp and rmcp-macros to 3.12.1, including upstream fixes for peer
+  messaging while responses drain. The workspace remains Chrono-free.
+- Replace the yanked pin-project-lite 0.2.18 with 0.2.19 in the lockfile.
+
+### Security
+
+- Require serde_json 1.0.157 or later in the 1.x line across all four packages.
+  This resolves [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html)
+  and [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html).
+
 ## [0.33.0] - 2026-12-02
 
 ### Added

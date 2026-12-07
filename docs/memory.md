@@ -14,7 +14,7 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
   Git at merge revision `4618221`. [Workspace specification](workspace-specification.md) ·
   [Operator guide](hosted-services.md) · [Acceptance evidence](validation/2026-11-20-workspace-services.md)
 
-- **The workspace uses crates.io rmcp and rmcp-macros 3.12.0** with SDK
+- **The workspace uses crates.io rmcp and rmcp-macros 3.12.1** with SDK
   default features disabled. The locked graph is Chrono-free. The only Git
   source is Codeberg grammers. [Dependency status](dependency-status.md#published-rmcp-sdk)
 

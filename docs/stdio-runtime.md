@@ -7,7 +7,7 @@ in `params._meta` under the `io.modelcontextprotocol/` prefix. Client identity i
 optional and scoped to the request. Legacy clients send `initialize` with
 2025-11-25, followed by `notifications/initialized`.
 
-The stdio runtime uses crates.io rmcp 3.12.0 with default features disabled.
+The stdio runtime uses crates.io rmcp 3.12.1 with default features disabled.
 [SDK dependency](dependency-status.md#published-rmcp-sdk)
 
 The separately deployed `telegram-mcp-http` gateway uses only the 2026-07-28
