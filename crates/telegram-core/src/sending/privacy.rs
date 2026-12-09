@@ -244,6 +244,7 @@ pub(super) fn secure_private(path: &Path, file: &File, uid: u32) -> Result<(), S
         command.arg("-N").arg(path);
         let _ = utility(command)?;
     }
+    let _ = path;
     let info = identity(&file.metadata().map_err(|_| invalid())?)?;
     if info.uid != uid || info.mode & 0o777 != 0o600 || info.links != 1 {
         return Err(invalid());

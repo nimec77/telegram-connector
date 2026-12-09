@@ -1,6 +1,6 @@
 # Dependency and toolchain maintenance
 
-Normal CI checks Linux and macOS with `nightly-2026-10-31`. It fetches the locked
+Normal CI checks Linux and macOS with `nightly-2026-12-09`. It fetches the locked
 workspace graph, then runs formatting, workspace Clippy, tests, rustdoc, release
 builds, isolated member builds, and the gateway dependency check. It also runs
 the offline stdio process and client probes and the hosted account page fixture.
@@ -69,7 +69,7 @@ updates stay individual. Auto-merge and write-token update workflows are disable
 The workflow linter is actionlint 1.7.12; its Linux release archive SHA256 is pinned
 in CI. Primary references: [checkout v7.0.1](https://github.com/actions/checkout/releases/tag/v7.0.1),
 [rust-toolchain pin](https://github.com/dtolnay/rust-toolchain/commit/683b588c487a69d01f6c6ddf40f036ff682cc2c8),
-[dated nightly manifest](https://static.rust-lang.org/dist/2026-10-31/channel-rust-nightly.toml),
+[dated nightly manifest](https://static.rust-lang.org/dist/2026-12-09/channel-rust-nightly.toml),
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny/releases/tag/0.20.2),
 [actionlint](https://github.com/rhysd/actionlint/releases/tag/v1.7.12).
 

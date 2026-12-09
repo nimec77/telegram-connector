@@ -32,7 +32,7 @@ completed Codex migration and standards-alignment plans are archived in Git hist
 
 ## Local checks
 
-`rust-toolchain.toml` selects `nightly-2026-10-31`, rustfmt and Clippy. Run the full
+`rust-toolchain.toml` selects `nightly-2026-12-09`, rustfmt and Clippy. Run the full
 workspace gate from the repository root.
 
 ```bash

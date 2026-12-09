@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # reviewed 2026-10-16
         with:
-          toolchain: nightly-2026-10-31
+          toolchain: nightly-2026-12-09
           components: rustfmt, clippy
       - name: Fetch locked dependencies
         run: cargo fetch --locked

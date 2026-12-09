@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Update the reproducible local and CI toolchain to nightly-2026-12-09.
+
+### Fixed
+
+- Fix Linux Clippy's unused-parameter error in private upload staging without
+  changing file-permission checks.
+
 ## [0.33.1] - 2026-12-07
 
 ### Changed

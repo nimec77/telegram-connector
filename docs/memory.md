@@ -79,7 +79,7 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
   [Task 9 evidence](validation/2026-11-01-task9-workflows.md), and
   [Rust/S1–S6 assessment](validation/2026-11-01-rust-adoption-acceptance.md).
   There are 16 default tools (18 with canonical sending enabled), json_v1 plus explicit
-  legacy reads. The pinned nightly is 2026-10-31.
+  legacy reads.
 - **Pre-artifact media-test coverage baseline (2026-11-01):** final acceptance reports 82.58%
   library lines (9,301/11,263, unfiltered including inline unit code), with the original
   ops_media.rs at 51.62% (143/277), up from the integrated 0.24.0 baseline of 81.71% overall
@@ -220,7 +220,7 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
   Reuse runtime::image_job's two process-wide CPU permits,
   retained inside started blocking closures. Uncorrelated errors omit id as allowed by
   both dated MCP schemas; do not replace the SDK serializer merely to insert generic
-  JSON-RPC null IDs. Required CI/local nightly is pinned to 2026-10-31 with a separate
+  JSON-RPC null IDs. Required CI/local nightly is pinned to 2026-12-09 with a separate
   scheduled floating-nightly check.
 - **Canonical output:** application `json_v1` is independent of protocol revision.
   Concrete DTOs preserve channel/user IDs as strings, integer message IDs, UTC dates,

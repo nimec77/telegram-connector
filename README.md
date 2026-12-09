@@ -49,7 +49,7 @@ workspace root. The stdio crate is the default Cargo member.
 
 ## Prerequisites
 
-- **Rust** — 2024 edition; `rust-toolchain.toml` pins nightly-2026-10-31 with rustfmt and clippy
+- **Rust** — 2024 edition; `rust-toolchain.toml` pins nightly-2026-12-09 with rustfmt and clippy
 - **Telegram account** with phone number, and API credentials from https://my.telegram.org
 - **Telegram Desktop** — only for the `open_message_in_telegram` tool (macOS only)
 
