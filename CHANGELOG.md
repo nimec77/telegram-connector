@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.2] - 2026-12-09
+
 ### Changed
 
 - Update the reproducible local and CI toolchain to nightly-2026-12-09.
