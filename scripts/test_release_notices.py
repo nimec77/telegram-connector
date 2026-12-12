@@ -1,8 +1,8 @@
 """Offline fixtures for the native release notice generator."""
 
+from pathlib import Path
 import subprocess
 import sys
-from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -38,7 +38,9 @@ other-target-dep = { path = "../../other-target-dep" }
             ("telegram-api", "telegram-api",
              '[features]\nservice = ["dep:service-dep"]\n'
              '[dependencies]\nservice-dep = { path = "../../service-dep", optional = true }\n'),
-            ("telegram-mcp-http", "telegram-mcp-http", ""),
+            ("telegram-mcp-http", "telegram-mcp-http",
+             '[dependencies]\nnormal-dep = { path = "../../normal-dep" }\n'
+             'gateway-dep = { path = "../../gateway-dep" }\n'),
         ]
         for package, binary, extra in packages:
             self.write(
@@ -48,14 +50,17 @@ other-target-dep = { path = "../../other-target-dep" }
             )
             self.write(f"workspace/{package}/main.rs", "fn main() {}\n")
         self.write("workspace/telegram-connector/build.rs", "fn main() {}\n")
-        for name in ("normal-dep", "build-dep", "dev-dep", "service-dep", "other-target-dep"):
+        dependencies = (
+            "normal-dep", "build-dep", "dev-dep", "service-dep", "gateway-dep", "other-target-dep",
+        )
+        for name in dependencies:
             self.write(
                 f"{name}/Cargo.toml",
                 f'[package]\nname = "{name}"\nversion = "1.0.0"\n'
-                'edition = "2024"\nlicense = "MIT"\n',
+                'edition = "2024"\nlicense-file = "legal/terms"\n',
             )
             self.write(f"{name}/src/lib.rs", "")
-            self.write(f"{name}/LICENSE", f"License text for {name}.\n")
+            self.write(f"{name}/legal/terms", f"License text for {name}.\n")
         subprocess.run(
             ["cargo", "generate-lockfile", "--offline"],
             cwd=self.workspace, check=True, capture_output=True, timeout=30,
@@ -79,8 +84,9 @@ other-target-dep = { path = "../../other-target-dep" }
         result = self.run_generator()
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("License text for normal-dep.", result.stdout)
+        self.assertEqual(result.stdout.count("License text for normal-dep."), 1)
         self.assertIn("License text for service-dep.", result.stdout)
+        self.assertIn("License text for gateway-dep.", result.stdout)
         self.assertIn("License text for build-dep.", result.stdout)
         self.assertIn("Vendored license © Example.", result.stdout)
         self.assertIn("Additional notice.", result.stdout)
@@ -88,7 +94,11 @@ other-target-dep = { path = "../../other-target-dep" }
         self.assertNotIn("License text for other-target-dep.", result.stdout)
 
     def test_missing_primary_license_fails_before_emitting_notices(self):
-        (self.root / "normal-dep/LICENSE").unlink()
+        self.write(
+            "normal-dep/Cargo.toml",
+            '[package]\nname = "normal-dep"\nversion = "1.0.0"\n'
+            'edition = "2024"\nlicense = "MIT"\n',
+        )
         self.write("normal-dep/vendor/LICENSE", "Vendored license.\n")
 
         result = self.run_generator()

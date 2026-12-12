@@ -1,5 +1,6 @@
 """Exercise the release helper on disposable workspace fixtures."""
 
+import hashlib
 from pathlib import Path
 import platform
 import subprocess
@@ -99,3 +100,51 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("platform", self.helper(
             "package", "v1.2.3", wrong, "notices", "assets", success=False,
         ))
+
+    def prepare_assets(self, notes=""):
+        (self.root / "CHANGELOG.md").write_text(
+            "## [Unreleased]\n\nFuture work\n\n"
+            f"## [1.2.3] - 2026-12-12\n\n{notes}\n\n"
+            "## [1.2.2] - 2026-12-11\n\nOld work\n"
+        )
+        assets = self.root / "assets"
+        assets.mkdir()
+        for label in ("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64"):
+            for name in PROGRAMS:
+                (assets / f"{name}-v1.2.3-{label}.tar.gz").write_bytes(name.encode())
+        return assets
+
+    def test_checksums_cover_every_archive_and_notes_cover_only_this_version(self):
+        assets = self.prepare_assets("### Added\n\n- A feature")
+        self.helper("collect", "v1.2.3", "assets")
+        lines = (assets / "SHA256SUMS").read_text().splitlines()
+        self.assertEqual(len(lines), 12)
+        self.assertEqual(lines, sorted(lines, key=lambda line: line.split()[1]))
+        for line in lines:
+            digest, filename = line.split("  ")
+            self.assertEqual(digest, hashlib.sha256((assets / filename).read_bytes()).hexdigest())
+        notes = (assets / "notes.md").read_text()
+        self.assertIn("- A feature", notes)
+        self.assertNotIn("Future work", notes)
+        self.assertNotIn("Old work", notes)
+
+    def test_empty_changelog_section_still_has_installation_guidance(self):
+        assets = self.prepare_assets()
+        self.helper("collect", "v1.2.3", "assets")
+        notes = (assets / "notes.md").read_text()
+        self.assertIn("SHA256SUMS", notes)
+        self.assertIn("v1.2.3", notes)
+        self.assertNotIn("Old work", notes)
+
+    def test_missing_extra_or_empty_asset_cannot_produce_a_manifest(self):
+        assets = self.prepare_assets()
+        for extra in ("config.toml", "telegram-mcp-v1.2.2-linux-arm64.tar.gz"):
+            (assets / extra).write_bytes(b"extra")
+            self.assertIn(extra, self.helper("collect", "v1.2.3", "assets", success=False))
+            (assets / extra).unlink()
+        bad = assets / "telegram-api-v1.2.3-macos-x86_64.tar.gz"
+        bad.write_bytes(b"")
+        self.assertIn(bad.name, self.helper("collect", "v1.2.3", "assets", success=False))
+        bad.unlink()
+        self.assertIn(bad.name, self.helper("collect", "v1.2.3", "assets", success=False))
+        self.assertFalse((assets / "SHA256SUMS").exists())
