@@ -48,8 +48,6 @@ jobs:
       matrix:
         include:
           - { runner: ubuntu-22.04, platform: linux-x86_64 }
-          - { runner: ubuntu-22.04-arm, platform: linux-arm64 }
-          - { runner: macos-15-intel, platform: macos-x86_64 }
           - { runner: macos-15, platform: macos-arm64 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -100,7 +98,7 @@ jobs:
         with:
           pattern: native-*
           path: dist
-      - name: Require all twelve archives and prepare checksums and release notes
+      - name: Check the complete archive set and prepare checksums and release notes
         env:
           TAG: ${{ needs.version.outputs.tag }}
         run: python3 scripts/release.py collect "$TAG" dist
@@ -134,7 +132,7 @@ jobs:
         run: |
           export LC_ALL=C
           archives=(*.tar.gz)
-          [[ ${#archives[@]} -eq 12 ]]
+          [[ ${#archives[@]} -eq 6 ]]
           sha256sum "${archives[@]}" | diff - SHA256SUMS
           remote=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha)
           if [[ "$remote" != "$BUILT_SHA" ]]; then

@@ -158,6 +158,6 @@ or `no-push` to stop after local validation; dry runs create no commits or tags.
 Pushing a new stable tag containing the [binary release workflow](maintenance.md#binary-releases)
 starts builds and prepares a GitHub draft. A normal stable bump waits for the
 tag's release, CI and security checks, verifies the draft against the build,
-publishes it and downloads all 12 archives again to verify public availability
+publishes it and downloads all six archives again to verify public availability
 and checksums. Use `draft-only` to stop before publishing or `tag-only` to stop
 after tag verification. Branch pushes and merges require their own scope.

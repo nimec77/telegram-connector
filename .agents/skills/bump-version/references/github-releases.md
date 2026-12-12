@@ -24,8 +24,9 @@ Match **both** the exact tag in `headBranch` and the commit in `headSha`.
 Check **Binary releases**, **CI** and **Security and dependency policy**.
 Allow for scheduling delay. Poll every 30–60 seconds until all three succeed
 or a run fails, with a 90-minute overall limit. Check the binary run's jobs
-with `gh run view "$run" -R "$repo" --json jobs,url` for four successful
-packages, collection and draft creation. A manual build produces artifacts only.
+with `gh run view "$run" -R "$repo" --json jobs,url` for successful
+`macos-arm64` and `linux-x86_64` builds, collection and draft creation.
+A manual build produces artifacts only.
 
 On failure, inspect `gh run view "$run" -R "$repo" --log-failed` and the
 release state. Retry transient failures on the original run only after checking
@@ -71,8 +72,10 @@ a publication timestamp and a release URL. Check every asset is uploaded.
 Use a new temporary directory for an existing release. Allow a short bounded
 retry for download propagation. Use the public browser URLs without credentials
 to check that ordinary users can download the assets. Run with Bash and stop
-on any failed command. Check that the 13 URLs match the repository, tag and
-expected filenames before downloading.
+on any failed command. Check that the URLs match the repository, tag and
+expected filenames before downloading. Expect six archives plus `SHA256SUMS`.
+Only `v0.33.6` also includes `macos-x86_64` and `linux-arm64`, for 12 archives
+plus `SHA256SUMS`.
 
 ```bash
 gh release view "$tag" -R "$repo" --json tagName,isDraft,isPrerelease,publishedAt,url,assets
@@ -86,6 +89,6 @@ python3 scripts/release.py verify "$tag" "$work/public"
 ```
 
 For a new publication also compare the public `SHA256SUMS` with the verified
-draft's copy. The verifier expects exactly three programs for each of four
-platforms and a checksum file. It hashes the actual downloads. Report a public
+draft's copy. The verifier hashes the actual downloads and checks for all three
+programs on each platform for that tag. Report a public
 release with failed checks as published but unverified, with the failing step.

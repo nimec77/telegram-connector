@@ -14,7 +14,7 @@ import tomllib
 
 
 PROGRAMS = ("telegram-mcp", "telegram-api", "telegram-mcp-http")
-PLATFORMS = ("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+PLATFORMS = ("linux-x86_64", "macos-arm64")
 
 
 def require_stable_tag(tag: str) -> None:
@@ -62,7 +62,7 @@ def smoke_test(archive: Path, folder: str, name: str, tag: str) -> None:
 def package(tag: str, label: str, notices: Path, out: Path) -> None:
     system = {"darwin": "macos", "linux": "linux"}.get(sys.platform)
     arch = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "x86_64"}.get(platform.machine())
-    if label != f"{system}-{arch}":
+    if not system or not arch or label != f"{system}-{arch}":
         raise ValueError(f"platform {label} does not match this host ({system}-{arch})")
 
     out.mkdir(parents=True, exist_ok=False)
@@ -101,7 +101,8 @@ def release_notes(tag: str) -> str:
         f"Download **telegram-mcp** for a [local MCP client]({root}/README.md#installation). "
         f"For a [hosted deployment]({root}/docs/hosted-services.md), download "
         "**telegram-api** and **telegram-mcp-http**.\n\n"
-        "Choose `macos` or `linux` and `arm64` or `x86_64`. Verify the selected "
+        "Choose `macos-arm64` for Apple Silicon or `linux-x86_64` for Intel or AMD Linux. "
+        "Verify the selected "
         "archive against `SHA256SUMS` before extracting it. The macOS builds "
         "are not notarized.\n"
     )
@@ -132,7 +133,9 @@ def checksums(archives: list[Path]) -> bytes:
 
 def verify(tag: str, directory: Path) -> None:
     require_stable_tag(tag)
-    names = {f"{name}-{tag}-{label}.tar.gz" for label in PLATFORMS for name in PROGRAMS}
+    # The first release also shipped Intel macOS and ARM64 Linux archives.
+    platforms = PLATFORMS + ("macos-x86_64", "linux-arm64") if tag == "v0.33.6" else PLATFORMS
+    names = {f"{name}-{tag}-{label}.tar.gz" for label in platforms for name in PROGRAMS}
     require_contents(directory, names | {"SHA256SUMS"})
     manifest = directory / "SHA256SUMS"
     expected = checksums([directory / name for name in names])
@@ -165,7 +168,7 @@ def main() -> None:
     commands.add_parser("version").add_argument("tag", nargs="?")
     build = commands.add_parser("package")
     build.add_argument("tag")
-    build.add_argument("platform", choices=PLATFORMS)
+    build.add_argument("platform", help="native host label, checked against the running system")
     build.add_argument("notices", type=Path)
     build.add_argument("out", type=Path)
     for command in ("collect", "verify"):

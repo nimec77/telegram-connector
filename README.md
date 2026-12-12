@@ -69,9 +69,11 @@ Run `uname -sm` in a native terminal to pick the filename ending.
 | System | `uname -sm` | Archive ending |
 | --- | --- | --- |
 | macOS on Apple Silicon | `Darwin arm64` | `-macos-arm64.tar.gz` |
-| macOS on Intel | `Darwin x86_64` | `-macos-x86_64.tar.gz` |
 | Linux on Intel or AMD | `Linux x86_64` | `-linux-x86_64.tar.gz` |
-| Linux on ARM64 | `Linux aarch64` | `-linux-arm64.tar.gz` |
+
+The [v0.33.6 release](https://github.com/nimec77/telegram-connector/releases/tag/v0.33.6)
+also includes Intel Mac (`macos-x86_64`) and ARM64 Linux (`linux-arm64`)
+downloads. For newer versions on those systems, [build from source](#build-from-source).
 
 The build hosts use macOS 15 and Ubuntu 22.04 (glibc). Older systems and
 musl distributions such as Alpine are unverified. The macOS builds lack

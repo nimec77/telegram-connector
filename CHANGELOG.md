@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Limit future binary releases to Apple Silicon macOS and x86-64 Linux to
+  reduce GitHub Actions usage. The v0.33.6 downloads remain available for
+  all four original platforms.
+
 ## [0.33.6] - 2026-12-12
 
 ### Added

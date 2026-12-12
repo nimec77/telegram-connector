@@ -122,7 +122,7 @@ class ReleaseTests(unittest.TestCase):
         )
         assets = self.root / "assets"
         assets.mkdir()
-        for label in ("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64"):
+        for label in ("linux-x86_64", "macos-arm64"):
             host = assets / f"native-{label}"
             host.mkdir()
             for name in PROGRAMS:
@@ -131,7 +131,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_cross_platform_duplicate_is_rejected_before_flattening(self):
         assets = self.prepare_assets()
-        extra = assets / "native-macos-arm64/telegram-mcp-v1.2.3-linux-arm64.tar.gz"
+        extra = assets / "native-macos-arm64/telegram-mcp-v1.2.3-linux-x86_64.tar.gz"
         extra.write_bytes(b"wrong platform")
         self.assertIn(f"unexpected ['{extra.name}']", self.helper(
             "collect", "v1.2.3", "assets", success=False,
@@ -143,7 +143,7 @@ class ReleaseTests(unittest.TestCase):
         self.helper("collect", "v1.2.3", "assets")
         assets = assets / "bundle"
         lines = (assets / "SHA256SUMS").read_text().splitlines()
-        self.assertEqual(len(lines), 12)
+        self.assertEqual(len(lines), 6)
         self.assertEqual(lines, sorted(lines, key=lambda line: line.split()[1]))
         for line in lines:
             digest, filename = line.split("  ")
@@ -166,7 +166,7 @@ class ReleaseTests(unittest.TestCase):
         self.helper("collect", "v1.2.3", "assets")
         (bundle / "notes.md").unlink()  # GitHub uses it as the release body.
         self.helper("verify", "v1.2.3", bundle)
-        (bundle / "telegram-mcp-v1.2.3-linux-arm64.tar.gz").write_bytes(b"truncated")
+        (bundle / "telegram-mcp-v1.2.3-linux-x86_64.tar.gz").write_bytes(b"truncated")
         self.assertIn("SHA256SUMS", self.helper("verify", "v1.2.3", bundle, success=False))
 
     def test_download_verification_rejects_partial_and_extra_assets(self):
@@ -188,13 +188,37 @@ class ReleaseTests(unittest.TestCase):
         self.helper("verify", "v1.2.3", bundle)
         self.assertIn("stable", self.helper("verify", "v1.2.3-rc.1", bundle, success=False))
 
+    def test_first_release_still_requires_all_four_platforms(self):
+        downloads = self.root / "downloads"
+        downloads.mkdir()
+        for label in ("macos-arm64", "linux-x86_64", "macos-x86_64", "linux-arm64"):
+            for name in PROGRAMS:
+                (downloads / f"{name}-v0.33.6-{label}.tar.gz").write_bytes(b"archive")
+        digest = hashlib.sha256(b"archive").hexdigest()
+        (downloads / "SHA256SUMS").write_text("".join(
+            f"{digest}  {file.name}\n" for file in sorted(downloads.glob("*.tar.gz"))
+        ))
+        self.helper("verify", "v0.33.6", downloads)
+        (downloads / "telegram-mcp-v0.33.6-linux-arm64.tar.gz").unlink()
+        self.assertIn("linux-arm64", self.helper("verify", "v0.33.6", downloads, success=False))
+
+    def test_future_releases_reject_retired_platforms(self):
+        assets = self.prepare_assets()
+        for label in ("linux-arm64", "macos-x86_64"):
+            extra = assets / f"native-{label}"
+            extra.mkdir()
+            self.assertIn("unexpected ['native-", self.helper(
+                "collect", "v1.2.3", assets, success=False,
+            ))
+            extra.rmdir()
+
     def test_missing_extra_or_empty_asset_cannot_produce_a_manifest(self):
         assets = self.prepare_assets()
         for extra in ("config.toml", "telegram-mcp-v1.2.2-linux-arm64.tar.gz"):
             (assets / extra).write_bytes(b"extra")
             self.assertIn(extra, self.helper("collect", "v1.2.3", "assets", success=False))
             (assets / extra).unlink()
-        bad = assets / "native-macos-x86_64/telegram-api-v1.2.3-macos-x86_64.tar.gz"
+        bad = assets / "native-macos-arm64/telegram-api-v1.2.3-macos-arm64.tar.gz"
         bad.unlink()
         self.assertIn(bad.name, self.helper("collect", "v1.2.3", "assets", success=False))
         bad.write_bytes(b"")

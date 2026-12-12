@@ -116,15 +116,15 @@ python3 scripts/release.py package "$tag" macos-arm64 "$work/notices.txt" "$work
    tag against all four package versions and versioned internal dependencies.
    It also checks the connector lock entry, README and dated changelog section.
    The release notes include that section's text when present.
-2. Check the four native builds on macOS 15 and Ubuntu 22.04, each on ARM64
-   and x86-64. Each uses `rust-toolchain.toml`, fetches the locked dependencies,
+2. Check the two native builds on macOS 15 ARM64 and Ubuntu 22.04 x86-64.
+   Each uses `rust-toolchain.toml`, fetches the locked dependencies,
    then builds each binary separately offline. Each archive is unpacked and
    tested with `--help`. The connector also reports its version. These checks
    require no Telegram credentials, configuration, signing keys or live sessions.
 3. After collection, the draft job verifies the checksums, checks the remote
    tag commit, and refuses any existing draft or published release for that tag.
    It uses the job's GitHub token with no source checkout. Check the draft's
-   12 archives and `SHA256SUMS`, the release notes and the separate CI and
+   six archives and `SHA256SUMS`, the release notes and the separate CI and
    security runs for the same commit. CI and security run independently of
    draft creation.
 4. Review distribution terms and notices before publication. Each archive
@@ -137,10 +137,11 @@ python3 scripts/release.py package "$tag" macos-arm64 "$work/notices.txt" "$work
 5. A normal stable `$bump-version` run follows the
    [release procedure](../.agents/skills/bump-version/references/github-releases.md)
    to publish the verified draft and download the public files again. For a
-   manual release, select **Publish release** after review. Download the 13
+   manual release, select **Publish release** after review. Download the seven
    assets into a fresh directory and run `python3 scripts/release.py verify
    vX.Y.Z DIRECTORY` from the matching workspace. Checksums detect corrupted
-   downloads. They provide no independent publisher signature.
+   downloads. They provide no independent publisher signature. Verification of
+   `v0.33.6` still requires all 12 original archives and `SHA256SUMS`.
 
 ### Recover a failed run
 
