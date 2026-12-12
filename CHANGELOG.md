@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Prepare GitHub release drafts with separate macOS and Linux downloads for
+  `telegram-mcp`, `telegram-api` and `telegram-mcp-http` on x86-64 and ARM64.
+  Each release includes SHA-256 checksums and bundled third-party notices.
+
 ## [0.33.5] - 2026-12-12
 
 ## [0.33.4] - 2026-12-12

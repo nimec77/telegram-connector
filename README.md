@@ -7,6 +7,9 @@ also streams live channel posts over SSE.
 
 Current package version: [0.33.5](CHANGELOG.md#0335---2026-12-12).
 
+[Download a binary](https://github.com/nimec77/telegram-connector/releases) ·
+[Choose your platform](#installation) · [Build from source](#build-from-source)
+
 The stdio connector supports MCP **2026-07-28** and **2025-11-25**. The HTTP
 gateway supports MCP **2026-07-28**. Stdio tools default to versioned JSON
 with advertised output schemas and support historical text output through
@@ -49,13 +52,58 @@ workspace root. The stdio crate is the default Cargo member.
 
 ## Prerequisites
 
-- **Rust** — 2024 edition; `rust-toolchain.toml` pins nightly-2026-12-09 with rustfmt and clippy
+- **Rust** — only for source builds. `rust-toolchain.toml` pins nightly-2026-12-09 with rustfmt and clippy
 - **Telegram account** with phone number, and API credentials from https://my.telegram.org
 - **Telegram Desktop** — only for the `open_message_in_telegram` tool (macOS only)
 
 ## Installation
 
-Build the local stdio connector.
+Open [GitHub Releases](https://github.com/nimec77/telegram-connector/releases).
+For local use with Codex or another MCP client, download **`telegram-mcp`**.
+For a [hosted deployment](docs/hosted-services.md), download **`telegram-api`**
+and **`telegram-mcp-http`** from the same release. Each program has its own
+`.tar.gz` archive. If a version has no binary assets, [build from source](#build-from-source).
+
+Run `uname -sm` in a native terminal to pick the filename ending.
+
+| System | `uname -sm` | Archive ending |
+| --- | --- | --- |
+| macOS on Apple Silicon | `Darwin arm64` | `-macos-arm64.tar.gz` |
+| macOS on Intel | `Darwin x86_64` | `-macos-x86_64.tar.gz` |
+| Linux on Intel or AMD | `Linux x86_64` | `-linux-x86_64.tar.gz` |
+| Linux on ARM64 | `Linux aarch64` | `-linux-arm64.tar.gz` |
+
+The build hosts use macOS 15 and Ubuntu 22.04 (glibc). Older systems and
+musl distributions such as Alpine are unverified. The macOS builds lack
+Developer ID signing and notarization. If your Mac blocks the download,
+use the source build or follow your organization's software policy.
+
+Download `SHA256SUMS` from the same release. In the download directory, set
+`archive` to the exact filename you downloaded. Run the checksum command for
+your system and compare the full digest with that filename's entry in `SHA256SUMS`.
+
+```sh
+archive=telegram-mcp-vX.Y.Z-macos-arm64.tar.gz
+shasum -a 256 "$archive"    # macOS
+sha256sum "$archive"       # Linux
+```
+
+Only continue if the digest matches. For the local connector, extract and
+check the program without credentials.
+
+```sh
+tar -xzf "$archive"
+cd "${archive%.tar.gz}"
+./telegram-mcp --help
+```
+
+Move the extracted directory to a permanent location and follow
+[Configuration](#configuration) and [Authenticate](#authenticate).
+Use the absolute path to the extracted binary in your MCP client.
+
+### Build from source
+
+Build the local stdio connector from a tagged checkout.
 
 ```bash
 git clone --branch v0.33.5 --single-branch https://github.com/nimec77/telegram-connector.git
@@ -143,8 +191,12 @@ and can be omitted when serving with an authenticated session.
 
 ### Authenticate
 
+From the extracted local connector directory, run the command below.
+For a source build, substitute `./target/release/telegram-mcp` from the
+repository root. For a Cargo install, use `telegram-mcp` on your PATH.
+
 ```bash
-./target/release/telegram-mcp --setup
+./telegram-mcp --setup
 ```
 
 Connects to Telegram, sends a verification code to your Telegram app, prompts for it (and
@@ -155,7 +207,7 @@ your 2FA cloud password if enabled), then saves the session for future runs.
 Start the server (communicates via JSON-RPC over stdio):
 
 ```bash
-./target/release/telegram-mcp
+./telegram-mcp
 ```
 
 ```
@@ -174,7 +226,7 @@ replacing both paths with absolute paths:
 
 ```toml
 [mcp_servers.telegram]
-command = "/absolute/path/to/telegram-connector/target/release/telegram-mcp"
+command = "/absolute/path/to/telegram-mcp"
 args = ["--config", "/absolute/path/to/telegram-connector-config.toml"]
 startup_timeout_sec = 120
 tool_timeout_sec = 180
@@ -341,7 +393,7 @@ and safe recovery after uncertain delivery.
 
 ## Hosted services
 
-Build `telegram-api` and `telegram-mcp-http` as separate services. The API
+Run `telegram-api` and `telegram-mcp-http` as separate services. The API
 owns the hosted sessions, account grants and live channel feed. The gateway
 exchanges caller credentials for scoped API access. The operator guide
 covers issuer registration, private storage, TLS termination, upload quotas
@@ -351,6 +403,8 @@ Open **Conversations** on `/account` to search joined groups and channels by nam
 review browser and application access, and read messages. Basic groups show text
 from their retained recordings. Supergroups and broadcast channels support Telegram history. Operator allowlists are optional. Before upgrading from
 0.28.0, review the [configuration and recording migration](docs/hosted-services.md#start-the-processes).
+
+Use the [binary downloads](#installation) or build each service from source.
 
 ```bash
 cargo build --locked --release -p telegram-api

@@ -27,9 +27,14 @@ The service maps accounts by verified issuer and subject. If the issuer uses pai
 
 ## Start the processes
 
-Build both hosted binaries from the workspace root using its pinned toolchain and
-lockfile. Select the hosted packages explicitly because the default workspace member
-is the stdio connector.
+Download the `telegram-api` and `telegram-mcp-http` archives for your hosts from
+the same [GitHub release](https://github.com/nimec77/telegram-connector/releases).
+[Verify and extract each archive](../README.md#installation). Run each executable
+with `--help` before configuring the services. Use its absolute path in place of
+`./target/release/...` in the commands below.
+
+To build from source, use separate builds from the workspace root with the
+pinned toolchain and lockfile.
 
 ```sh
 cargo build --locked --release -p telegram-api --features service
