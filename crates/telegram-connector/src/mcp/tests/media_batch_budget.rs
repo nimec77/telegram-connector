@@ -3,15 +3,18 @@
 use super::media_batch_fixtures::{
     media_batch, no_media, not_found, ok_outcome, request, summary_of,
 };
+use crate::config::MIN_IMAGE_BASE64_BYTES;
 use crate::error::Error;
 use crate::mcp::server::McpServer;
+use crate::mcp::tools::GetMessageMediaResponse;
 use crate::rate_limiter::MockRateLimiterTrait;
 use crate::telegram::MockTelegramClientTrait;
+use crate::telegram::types::MediaBatch;
 use crate::test_helpers::permissive_limiter;
 use mockall::predicate::eq;
 use rmcp::handler::server::common::RequestId;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::NumberOrString;
+use rmcp::model::{ContentBlock, NumberOrString};
 use std::sync::Arc;
 
 #[tokio::test]
@@ -53,77 +56,80 @@ async fn channel_level_failure_refunds_all_but_one_token() {
     );
 }
 
+// Leave exactly the minimum allowance after one unchanged JPEG. Use small
+// images for ordering and refunds so resizes don't tie up both shared workers.
+fn photos_with_room_for_two(ids: impl IntoIterator<Item = i32>, side: u32) -> (MediaBatch, u64) {
+    let batch = media_batch(
+        ids.into_iter()
+            .map(|id| ok_outcome(id, side, side))
+            .collect(),
+    );
+    let first = batch.outcomes[0].result.as_ref().expect("fixture photo");
+    let encoded = base64::encoded_len(first.bytes.len(), true).expect("small JPEG");
+    (batch, (encoded + MIN_IMAGE_BASE64_BYTES) as u64)
+}
+
 #[tokio::test]
 async fn payload_cap_downscales_then_reports_cap_reached() {
-    // Three sizeable photos against a cap that fits roughly one of them.
+    const SIDE: u32 = 384;
+    let (batch, cap) = photos_with_room_for_two(10..=12, SIDE);
     let mut client = MockTelegramClientTrait::new();
     client
         .expect_download_messages_media_pipeline()
-        .return_once(|_, _, _| {
-            Ok(media_batch(vec![
-                ok_outcome(10, 1200, 1200),
-                ok_outcome(11, 1200, 1200),
-                ok_outcome(12, 1200, 1200),
-            ]))
-        });
+        .return_once(move |_, _, _| Ok(batch));
 
     let server = McpServer::new(Arc::new(client), Arc::new(permissive_limiter()))
-        .with_media_batch_max_total_bytes(400_000);
+        .with_media_batch_max_total_bytes(cap);
+    let mut request = request("news", vec![10, 11, 12]);
+    request.max_dimension = Some(SIDE);
     let result = server
-        .get_messages_media_batch(
-            Parameters(request("news", vec![10, 11, 12])),
-            RequestId(NumberOrString::Number(1)),
-        )
+        .get_messages_media_batch(Parameters(request), RequestId(NumberOrString::Number(1)))
         .await
         .expect("hitting the cap is not an error");
 
+    let [
+        ContentBlock::Image(first),
+        _,
+        ContentBlock::Image(second),
+        ContentBlock::Text(metadata),
+        _,
+    ] = &result.content[..]
+    else {
+        panic!("expected two image/metadata pairs and the summary");
+    };
+    let photo: GetMessageMediaResponse =
+        serde_json::from_str(&metadata.text).expect("image metadata");
+    assert_eq!(photo.message_id, 11);
+    assert_eq!(first.data.len() + MIN_IMAGE_BASE64_BYTES, cap as usize);
+    assert!(photo.returned_width < SIDE);
+    assert!(second.data.len() <= MIN_IMAGE_BASE64_BYTES);
+
     let summary = summary_of(&result.content);
-    assert!(
-        summary.total_base64_bytes <= 400_000,
-        "cap must hold: {} bytes returned",
-        summary.total_base64_bytes
-    );
-    assert_eq!(summary.max_total_bytes, 400_000);
-    assert!(summary.returned >= 1, "at least one image must come back");
-    assert!(
-        summary
-            .failed
-            .iter()
-            .any(|f| f.reason == "payload_cap_reached"),
-        "ids dropped at the cap must say so: {:?}",
-        summary.failed
-    );
     assert_eq!(
-        summary.returned + summary.failed.len(),
-        3,
-        "every requested id must be accounted for"
+        summary.total_base64_bytes,
+        first.data.len() + second.data.len()
     );
+    assert!(summary.total_base64_bytes as u64 <= cap);
+    assert_eq!(summary.max_total_bytes, cap);
+    assert_eq!(summary.returned, 2);
+    assert_eq!(summary.failed.len(), 1);
+    assert_eq!(summary.failed[0].id, 12);
+    assert_eq!(summary.failed[0].reason, "payload_cap_reached");
 }
 
 #[tokio::test]
 async fn cap_reached_ids_are_reported_in_request_order() {
-    // Six sizeable photos against a cap that only fits the first two — this
-    // reliably drops four ids (>= 3, so the ordering assertion below cannot
-    // be satisfied by a 0- or 1-element list trivially matching itself).
+    let (batch, cap) = photos_with_room_for_two([10, 11, 15, 12, 14, 13], 64);
     let mut client = MockTelegramClientTrait::new();
     client
         .expect_download_messages_media_pipeline()
-        .return_once(|_, _, _| {
-            Ok(media_batch(vec![
-                ok_outcome(10, 1200, 1200),
-                ok_outcome(11, 1200, 1200),
-                ok_outcome(12, 1200, 1200),
-                ok_outcome(13, 1200, 1200),
-                ok_outcome(14, 1200, 1200),
-                ok_outcome(15, 1200, 1200),
-            ]))
-        });
+        .return_once(move |_, _, _| Ok(batch));
 
     let server = McpServer::new(Arc::new(client), Arc::new(permissive_limiter()))
-        .with_media_batch_max_total_bytes(400_000);
+        .with_media_batch_max_total_bytes(cap);
     let result = server
         .get_messages_media_batch(
-            Parameters(request("news", vec![10, 11, 12, 13, 14, 15])),
+            Parameters(request("news", vec![10, 11, 15, 12, 14, 13])),
             RequestId(NumberOrString::Number(1)),
         )
         .await
@@ -136,32 +142,20 @@ async fn cap_reached_ids_are_reported_in_request_order() {
         .filter(|f| f.reason == "payload_cap_reached")
         .map(|f| f.id)
         .collect();
-    // Ids 10 and 11 fit under the cap; the budget is spent by the time 12
-    // comes up, so 12-15 are dropped in the order they were requested.
     assert_eq!(
         capped,
-        vec![12, 13, 14, 15],
+        vec![15, 12, 14, 13],
         "cap failures must be exactly these ids, in request order"
     );
 }
 
 #[tokio::test]
 async fn payload_cap_drops_refund_their_cost() {
-    // Same deterministic setup as cap_reached_ids_are_reported_in_request_order:
-    // ids 10 and 11 fit under a 400_000-byte cap, 12-15 are dropped by it.
+    let (batch, cap) = photos_with_room_for_two(10..=15, 64);
     let mut client = MockTelegramClientTrait::new();
     client
         .expect_download_messages_media_pipeline()
-        .return_once(|_, _, _| {
-            Ok(media_batch(vec![
-                ok_outcome(10, 1200, 1200),
-                ok_outcome(11, 1200, 1200),
-                ok_outcome(12, 1200, 1200),
-                ok_outcome(13, 1200, 1200),
-                ok_outcome(14, 1200, 1200),
-                ok_outcome(15, 1200, 1200),
-            ]))
-        });
+        .return_once(move |_, _, _| Ok(batch));
 
     let mut limiter = MockRateLimiterTrait::new();
     // 6 requested x default cost 3 = 18 acquired up front.
@@ -177,8 +171,8 @@ async fn payload_cap_drops_refund_their_cost() {
         .times(1)
         .return_const(());
 
-    let server = McpServer::new(Arc::new(client), Arc::new(limiter))
-        .with_media_batch_max_total_bytes(400_000);
+    let server =
+        McpServer::new(Arc::new(client), Arc::new(limiter)).with_media_batch_max_total_bytes(cap);
     let result = server
         .get_messages_media_batch(
             Parameters(request("news", vec![10, 11, 12, 13, 14, 15])),
