@@ -67,7 +67,7 @@ jobs:
           python-version: '3.13'
       - name: Fetch locked dependencies with the toolchain from rust-toolchain.toml
         run: |
-          rustup toolchain install --no-self-update --no-update
+          rustup toolchain install --no-self-update
           cargo fetch --locked
       - name: Build packages separately to isolate gateway features
         run: |
@@ -100,7 +100,6 @@ jobs:
         with:
           pattern: native-*
           path: dist
-          merge-multiple: true
       - name: Require all twelve archives and prepare checksums and release notes
         env:
           TAG: ${{ needs.version.outputs.tag }}
@@ -108,7 +107,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bundle
-          path: dist/
+          path: dist/bundle/
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -133,7 +132,10 @@ jobs:
           TAG: ${{ needs.version.outputs.tag }}
           BUILT_SHA: ${{ needs.version.outputs.commit }}
         run: |
-          sha256sum --check SHA256SUMS
+          export LC_ALL=C
+          archives=(*.tar.gz)
+          [[ ${#archives[@]} -eq 12 ]]
+          sha256sum "${archives[@]}" | diff - SHA256SUMS
           remote=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha)
           if [[ "$remote" != "$BUILT_SHA" ]]; then
             echo "Tag $TAG no longer points to $BUILT_SHA" >&2
@@ -145,4 +147,4 @@ jobs:
             exit 1
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --title "Telegram MCP Connector $TAG" --notes-file notes.md SHA256SUMS *.tar.gz
+            --title "Telegram MCP Connector $TAG" --notes-file notes.md SHA256SUMS "${archives[@]}"

@@ -30,10 +30,13 @@ class ReleaseTests(unittest.TestCase):
             (path / "Cargo.toml").write_text(f'[package]\nname = "{member}"\nversion = "1.2.3"\n')
         for name in PROGRAMS:
             binary = self.bins / name
+            usage = "Usage: ${0##*/} [OPTIONS]" if name == "telegram-mcp" else (
+                f"Usage: {name} <config.json>"
+            )
             binary.write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "--version" ]; then echo "telegram-mcp 1.2.3"; exit 0; fi\n'
-                f'[ "$1" = "--help" ] && echo "Usage: {name} [OPTIONS]"\n'
+                f'[ "$1" = "--help" ] && echo "{usage}"\n'
             )
             binary.chmod(0o755)
         (self.root / "docs").mkdir()
@@ -56,6 +59,12 @@ class ReleaseTests(unittest.TestCase):
         (self.root / "crates/telegram-core/Cargo.toml").write_text(
             '[package]\nname = "telegram-core"\nversion = "1.2.4"\n'
         )
+        self.assertIn("telegram-core", self.helper("version", "v1.2.3", success=False))
+
+    def test_stale_compatible_internal_requirement_cannot_ship(self):
+        manifest = self.root / "crates/telegram-api/Cargo.toml"
+        with manifest.open("a") as stream:
+            stream.write('[dependencies]\ntelegram-core = { path = "../telegram-core", version = "1.2.2" }\n')
         self.assertIn("telegram-core", self.helper("version", "v1.2.3", success=False))
 
     def package(self, success=True):
@@ -89,6 +98,10 @@ class ReleaseTests(unittest.TestCase):
         (self.bins / "telegram-api").write_bytes((self.bins / "telegram-mcp-http").read_bytes())
         self.assertIn("telegram-api", self.package(success=False))
 
+    def test_renamed_stdio_program_echoing_argv_zero_is_not_a_hosted_service(self):
+        (self.bins / "telegram-api").write_bytes((self.bins / "telegram-mcp").read_bytes())
+        self.assertIn("telegram-api", self.package(success=False))
+
     def test_refuses_symlinked_config_example(self):
         example = self.root / "config.example.toml"
         example.unlink()
@@ -110,13 +123,25 @@ class ReleaseTests(unittest.TestCase):
         assets = self.root / "assets"
         assets.mkdir()
         for label in ("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64"):
+            host = assets / f"native-{label}"
+            host.mkdir()
             for name in PROGRAMS:
-                (assets / f"{name}-v1.2.3-{label}.tar.gz").write_bytes(name.encode())
+                (host / f"{name}-v1.2.3-{label}.tar.gz").write_bytes(name.encode())
         return assets
+
+    def test_cross_platform_duplicate_is_rejected_before_flattening(self):
+        assets = self.prepare_assets()
+        extra = assets / "native-macos-arm64/telegram-mcp-v1.2.3-linux-arm64.tar.gz"
+        extra.write_bytes(b"wrong platform")
+        self.assertIn(f"unexpected ['{extra.name}']", self.helper(
+            "collect", "v1.2.3", "assets", success=False,
+        ))
+        self.assertFalse((assets / "bundle/SHA256SUMS").exists())
 
     def test_checksums_cover_every_archive_and_notes_cover_only_this_version(self):
         assets = self.prepare_assets("### Added\n\n- A feature")
         self.helper("collect", "v1.2.3", "assets")
+        assets = assets / "bundle"
         lines = (assets / "SHA256SUMS").read_text().splitlines()
         self.assertEqual(len(lines), 12)
         self.assertEqual(lines, sorted(lines, key=lambda line: line.split()[1]))
@@ -131,7 +156,7 @@ class ReleaseTests(unittest.TestCase):
     def test_empty_changelog_section_still_has_installation_guidance(self):
         assets = self.prepare_assets()
         self.helper("collect", "v1.2.3", "assets")
-        notes = (assets / "notes.md").read_text()
+        notes = (assets / "bundle/notes.md").read_text()
         self.assertIn("SHA256SUMS", notes)
         self.assertIn("v1.2.3", notes)
         self.assertNotIn("Old work", notes)
@@ -142,9 +167,9 @@ class ReleaseTests(unittest.TestCase):
             (assets / extra).write_bytes(b"extra")
             self.assertIn(extra, self.helper("collect", "v1.2.3", "assets", success=False))
             (assets / extra).unlink()
-        bad = assets / "telegram-api-v1.2.3-macos-x86_64.tar.gz"
-        bad.write_bytes(b"")
-        self.assertIn(bad.name, self.helper("collect", "v1.2.3", "assets", success=False))
+        bad = assets / "native-macos-x86_64/telegram-api-v1.2.3-macos-x86_64.tar.gz"
         bad.unlink()
         self.assertIn(bad.name, self.helper("collect", "v1.2.3", "assets", success=False))
-        self.assertFalse((assets / "SHA256SUMS").exists())
+        bad.write_bytes(b"")
+        self.assertIn(bad.name, self.helper("collect", "v1.2.3", "assets", success=False))
+        self.assertFalse((assets / "bundle/SHA256SUMS").exists())

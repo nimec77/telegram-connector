@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -17,18 +18,24 @@ PLATFORMS = ("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
 
 
 def version_tag(requested: str | None) -> str:
-    versions = {}
+    members = {}
     for name in ("telegram-connector", "telegram-core", "telegram-api", "telegram-mcp-http"):
         with (Path("crates") / name / "Cargo.toml").open("rb") as manifest:
-            versions[name] = tomllib.load(manifest)["package"]["version"]
-    tag = "v" + versions["telegram-connector"]
+            members[name] = tomllib.load(manifest)
+    version = members["telegram-connector"]["package"]["version"]
+    tag = "v" + version
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise ValueError(f"expected a stable version tag, got {tag!r}")
     if requested is not None and requested != tag:
         raise ValueError(f"expected tag {tag}, got {requested!r}")
-    for name, version in versions.items():
-        if "v" + version != tag:
-            raise ValueError(f"{name} version {version} disagrees with {tag}")
+    for name, member in members.items():
+        if member["package"]["version"] != version:
+            raise ValueError(f"{name} version disagrees with {tag}")
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for dep, spec in member.get(section, {}).items():
+                if isinstance(spec, dict) and spec.get("package", dep) in members:
+                    if "path" in spec and "version" in spec and spec["version"] != version:
+                        raise ValueError(f"{name} requirement for {dep} disagrees with {tag}")
     return tag
 
 
@@ -38,7 +45,9 @@ def smoke_test(archive: Path, folder: str, name: str, tag: str) -> None:
             files.extractall(temp, filter="data")
         binary = Path(temp) / folder / name
         help_text = subprocess.check_output([binary, "--help"], text=True, timeout=15)
-        if f"Usage: {name} " not in help_text:
+        # clap takes the executable name from argv[0], even for a renamed connector.
+        arguments = "[OPTIONS]" if name == "telegram-mcp" else "<config.json>"
+        if f"Usage: {name} {arguments}" not in help_text.splitlines():
             raise ValueError(f"unexpected help from {name}")
         if name == "telegram-mcp":
             version = subprocess.check_output([binary, "--version"], text=True, timeout=15)
@@ -96,21 +105,37 @@ def release_notes(tag: str) -> str:
     return guidance + (f"\n{changes}\n" if changes else "")
 
 
-def collect(tag: str, directory: Path) -> None:
-    expected = {f"{name}-{tag}-{label}.tar.gz" for name in PROGRAMS for label in PLATFORMS}
+def require_contents(directory: Path, expected: set[str]) -> None:
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f"expected artifact directory {directory}")
     actual = {path.name for path in directory.iterdir()}
     if actual != expected:
-        raise ValueError(f"missing {sorted(expected - actual)}, unexpected {sorted(actual - expected)}")
+        raise ValueError(
+            f"{directory}: missing {sorted(expected - actual)}, unexpected {sorted(actual - expected)}"
+        )
+
+
+def collect(tag: str, directory: Path) -> None:
+    require_contents(directory, {f"native-{label}" for label in PLATFORMS})
+    archives = []
+    for label in PLATFORMS:
+        host = directory / f"native-{label}"
+        expected = {f"{name}-{tag}-{label}.tar.gz" for name in PROGRAMS}
+        require_contents(host, expected)
+        archives.extend(host / name for name in expected)
+
+    bundle = directory / "bundle"
+    bundle.mkdir()
     sums = []
-    for name in sorted(expected):
-        archive = directory / name
+    for archive in sorted(archives, key=lambda path: path.name):
         if archive.is_symlink() or not archive.is_file() or not archive.stat().st_size:
-            raise ValueError(f"invalid release archive {name}")
-        with archive.open("rb") as stream:
+            raise ValueError(f"invalid release archive {archive}")
+        copy = shutil.copyfile(archive, bundle / archive.name)
+        with copy.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        sums.append(f"{digest}  {name}\n")
-    (directory / "notes.md").write_text(release_notes(tag), encoding="utf-8")
-    (directory / "SHA256SUMS").write_text("".join(sums), encoding="ascii")
+        sums.append(f"{digest}  {archive.name}\n")
+    (bundle / "notes.md").write_text(release_notes(tag), encoding="utf-8")
+    (bundle / "SHA256SUMS").write_text("".join(sums), encoding="ascii")
 
 
 def main() -> None:

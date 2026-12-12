@@ -113,9 +113,9 @@ python3 scripts/release.py package "$tag" macos-arm64 "$work/notices.txt" "$work
 1. Use the [version-bump workflow](codex.md#version-bump-skill) to push a new
    annotated `vMAJOR.MINOR.PATCH` tag. Only tags whose commits contain the workflow
    can trigger builds. Existing tags stay in place. The workflow checks the
-   tag against all four manifests and checks the connector lock entry, README
-   and dated changelog section. The release notes include that section's text
-   when present.
+   tag against all four package versions and versioned internal dependencies.
+   It also checks the connector lock entry, README and dated changelog section.
+   The release notes include that section's text when present.
 2. Check the four native builds on macOS 15 and Ubuntu 22.04, each on ARM64
    and x86-64. Each uses `rust-toolchain.toml`, fetches the locked dependencies,
    then builds each binary separately offline. Each archive is unpacked and
