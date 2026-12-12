@@ -9,7 +9,7 @@ hosted deployment remain explicit user steps. Keep the source installation path.
 
 ## Approaches
 
-- **Selected default** — Build on a version tag and prepare a draft. This fits the existing
+- **Selected** — Build on a version tag and prepare a draft. This fits the existing
   annotated tag push, gives maintainers a review point and keeps publication separate.
 - Manual-only drafting can backfill older versions but adds a step to every bump and
   requires building old code with newer release logic.
@@ -17,7 +17,9 @@ hosted deployment remain explicit user steps. Keep the source installation path.
 
 ## Design
 
-Use a GitHub Actions matrix on four native hosts. Validate stable `vMAJOR.MINOR.PATCH`
+Use a GitHub Actions matrix on four native hosts. Target macOS 15 and Ubuntu 22.04
+as build and smoke-test environments. Older systems are outside the tested matrix.
+Validate stable `vMAJOR.MINOR.PATCH`
 against the connector and the other release metadata. Build the tagged commit with
 the repository toolchain and locked dependencies, isolating each package to keep the
 gateway free of service features. Run the extracted programs' help commands without
