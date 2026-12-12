@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Prepare GitHub release drafts with separate macOS and Linux downloads for
   `telegram-mcp`, `telegram-api` and `telegram-mcp-http` on x86-64 and ARM64.
   Each release includes SHA-256 checksums and bundled third-party notices.
+- The version-bump skill now checks the tag builds, publishes the verified
+  draft and verifies all public downloads. A draft-only mode preserves manual review.
 
 ## [0.33.5] - 2026-12-12
 

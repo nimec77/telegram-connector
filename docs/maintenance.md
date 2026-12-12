@@ -134,9 +134,13 @@ python3 scripts/release.py package "$tag" macos-arm64 "$work/notices.txt" "$work
    Check dependency updates for new or changed notices, including source headers
    and the Apple SDK considerations in the objc2 notice. First-party licensing
    remains unassigned. This collection does not establish distribution clearance.
-5. With release authorization, open the draft and select **Publish release**.
-   This is the step that makes the downloads public. Checksums help detect
-   corrupted downloads. They provide no independent publisher signature.
+5. A normal stable `$bump-version` run follows the
+   [release procedure](../.agents/skills/bump-version/references/github-releases.md)
+   to publish the verified draft and download the public files again. For a
+   manual release, select **Publish release** after review. Download the 13
+   assets into a fresh directory and run `python3 scripts/release.py verify
+   vX.Y.Z DIRECTORY` from the matching workspace. Checksums detect corrupted
+   downloads. They provide no independent publisher signature.
 
 ### Recover a failed run
 

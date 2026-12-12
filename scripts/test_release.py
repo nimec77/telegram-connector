@@ -161,6 +161,25 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("v1.2.3", notes)
         self.assertNotIn("Old work", notes)
 
+    def test_download_verification_hashes_the_actual_release_archives(self):
+        bundle = self.prepare_assets() / "bundle"
+        self.helper("collect", "v1.2.3", "assets")
+        (bundle / "notes.md").unlink()  # GitHub uses it as the release body.
+        self.helper("verify", "v1.2.3", bundle)
+        (bundle / "telegram-mcp-v1.2.3-linux-arm64.tar.gz").write_bytes(b"truncated")
+        self.assertIn("SHA256SUMS", self.helper("verify", "v1.2.3", bundle, success=False))
+
+    def test_download_verification_rejects_partial_and_extra_assets(self):
+        bundle = self.prepare_assets() / "bundle"
+        self.helper("collect", "v1.2.3", "assets")
+        self.assertIn("notes.md", self.helper("verify", "v1.2.3", bundle, success=False))
+        (bundle / "notes.md").unlink()
+        missing = "telegram-api-v1.2.3-macos-arm64.tar.gz"
+        (bundle / missing).unlink()
+        sums = bundle / "SHA256SUMS"
+        sums.write_text("".join(line for line in sums.read_text().splitlines(True) if missing not in line))
+        self.assertIn(missing, self.helper("verify", "v1.2.3", bundle, success=False))
+
     def test_missing_extra_or_empty_asset_cannot_produce_a_manifest(self):
         assets = self.prepare_assets()
         for extra in ("config.toml", "telegram-mcp-v1.2.2-linux-arm64.tar.gz"):

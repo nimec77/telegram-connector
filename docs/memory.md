@@ -6,8 +6,9 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
 
 ## Current state
 
-- **Current workspace version is 0.33.0 (2026-12-02).** The annotated tag points to
-  `d9f5f53`. Hosted services arrived in 0.27.0. The workspace
+- **Workspace releases.** The [connector manifest](../crates/telegram-connector/Cargo.toml)
+  is the version authority. See [binary releases](maintenance.md#binary-releases)
+  for the build matrix, publication and recovery. Hosted services arrived in 0.27.0. The workspace
   places all four packages under `crates/`. The stdio connector is the default
   member at `crates/telegram-connector`; install from that path. The core, stateful
   API and independent HTTP MCP gateway share the root lockfile. The completed plan and design are archived in
@@ -54,7 +55,7 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
   Independent review's uploader-lifetime finding was regression-fixed; the final macOS
   gate passed 1,078 library tests and 3 doctests. Completed design/plan files are archived
   in Git history at feature revision d57eb9b. GitHub version tags follow the
-  version-bump workflow; branch pushes and GitHub Release publication remain separate.
+  version-bump workflow. Branch pushes remain separate.
 
 - **Optional media artifacts:** M2/M3 are integrated into local `master` as 0.25.0,
   with default inline previews, optional private cached resources/file export and bounded
@@ -102,8 +103,9 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
 - **Operational limits:** chosen live model/desktop UI and Telegram/account behavior
   remain unverified; offline Rust/Python payloads and installed DeepSeek adapter
   rendering/attachment checks passed.
-  Linux remains owner-managed and Windows ACLs unverified. GitHub Release publication
-  requires separate authorization.
+  Linux remains owner-managed and Windows ACLs unverified. A normal stable
+  `$bump-version` request includes binary release publication and download
+  verification. Tag-only and draft-only requests leave publication to the owner.
 - **Raw pagers exist only because grammers pins `Message.peers: PeerMap` `pub(crate)`**
   (verified at pinned rev = upstream HEAD). If a future grammers rev exposes public peer
   resolution, collapse `raw_pager`/`raw_fetch` back to the high-level iterators.

@@ -115,6 +115,27 @@ def require_contents(directory: Path, expected: set[str]) -> None:
         )
 
 
+def checksums(archives: list[Path]) -> bytes:
+    lines = []
+    for archive in sorted(archives, key=lambda path: path.name):
+        if archive.is_symlink() or not archive.is_file() or not archive.stat().st_size:
+            raise ValueError(f"invalid release archive {archive}")
+        with archive.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        lines.append(f"{digest}  {archive.name}\n")
+    return "".join(lines).encode("ascii")
+
+
+def verify(tag: str, directory: Path) -> None:
+    names = {f"{name}-{tag}-{label}.tar.gz" for label in PLATFORMS for name in PROGRAMS}
+    require_contents(directory, names | {"SHA256SUMS"})
+    manifest = directory / "SHA256SUMS"
+    expected = checksums([directory / name for name in names])
+    if manifest.is_symlink() or not manifest.is_file() or manifest.read_bytes() != expected:
+        raise ValueError("SHA256SUMS does not match the downloaded archives")
+    print(f"Verified {len(names)} downloads for {tag} against SHA256SUMS")
+
+
 def collect(tag: str, directory: Path) -> None:
     require_contents(directory, {f"native-{label}" for label in PLATFORMS})
     archives = []
@@ -124,18 +145,13 @@ def collect(tag: str, directory: Path) -> None:
         require_contents(host, expected)
         archives.extend(host / name for name in expected)
 
+    sums = checksums(archives)
     bundle = directory / "bundle"
     bundle.mkdir()
-    sums = []
-    for archive in sorted(archives, key=lambda path: path.name):
-        if archive.is_symlink() or not archive.is_file() or not archive.stat().st_size:
-            raise ValueError(f"invalid release archive {archive}")
-        copy = shutil.copyfile(archive, bundle / archive.name)
-        with copy.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        sums.append(f"{digest}  {archive.name}\n")
+    for archive in archives:
+        shutil.copyfile(archive, bundle / archive.name)
     (bundle / "notes.md").write_text(release_notes(tag), encoding="utf-8")
-    (bundle / "SHA256SUMS").write_text("".join(sums), encoding="ascii")
+    (bundle / "SHA256SUMS").write_bytes(sums)
 
 
 def main() -> None:
@@ -147,9 +163,10 @@ def main() -> None:
     build.add_argument("platform", choices=PLATFORMS)
     build.add_argument("notices", type=Path)
     build.add_argument("out", type=Path)
-    gather = commands.add_parser("collect")
-    gather.add_argument("tag")
-    gather.add_argument("directory", type=Path)
+    for command in ("collect", "verify"):
+        subparser = commands.add_parser(command)
+        subparser.add_argument("tag")
+        subparser.add_argument("directory", type=Path)
 
     args = parser.parse_args()
     tag = version_tag(args.tag)
@@ -159,6 +176,8 @@ def main() -> None:
         package(tag, args.platform, args.notices, args.out)
     elif args.command == "collect":
         collect(tag, args.directory)
+    elif args.command == "verify":
+        verify(tag, args.directory)
 
 
 if __name__ == "__main__":

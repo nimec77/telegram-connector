@@ -1,6 +1,6 @@
 ---
 name: bump-version
-description: Use when bumping Telegram MCP Connector's package version by patch, minor, major, or an explicit version, or fixing its missing GitHub version tag; not for dependency upgrades or GitHub Release publication.
+description: Use when bumping Telegram MCP Connector by patch, minor, major or an explicit version, repairing a version tag, or publishing or verifying its GitHub binary release.
 ---
 
 # Bump Version
@@ -12,17 +12,30 @@ root with `git rev-parse --show-toplevel`, read `AGENTS.md`, and run Cargo
 commands from there. The root manifest declares the virtual workspace and
 `crates/telegram-connector/Cargo.toml` is the release version authority.
 
-A normal bump includes a scoped version commit and publication of the annotated
-`v<target>` tag to GitHub. A dry run makes no changes; a local-only/no-push request
-stops after local file validation. Branch pushes and GitHub Release publication
-remain separate operations requiring their own scope.
+A normal stable bump includes a scoped version commit, the annotated `v<target>`
+tag, publication of the workflow's GitHub Release and verification of its downloads.
+Follow the user's limits. Branch pushes and merges still need their own scope.
+
+| Request | Stopping point |
+| --- | --- |
+| Dry run | Report the plan without mutations |
+| Local-only or no-push | Validate local changes without committing, tagging or publishing |
+| Tag repair or tag-only | Verify the remote tag. A new stable tag automatically starts draft creation |
+| Draft-only | Verify the built draft and leave it unpublished |
+| Verify only | Inspect the requested existing release without mutations |
+| Stable bump or authorized publication | Verify the public release and downloaded files |
+
+Only stable `vMAJOR.MINOR.PATCH` tags trigger binary builds. For other versions
+explain the tag-only result before proceeding. A request for binaries on an
+unsupported version needs a separate release decision.
 
 ## Choose the target
 
 Read the current version from **`[package].version` in `crates/telegram-connector/Cargo.toml`**. Take the
 bump kind or exact target from the user's request; ask if neither was specified.
-For a request to fix the current version's tag, use the current package version
-without incrementing it.
+For a request to repair, publish or verify the current version, use the current
+package version without incrementing it. For verification alone, go directly
+to [binary releases](references/github-releases.md).
 Apply normal SemVer patch/minor/major increments, resetting lower components.
 For an existing prerelease and a relative bump, clarify the intended next version.
 Validate an explicit target as a Cargo-compatible SemVer version. If already at
@@ -35,7 +48,7 @@ and date and preserve Unreleased notes instead of rewriting release history.
 
 An explicit dry run reports the current/target versions and proposed changes to the release metadata, including the dated changelog section, notes to move, and README's
 current-version line and changelog link, plus the planned commit and `v<target>`
-tag publication. Do not edit files, run mutating Cargo commands, commit, create
+tag, build, publication and verification steps. Do not edit files, run mutating Cargo commands, commit, create
 tags, or push during a dry run.
 
 ## Apply and verify
@@ -99,16 +112,12 @@ tags, or push during a dry run.
    create or reuse `v<target>`, push only that tag, and verify the remote commit.
    Complete any already-requested local merge before selecting the tag's commit.
    An already-bumped version with a missing tag still requires this step.
+8. For a stable release, follow [binary releases](references/github-releases.md).
+   Resume from the verified tag even if it already existed. A successful tag push
+   alone leaves the release pending.
 
-Preserve historical release/version dates in `docs/memory.md`; update those only
-for a separately requested release operation.
-Honor explicit limits on commits or publication; report a pending tag if they
-prevent the standard workflow. Do not turn a version bump into a branch push or
-GitHub Release publication.
-
-Report the old and new versions, changelog version/date, README version/link,
-files changed, results of both checks, and the tag name, peeled commit SHA, GitHub
-URL and publication result. Report a no-op only when the release metadata agrees and
-the intended remote tag already exists at its verified release commit. A local-only
-result explicitly reports tag publication as skipped.
+Report the version change, dated changelog and README link, files changed, checks,
+tag and peeled commit, workflow link, release URL, publication state and download
+verification result. Distinguish skipped or pending stages. A release is a no-op
+only when the existing tag, public release and all downloads verify.
 Example request: `Use $bump-version to bump the patch version.`
