@@ -1,6 +1,6 @@
 //! Observe terminal-frame acceptance without replacing the SDK's NDJSON encoder.
 //! AsyncWrite may buffer accepted bytes; flush and delivery are separate events.
-use super::state::State;
+use super::state::{Phase, State};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,6 +16,15 @@ impl<W> CompletionWriter<W> {
     pub fn new(inner: W, state: Arc<State>) -> Self {
         Self { inner, state }
     }
+
+    fn check_open(&self) -> io::Result<()> {
+        // The SDK tries to flush again during close. Only the connector's
+        // drain may write, so the SDK cannot extend the absolute deadline.
+        if matches!(*self.state.phase.borrow(), Phase::Stopped) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Stdio stopped"));
+        }
+        Ok(())
+    }
 }
 impl<W: AsyncWrite + Unpin> AsyncWrite for CompletionWriter<W> {
     fn poll_write(
@@ -24,6 +33,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CompletionWriter<W> {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        this.check_open()?;
         // Lock order: admission/finish take operations then this barrier. This
         // nonblocking write poll never takes the operations mutex or awaits.
         let frame = match this.state.terminal_frame.lock() {
@@ -47,6 +57,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CompletionWriter<W> {
         result
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check_open()?;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

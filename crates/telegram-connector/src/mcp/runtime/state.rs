@@ -42,7 +42,7 @@ pub(super) struct State {
     pub first_drain_deadline: DrainDeadline,
     admission_closed: AtomicBool,
     pub changed: Notify,
-    pub write_gate: Mutex<()>,
+    pub write_gate: Arc<Mutex<()>>,
     // The write gate bounds this slot to one terminal frame, including a frame
     // fully accepted by AsyncWrite whose SDK flush has not settled yet.
     pub terminal_frame: std::sync::Mutex<Option<Arc<Operation>>>,
@@ -59,7 +59,7 @@ impl State {
             first_drain_deadline: DrainDeadline::default(),
             admission_closed: AtomicBool::new(false),
             changed: Notify::new(),
-            write_gate: Mutex::new(()),
+            write_gate: Arc::new(Mutex::new(())),
             terminal_frame: std::sync::Mutex::new(None),
             failure: Mutex::new(None),
         })

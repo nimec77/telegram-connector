@@ -534,6 +534,32 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn gateway_rejects_unissued_tools_list_cursors_and_null_call_fields() {
+    let fixture = Fixture::start().await;
+    let bearer = fixture.login("reader").await;
+    let cursor: Value = fixture
+        .rpc(&bearer, "tools/list", json!({"cursor":"unissued"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cursor["error"]["code"], -32602);
+    let null_arguments = fixture.call(&bearer, "search_messages", Value::Null).await;
+    assert_eq!(null_arguments["error"]["code"], -32602);
+    let omitted_arguments: Value = fixture
+        .rpc(&bearer, "tools/call", json!({"name":"search_messages"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(omitted_arguments["result"]["isError"], true);
+}
+
+#[tokio::test]
 async fn clients_complete_discovery_authorization_exchange_and_scoped_reads() {
     let f = Fixture::start().await;
     let reader = f.login("reader").await;

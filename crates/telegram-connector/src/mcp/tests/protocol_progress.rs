@@ -179,6 +179,43 @@ impl rmcp::ServerHandler for ProgressWait {
     }
 }
 #[tokio::test(start_paused = true)]
+async fn cancellation_finishes_a_committed_progress_frame_on_an_idle_connection() {
+    use tokio::io::AsyncReadExt;
+
+    let handler = ProgressWait {
+        started: Arc::new(tokio::sync::Notify::new()),
+        dropped: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mut wire = Wire::configured(handler.clone(), crate::config::ServerConfig::default(), 1);
+    let mut call = pending_call(json!(1));
+    call["params"]["_meta"]["progressToken"] = json!("committed");
+    wire.send(call).await;
+    let mut prefix = [0];
+    tokio::time::timeout(Duration::from_secs(1), wire.read.read_exact(&mut prefix))
+        .await
+        .expect("progress starts writing")
+        .expect("progress prefix");
+    wire.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(1), handler.dropped.notified())
+        .await
+        .expect("operation cancelled");
+
+    let mut line = String::from_utf8(prefix.to_vec()).expect("JSON prefix");
+    tokio::time::timeout(Duration::from_secs(1), wire.read.read_line(&mut line))
+        .await
+        .expect("committed progress finishes without a later write")
+        .expect("progress frame");
+    let progress: Value = serde_json::from_str(&line).expect("complete JSON frame");
+    assert_eq!(progress["method"], "notifications/progress");
+    assert_eq!(progress["params"]["progressToken"], "committed");
+    wire.send(modern(json!(2), "tools/list")).await;
+    assert_eq!(wire.recv().await["id"], 2);
+    assert!(wire.metrics.abandoned_requests().is_empty());
+    wire.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn cancellation_suppresses_progress_already_queued_behind_a_blocked_write() {
     let handler = ProgressWait {
         started: Arc::new(tokio::sync::Notify::new()),

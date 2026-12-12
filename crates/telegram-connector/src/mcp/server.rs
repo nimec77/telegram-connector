@@ -1342,9 +1342,15 @@ impl<T: TelegramClientTrait + 'static, R: RateLimiterTrait + 'static> ServerHand
     // default list_tools.
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
+        if request.is_some_and(|params| params.cursor.is_some()) {
+            return Err(rmcp::ErrorData::invalid_params(
+                "Invalid tools/list cursor",
+                None,
+            ));
+        }
         Ok(self.tools_list_result_for(context.protocol_version()))
     }
 }

@@ -6,6 +6,85 @@ use rmcp::model::{
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[tokio::test(start_paused = true)]
+async fn dropped_progress_send_cannot_release_the_next_responses_admission() {
+    let (client, writer) = tokio::io::duplex(1);
+    let state = State::new(
+        crate::config::ServerConfig {
+            max_in_flight_requests: 1,
+            ..Default::default()
+        },
+        Arc::new(crate::mcp::observability::SessionMetrics::new()),
+    );
+    let mut transport = StdioTransport::new(
+        tokio::io::empty(),
+        writer,
+        Arc::clone(&state),
+        Arc::new(ResponseBuffer::new(1, 1024)),
+        Duration::from_secs(1),
+    );
+    let id = RequestId::Number(1);
+    let first = state
+        .admit(id.clone(), Some(ProgressToken(id.clone())), false)
+        .await
+        .expect("admit the progress-producing operation");
+    let mut progress = Box::pin(transport.send(JsonRpcMessage::notification(
+        ServerNotification::ProgressNotification(ProgressNotification::new(
+            ProgressNotificationParam::new(ProgressToken(first.sdk_id.clone()), 1.0),
+        )),
+    )));
+    assert!(futures::poll!(&mut progress).is_pending());
+    let mut reader = BufReader::new(client);
+    let mut prefix = [0];
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut prefix),
+    )
+    .await
+    .expect("progress starts writing")
+    .expect("read the first byte");
+    assert_eq!(state.cancel(&id).await, Some(first.sdk_id.clone()));
+    drop(progress);
+
+    let second = state
+        .admit(RequestId::Number(2), None, false)
+        .await
+        .expect("cancellation frees the first slot");
+    let response = tokio::spawn(transport.send(JsonRpcMessage::response(
+        ServerResult::CallToolResult(CallToolResult::success(vec![ContentBlock::text("done")])),
+        second.sdk_id.clone(),
+    )));
+    let mut line = String::from_utf8(prefix.to_vec()).expect("JSON prefix");
+    tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+        .await
+        .expect("finish progress under backpressure")
+        .expect("progress line");
+    let progress: Value = serde_json::from_str(&line).expect("complete progress frame");
+    assert_eq!(progress["method"], "notifications/progress");
+    assert_eq!(progress["params"]["progressToken"], 1);
+    assert!(
+        matches!(
+            state.admit(RequestId::Number(3), None, false).await,
+            Err(error) if error.code == ErrorCode(1001)
+        ),
+        "a progress newline must not retire the pending response"
+    );
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+        .await
+        .expect("response reaches the wire")
+        .expect("response line");
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).expect("complete response")["id"],
+        2
+    );
+    response
+        .await
+        .expect("join response")
+        .expect("write response");
+    assert!(state.admit(RequestId::Number(3), None, false).await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
 async fn completed_response_suppresses_progress_already_waiting_for_the_writer() {
     let (client, writer) = tokio::io::duplex(1);
     let state = State::new(

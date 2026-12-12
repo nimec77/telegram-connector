@@ -606,25 +606,33 @@ async fn canonical_contract_bad_channel_is_rejected_before_rate_acquisition() {
 async fn canonical_contract_envelope_faults_and_argument_faults_are_distinct() {
     for modern_mode in [true, false] {
         let mut wire = start_mode(complete_server(OutputFormat::JsonV1), modern_mode).await;
-        for (id, args) in [json!(true), json!([]), json!(1), json!("bad")]
-            .into_iter()
-            .enumerate()
+        for (id, (field, value)) in [
+            ("arguments", json!(true)),
+            ("arguments", json!([])),
+            ("arguments", json!(1)),
+            ("arguments", json!("private fixture value")),
+            ("arguments", Value::Null),
+            ("inputResponses", Value::Null),
+            ("requestState", Value::Null),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let reply = call(
-                &mut wire,
-                id as i64 + 1,
-                "get_messages_batch",
-                args,
-                modern_mode,
-            )
-            .await;
+            let id = id as i64 + 1;
+            let mut req = request(id, "tools/call", modern_mode);
+            req["params"]["name"] = json!("get_messages_batch");
+            req["params"][field] = value;
+            wire.send(req).await;
+            let reply = wire.recv().await;
+            assert_eq!(reply["id"], id);
             assert!(reply.get("result").is_none(), "malformed envelope: {reply}");
-            assert!(reply["error"]["code"].is_number());
+            assert_eq!(reply["error"]["code"], -32602);
+            assert!(reply["error"].get("data").is_none(), "{reply}");
         }
         let unknown = call(&mut wire, 10, "no_such_tool", json!({}), modern_mode).await;
         assert_eq!(unknown["error"]["code"], -32602);
         assert!(unknown.get("result").is_none());
-        for (id, args) in [(11, Some(Value::Null)), (12, None), (13, Some(json!({})))] {
+        for (id, args) in [(12, None), (13, Some(json!({})))] {
             let mut req = request(id, "tools/call", modern_mode);
             req["params"]["name"] = json!("get_messages_batch");
             if let Some(args) = args {
@@ -644,14 +652,10 @@ async fn canonical_contract_envelope_faults_and_argument_faults_are_distinct() {
         )
         .await;
         assert_eq!(envelope(&coerced)["data"]["returned"], 1);
-        let no_required = call(
-            &mut wire,
-            15,
-            "get_last_responses",
-            Value::Null,
-            modern_mode,
-        )
-        .await;
+        let mut req = request(15, "tools/call", modern_mode);
+        req["params"]["name"] = json!("get_last_responses");
+        wire.send(req).await;
+        let no_required = wire.recv().await;
         assert_eq!(no_required["result"]["isError"], true);
         assert_eq!(envelope(&no_required)["error"]["code"], "invalid_input");
         wire.close().await;
@@ -965,12 +969,35 @@ async fn canonical_contract_status_retains_explicit_unavailability() {
     limiter.expect_capacity().returning(|| 30.0);
     limiter.expect_refill_rate().returning(|| 1.0);
     let mut wire = Wire::with_handler(McpServer::new(Arc::new(client), Arc::new(limiter)));
-    let reply = call(&mut wire, 1, "check_mcp_status", json!({}), true).await;
+    let mut status = request(1, "tools/call", true);
+    status["params"]["name"] = json!("check_mcp_status");
+    wire.send(status).await;
+    let reply = wire.recv().await;
     let data = &envelope(&reply)["data"];
     assert_eq!(reply["result"]["isError"], false);
     assert!(data["rate_limiter"]["tokens"].is_null());
     assert!(data["rate_limiter"]["unavailable"].is_string());
     wire.close().await;
+}
+
+#[tokio::test]
+async fn tools_list_rejects_cursors_in_both_stdio_revisions() {
+    for modern_mode in [false, true] {
+        let mut wire = start_mode(server(), modern_mode).await;
+        let mut list = request(1, "tools/list", modern_mode);
+        list["params"]["cursor"] = json!("unissued");
+        wire.send(list).await;
+        assert_eq!(wire.recv().await["error"]["code"], -32602);
+        wire.send(request(2, "tools/list", modern_mode)).await;
+        assert_eq!(
+            wire.recv().await["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            16
+        );
+        wire.close().await;
+    }
 }
 
 #[tokio::test]

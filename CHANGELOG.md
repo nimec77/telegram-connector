@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Update rmcp and rmcp-macros to 3.13.0. The workspace remains Chrono-free.
+- Replace the yanked Serde 1.0.229 packages with 1.0.230 in the lockfile.
+- Return invalid-params errors for unissued `tools/list` cursors and explicit
+  null values in optional `tools/call` envelope fields.
+
+### Fixed
+
+- Finish committed stdio progress frames after request cancellation without
+  releasing the next response's admission slot or extending the shutdown deadline.
+- Omit SDK parser details from malformed stdio tool-call errors and response recovery.
+
 ## [0.33.2] - 2026-12-09
 
 ### Changed

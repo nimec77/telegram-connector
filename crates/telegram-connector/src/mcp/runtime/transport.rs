@@ -1,5 +1,5 @@
 //! Strict bounded framing before SDK dispatch; SDK still owns output encoding.
-use super::state::State;
+use super::state::{Phase, State};
 use super::writer::CompletionWriter;
 use crate::mcp::observability::{InstrumentedTransport, ResponseBuffer};
 use futures::future::BoxFuture;
@@ -212,7 +212,7 @@ where
                 _ = operation.cancelled() => return Ok(()),
                 _ = state.stopped() => return Ok(()),
                 _ = bootstrap_write_stalled(&state, bootstrap_deadline) => return Ok(()),
-                gate = state.write_gate.lock() => gate,
+                gate = Arc::clone(&state.write_gate).lock_owned() => gate,
             };
             if *operation.cancelled.borrow() {
                 return Ok(());
@@ -269,30 +269,44 @@ where
                     return Err(io::Error::other("Output completion state unavailable"));
                 }
             }
-            let send = writer.lock().await.send_correlated(
-                item,
-                Some(operation.sdk_id.clone().into_json_value().to_string()),
-            );
-            // Once a frame starts writing it is committed: finish its bytes even
-            // if cancellation races. Only connection shutdown interrupts a frame.
-            let result = tokio::select! {
-                biased;
-                _ = state.stopped() => Err(io::Error::new(io::ErrorKind::Interrupted, "Shutdown deadline")),
-                _ = bootstrap_write_stalled(&state, bootstrap_deadline) => Err(io::Error::new(io::ErrorKind::TimedOut, "Bootstrap output stalled")),
-                result = send => result,
+            let is_progress = progress.is_some();
+            let write = async move {
+                let _gate = gate;
+                if is_progress && *operation.cancelled.borrow() {
+                    return Ok(());
+                }
+                let send = writer.lock().await.send_correlated(
+                    item,
+                    Some(operation.sdk_id.clone().into_json_value().to_string()),
+                );
+                let result = tokio::select! {
+                    biased;
+                    _ = state.stopped() => Err(io::Error::new(io::ErrorKind::Interrupted, "Shutdown deadline")),
+                    _ = bootstrap_write_stalled(&state, bootstrap_deadline) => Err(io::Error::new(io::ErrorKind::TimedOut, "Bootstrap output stalled")),
+                    result = send => result,
+                };
+                if response_id.is_some() {
+                    state.finish(&operation).await;
+                }
+                if let Err(error) = &result
+                    && !matches!(*state.phase.borrow(), Phase::Stopped)
+                {
+                    state
+                        .fail(io::Error::new(error.kind(), "Stdio write failed"))
+                        .await;
+                }
+                result
             };
-            if response_id.is_some() {
-                state.finish(&operation).await;
+            if is_progress {
+                // rmcp may drop the waiter on request cancellation. The write
+                // keeps the gate until the complete frame is flushed or the
+                // connection stops, so its newline cannot retire a later reply.
+                tokio::spawn(write)
+                    .await
+                    .map_err(|_| io::Error::other("Stdio progress writer failed"))?
+            } else {
+                write.await
             }
-            drop(gate);
-            if let Err(error) = &result
-                && !matches!(*state.phase.borrow(), super::state::Phase::Stopped)
-            {
-                state
-                    .fail(io::Error::new(error.kind(), "Stdio write failed"))
-                    .await;
-            }
-            result
         }
     }
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
@@ -449,6 +463,21 @@ where
                         }
                         continue;
                     }
+                    // Malformed tools/call requests fall back to CustomRequest.
+                    // Keep raw SDK parser details off the wire and out of recovery.
+                    if matches!(&request.request, ClientRequest::CustomRequest(call) if call.method == "tools/call")
+                    {
+                        if !self
+                            .reject(
+                                Some(request.id.clone()),
+                                ErrorData::invalid_params("Invalid tool call parameters", None),
+                            )
+                            .await
+                        {
+                            return None;
+                        }
+                        continue;
+                    }
                     let bootstrap = !self.started
                         && matches!(
                             request.request,
@@ -523,8 +552,18 @@ where
         }
     }
     async fn close(&mut self) -> io::Result<()> {
+        if matches!(*self.state.phase.borrow(), Phase::Draining(_)) {
+            // A cancelled progress write may still own the gate after the
+            // request set drains. Give it the remainder of the same deadline.
+            tokio::select! {
+                biased;
+                _ = self.state.stopped() => {}
+                _ = self.state.write_gate.lock() => {}
+            }
+        }
         self.state.stop().await;
         self.rejections.clear();
+        let _gate = self.state.write_gate.lock().await;
         self.writer.lock().await.close().await
     }
 }

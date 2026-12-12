@@ -18,7 +18,7 @@ missing_errors_doc = "warn"
 return_self_not_must_use = "warn"
 
 [workspace.dependencies]
-rmcp = { version = "3.12.1", default-features = false }
+rmcp = { version = "3.13.0", default-features = false }
 
 # Telegram — upstream moved to Codeberg in Feb 2026; the GitHub repo is a
 # stale mirror slated for deletion. Do not point these back at github.com.

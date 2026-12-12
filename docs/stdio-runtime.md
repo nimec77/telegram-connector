@@ -7,7 +7,7 @@ in `params._meta` under the `io.modelcontextprotocol/` prefix. Client identity i
 optional and scoped to the request. Legacy clients send `initialize` with
 2025-11-25, followed by `notifications/initialized`.
 
-The stdio runtime uses crates.io rmcp 3.12.1 with default features disabled.
+The stdio runtime uses crates.io rmcp 3.13.0 with default features disabled.
 [SDK dependency](dependency-status.md#published-rmcp-sdk)
 
 The separately deployed `telegram-mcp-http` gateway uses only the 2026-07-28
@@ -40,10 +40,12 @@ When an ID cannot be read, the error response omits the `id` key, following the 
 and [MCP 2025-11-25 error contract](https://modelcontextprotocol.io/specification/2025-11-25/basic#error-responses).
 The SDK encoding is retained; generic non-MCP clients requiring explicit `id: null`
 are outside these supported dated contracts.
-Unknown methods return -32601; unknown tools return -32602. Typed tool argument
-failures on valid argument objects become `isError:true` tool results with the configured
-canonical or legacy output. Non-object arguments remain protocol errors. The application
-output format is independent of protocol negotiation; see the [output contract](tool-contract.md).
+Unknown methods return -32601. Unknown tools, unissued `tools/list` cursors, and
+malformed `tools/call` envelope fields return -32602. Omit unused optional call
+fields such as `arguments`, `inputResponses`, and `requestState`. Typed tool
+argument failures on valid argument objects become `isError:true` tool results
+with the configured canonical or legacy output. The application output format is
+independent of protocol negotiation. See the [output contract](tool-contract.md).
 
 Admission is nonwaiting. An overload or draining rejection returns application
 code 1001 before tool dispatch or account token acquisition. Numeric and string

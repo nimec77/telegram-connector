@@ -40,6 +40,15 @@ line. The lockfile resolves **2.5.9** and its `form_urlencoded` dependency
 **1.2.3**. This clears the URL origin calculation advisory.
 [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592.html)
 
+On 2026-12-12 the workspace advanced rmcp and rmcp-macros to **3.13.0**.
+SDK default features remain disabled and the graph stays Chrono-free.
+The fresh audit also found that the locked serde, serde_core, and serde_derive
+**1.0.229** packages were yanked. The lockfile resolves all three to **1.0.230**.
+The stdio connector finishes a committed progress frame even when the SDK drops
+its send future after cancellation. Output accounting and the shutdown deadline
+remain connector-owned. The HTTP gateway continues to serve stateless requests.
+[Upstream release](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.13.0)
+
 ## Temporary rmcp pin — 2026-11-20
 
 At the time, the released SDK was 3.11.0. The workspace used the exact unreleased
