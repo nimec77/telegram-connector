@@ -378,6 +378,7 @@ skills in `.agents/skills/`.
 | [Hosted services](docs/hosted-services.md) / [OpenAPI](crates/telegram-api/openapi/v1.yaml) | Hosted setup, owner-managed access, channel history, group recording and live SSE |
 | [Workspace acceptance](docs/validation/2026-11-20-workspace-services.md) | Integration evidence and installation checks |
 | [Hosted account acceptance](docs/validation/2026-11-26-hosted-account.md) | Browser workflows, recording migration, and 0.29.0 validation |
+| [Hosted grant verification](docs/formal-verification.md) | Optional Lean proofs and offline comparison with Rust |
 | [Output contract and migration](docs/tool-contract.md) | JSON envelopes, schemas, typed errors, IDs, media ordering and legacy mode |
 | [Sending](docs/sending.md) | Opt-in text/media, local upload roots, exact destinations, delivery truth and recovery |
 | [Stdio runtime](docs/stdio-runtime.md) | Protocol negotiation, admission, cancellation, progress, shutdown and offline probes |

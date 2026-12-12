@@ -1,0 +1,13 @@
+name = "telegram-verification"
+version = "0.1.0"
+defaultTargets = ["Telegram", "grant_cases"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Telegram"
+
+[[lean_exe]]
+name = "grant_cases"
+root = "Main"

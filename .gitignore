@@ -2,6 +2,9 @@
 /target/
 **/*.rs.bk
 
+# Lean verification build outputs
+/verification/.lake/
+
 # IDE
 .idea/
 .vscode/

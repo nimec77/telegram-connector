@@ -29,6 +29,21 @@ lint:
 # Pre-commit gate: formatting, Clippy, all tests/doctests, and warning-free rustdoc
 check: fmt-check lint test doc
 
+# Check the hosted channel policy proofs and examples
+verify-lean:
+    cd verification && lake build Telegram
+
+# Replay the executable Lean model against disposable hosted HTTP fixtures
+verify-conformance: verify-lean
+    #!/usr/bin/env bash
+    set -euo pipefail
+    (cd verification && lake build grant_cases)
+    # Cargo normally succeeds when an exact filter matches no tests.
+    cargo test --locked -p telegram-api --features service --lib -- \
+        --ignored --exact service::accounts::tests::lean_grants::lean_grant_conformance \
+        --format pretty --color never | \
+        awk '{print} /^test result: ok\. 1 passed;/ {passed=1} END {exit !passed}'
+
 # Run the MCP server binary
 run:
     cargo run --locked -p telegram-connector --bin telegram-mcp

@@ -62,6 +62,10 @@ cached; tests use mocks and need no Telegram credentials or live session.
 
 ## Hosted verification
 
+For channel policy edits, the optional [Lean checks](formal-verification.md)
+prove the grant model (`just verify-lean`) and compare it with the hosted HTTP
+routes (`just verify-conformance`). The Rust suite skips the comparison by default.
+
 Run member builds separately to check production feature isolation.
 
 ```bash
