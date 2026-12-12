@@ -7,6 +7,9 @@ use telegram_core::streams::{ChannelHead, ChannelHeadLookup, StreamLimits, test_
 use telegram_core::telegram::types::ChannelId;
 use tokio::time::Instant;
 
+#[path = "lean_grants.rs"]
+mod lean_grants;
+
 struct EmptyChannel;
 
 #[async_trait::async_trait]
