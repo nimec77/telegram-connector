@@ -5,6 +5,11 @@ Use the `gh` skill and CLI. Set `repo` to the verified GitHub `OWNER/REPO`,
 tags](github-tags.md). Work from the repository root. Use an account with write
 access for drafts. A read-only account can miss an existing draft.
 
+For an existing public release, go directly to **Verify availability**, even if
+the original workflow artifacts have expired. For verify-only, inspect the
+requested tag and release without any edits or reruns. If it is a draft,
+verify its downloads and report that it is unpublished.
+
 ## Find the matching build
 
 For a new tag, the [workflow](../../../../.github/workflows/release.yml) builds
@@ -36,8 +41,6 @@ Inspect the exact tag, including for an existing tag or a resumed operation.
 gh release view "$tag" -R "$repo" --json tagName,isDraft,isPrerelease,url,publishedAt,assets,body
 ```
 
-For an already public release or a verify-only request, skip edits and verify
-the existing state below. A verify-only request for a draft reports draft status.
 For publication, require a matching stable draft, successful runs and appropriate
 release notes. Review the [distribution checklist](../../../../docs/maintenance.md#prepare-and-review-a-release).
 Use a fresh directory per download. Stop on any failed command or mismatch.
@@ -66,11 +69,19 @@ Require the repository to be public, the tag to resolve to the expected commit
 and the release to have the exact tag, `isDraft=false`, `isPrerelease=false`,
 a publication timestamp and a release URL. Check every asset is uploaded.
 Use a new temporary directory for an existing release. Allow a short bounded
-retry for download propagation. Prefer a read-only account for public checks.
+retry for download propagation. Use the public browser URLs without credentials
+to check that ordinary users can download the assets. Run with Bash and stop
+on any failed command. Check that the 13 URLs match the repository, tag and
+expected filenames before downloading.
 
 ```bash
 gh release view "$tag" -R "$repo" --json tagName,isDraft,isPrerelease,publishedAt,url,assets
-gh release download "$tag" -R "$repo" -D "$work/public"
+gh release view "$tag" -R "$repo" --json assets --jq '.assets[].url' > "$work/urls"
+mkdir "$work/public"
+while IFS= read -r url; do
+  curl -q --fail --silent --show-error --location --proto '=https' --max-time 180 \
+    --output "$work/public/${url##*/}" "$url" || exit 1
+done < "$work/urls"
 python3 scripts/release.py verify "$tag" "$work/public"
 ```
 

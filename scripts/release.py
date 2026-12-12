@@ -17,6 +17,11 @@ PROGRAMS = ("telegram-mcp", "telegram-api", "telegram-mcp-http")
 PLATFORMS = ("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
 
 
+def require_stable_tag(tag: str) -> None:
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+        raise ValueError(f"expected a stable version tag, got {tag!r}")
+
+
 def version_tag(requested: str | None) -> str:
     members = {}
     for name in ("telegram-connector", "telegram-core", "telegram-api", "telegram-mcp-http"):
@@ -24,8 +29,7 @@ def version_tag(requested: str | None) -> str:
             members[name] = tomllib.load(manifest)
     version = members["telegram-connector"]["package"]["version"]
     tag = "v" + version
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
-        raise ValueError(f"expected a stable version tag, got {tag!r}")
+    require_stable_tag(tag)
     if requested is not None and requested != tag:
         raise ValueError(f"expected tag {tag}, got {requested!r}")
     for name, member in members.items():
@@ -127,6 +131,7 @@ def checksums(archives: list[Path]) -> bytes:
 
 
 def verify(tag: str, directory: Path) -> None:
+    require_stable_tag(tag)
     names = {f"{name}-{tag}-{label}.tar.gz" for label in PLATFORMS for name in PROGRAMS}
     require_contents(directory, names | {"SHA256SUMS"})
     manifest = directory / "SHA256SUMS"
@@ -169,6 +174,9 @@ def main() -> None:
         subparser.add_argument("directory", type=Path)
 
     args = parser.parse_args()
+    if args.command == "verify":
+        verify(args.tag, args.directory)
+        return
     tag = version_tag(args.tag)
     if args.command == "version":
         print(tag)
@@ -176,8 +184,6 @@ def main() -> None:
         package(tag, args.platform, args.notices, args.out)
     elif args.command == "collect":
         collect(tag, args.directory)
-    elif args.command == "verify":
-        verify(tag, args.directory)
 
 
 if __name__ == "__main__":

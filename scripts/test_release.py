@@ -180,6 +180,14 @@ class ReleaseTests(unittest.TestCase):
         sums.write_text("".join(line for line in sums.read_text().splitlines(True) if missing not in line))
         self.assertIn(missing, self.helper("verify", "v1.2.3", bundle, success=False))
 
+    def test_past_downloads_verify_independently_of_the_current_checkout(self):
+        bundle = self.prepare_assets() / "bundle"
+        self.helper("collect", "v1.2.3", "assets")
+        (bundle / "notes.md").unlink()
+        (self.root / "crates").rename(self.root / "past-workspace")
+        self.helper("verify", "v1.2.3", bundle)
+        self.assertIn("stable", self.helper("verify", "v1.2.3-rc.1", bundle, success=False))
+
     def test_missing_extra_or_empty_asset_cannot_produce_a_manifest(self):
         assets = self.prepare_assets()
         for extra in ("config.toml", "telegram-mcp-v1.2.2-linux-arm64.tar.gz"):
