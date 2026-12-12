@@ -5,7 +5,7 @@ opt-in text and media sending over MTProto. Run `telegram-mcp` locally over
 stdio, or deploy the hosted HTTPS API and HTTP MCP gateway. The hosted API
 also streams live channel posts over SSE.
 
-Current package version: [0.33.5](CHANGELOG.md#0335---2026-12-12).
+Current package version: [0.33.6](CHANGELOG.md#0336---2026-12-12).
 
 [Download a binary](https://github.com/nimec77/telegram-connector/releases) ·
 [Choose your platform](#installation) · [Build from source](#build-from-source)
@@ -106,7 +106,7 @@ Use the absolute path to the extracted binary in your MCP client.
 Build the local stdio connector from a tagged checkout.
 
 ```bash
-git clone --branch v0.33.5 --single-branch https://github.com/nimec77/telegram-connector.git
+git clone --branch v0.33.6 --single-branch https://github.com/nimec77/telegram-connector.git
 cd telegram-connector
 cargo build --locked --release -p telegram-connector  # target/release/telegram-mcp
 ```
