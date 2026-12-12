@@ -2,8 +2,10 @@
 
 Read this after the version consistency check and Rust gate pass. New tags use
 the repository convention: annotated `v<package-version>`, message `Release v<version>`.
-Publishing a tag sends its reachable commits to GitHub; it does not update a branch
-or create a GitHub Release. Existing version tags are immutable.
+Publishing a tag sends its reachable commits to GitHub without updating a branch.
+When the tagged commit contains the binary release workflow, pushing a new
+stable version tag starts builds and prepares a draft. Publishing the draft
+requires separate authorization. Existing version tags are immutable.
 
 ## Select the destination and release commit
 

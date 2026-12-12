@@ -7,8 +7,9 @@ the offline stdio process and client probes and the hosted account page fixture.
 The scheduled and manually triggered floating-nightly workflow runs separately.
 Windows runtime support remains unverified. [Check commands](conventions.md#formatting-and-quality-gate)
 Action revisions are immutable and reviewed; checkout uses Node24 and requires
-runner >=2.327.1 (hosted runners provide the runtime). Credentials are not persisted,
-and workflows use only `contents: read` with ordinary pull_request events.
+runner >=2.327.1 (hosted runners provide the runtime). Credentials are not persisted.
+Pull request workflows use only `contents: read`. The only job that requests
+`contents: write` is the tag-triggered release draft job.
 
 Security runs on pushes, PRs, a weekly schedule and manual dispatch. It installs
 cargo-audit 0.22.0 and cargo-deny 0.20.2 with locked tool dependencies. Fresh audit
@@ -78,3 +79,70 @@ native macOS checks; Linux setup/execution is owner-managed and does not block i
 The existing CI matrix remains configured for both platforms. If a hosted run is
 performed later, record its actual platform and installed versions separately;
 configuration alone does not prove a workflow ran or a live session migrated.
+
+## Binary releases
+
+The [Binary releases workflow](../.github/workflows/release.yml) prepares downloads
+for [GitHub Releases](https://github.com/nimec77/telegram-connector/releases).
+The [installation guide](../README.md#installation) explains the file names.
+
+### Test the process
+
+Once the workflow is on the default branch, select **Actions → Binary releases →
+Run workflow**, choose the revision and start a run. A manual run produces an
+Actions artifact named `release-bundle` with the archives, `SHA256SUMS` and
+`notes.md`. It cannot create or change a release, even when run on a tag.
+Artifacts are retained for seven days. Branch tests use the package version in
+their filenames and may include untagged changes. Keep these separate from
+published downloads.
+
+For a local check on Apple Silicon, start in the workspace root with Python 3.11.4+
+and the pinned nightly. Run the three [isolated binary builds](conventions.md#hosted-verification)
+after fetching the locked dependencies. Use a fresh output directory for each run.
+
+```sh
+python3 -B -m unittest discover -s scripts -p 'test_release*.py'
+tag=$(python3 scripts/release.py version)
+work=$(mktemp -d)
+python3 scripts/release_notices.py > "$work/notices.txt"
+python3 scripts/release.py package "$tag" macos-arm64 "$work/notices.txt" "$work/dist"
+```
+
+### Prepare and review a release
+
+1. Use the [version-bump workflow](codex.md#version-bump-skill) to push a new
+   annotated `vMAJOR.MINOR.PATCH` tag. Only tags whose commits contain the workflow
+   can trigger builds. Existing tags stay in place. The workflow checks the
+   tag against all four package versions and versioned internal dependencies.
+   It also checks the connector lock entry, README and dated changelog section.
+   The release notes include that section's text when present.
+2. Check the four native builds on macOS 15 and Ubuntu 22.04, each on ARM64
+   and x86-64. Each uses `rust-toolchain.toml`, fetches the locked dependencies,
+   then builds each binary separately offline. Each archive is unpacked and
+   tested with `--help`. The connector also reports its version. These checks
+   require no Telegram credentials, configuration, signing keys or live sessions.
+3. After collection, the draft job verifies the checksums, checks the remote
+   tag commit, and refuses any existing draft or published release for that tag.
+   It uses the job's GitHub token with no source checkout. Check the draft's
+   12 archives and `SHA256SUMS`, the release notes and the separate CI and
+   security runs for the same commit. CI and security run independently of
+   draft creation.
+4. Review distribution terms and notices before publication. Each archive
+   includes `THIRD-PARTY-NOTICES.txt` for the combined native build graphs,
+   including build dependencies. The generator collects packaged license and
+   notice files and supplements missing texts from [pinned upstream copies](../scripts/notices/).
+   Check dependency updates for new or changed notices, including source headers
+   and the Apple SDK considerations in the objc2 notice. First-party licensing
+   remains unassigned. This collection does not establish distribution clearance.
+5. With release authorization, open the draft and select **Publish release**.
+   This is the step that makes the downloads public. Checksums help detect
+   corrupted downloads. They provide no independent publisher signature.
+
+### Recover a failed run
+
+Retry a transient build failure from the original tag run. If the upload failed,
+inspect GitHub Releases first. A draft may already exist with only some files.
+Review its contents before deciding whether to complete it from the same run's
+`release-bundle` or discard the incomplete draft and rerun. Preserve the tag
+and any existing published assets. If source or workflow changes are needed,
+fix them on a branch and prepare a new version.

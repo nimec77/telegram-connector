@@ -155,5 +155,6 @@ annotated `v<version>` tag, and pushes only that tag to the selected GitHub remo
 (default `origin`). It verifies the remote tag's commit and never moves an existing
 version tag. A current-version request also repairs a missing tag. Use `local-only`
 or `no-push` to stop after local validation; dry runs create no commits or tags.
-Branch pushes, additional merges and GitHub Release publication remain separate
-operations requiring their own scope.
+Pushing a new stable tag containing the [binary release workflow](maintenance.md#binary-releases)
+starts builds and prepares a GitHub draft. Branch pushes, additional merges and
+publishing that draft remain separate operations requiring their own scope.
