@@ -3,6 +3,9 @@ use crate::contracts::SessionInfo;
 use crate::identity::Audience;
 use telegram_core::telegram::client::metadata_fixture::GroupProbeGate;
 
+#[path = "avatar_tests.rs"]
+mod avatar_tests;
+
 struct Owner {
     http: reqwest::Client,
     base: String,
@@ -212,6 +215,14 @@ async fn seed(
 ) -> (Arc<RateLimiter>, Arc<Capture>) {
     let (mut client, _runner, _session) = stalled_client().await;
     client.set_metadata_fixture(observations);
+    seed_client(hosted, generation, client).await
+}
+
+async fn seed_client(
+    hosted: &Hosted,
+    generation: &AccountGeneration,
+    client: TelegramClient,
+) -> (Arc<RateLimiter>, Arc<Capture>) {
     let client = Arc::new(client);
     let selected = hosted
         .store
@@ -229,7 +240,8 @@ async fn seed(
             Arc::clone(&hosted.groups.changed),
             hosted.groups.pending_gap(generation.id()).unwrap(),
         )
-        .with_peer_cache(&client),
+        .with_peer_cache(&client)
+        .with_author_avatars(!hosted.config.author_avatar_clients.is_empty()),
     );
     hosted.groups.register(generation.id(), &capture).unwrap();
     let limiter = seed_fixture(hosted, generation, &client, Some(Arc::clone(&capture))).await;

@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "avatar_tests.rs"]
+mod avatar_tests;
+
 const OWNER: &str = "fixture owner";
 const BASIC: &str = "chat:42";
 const SUPERGROUP: &str = "supergroup:42";

@@ -39,7 +39,7 @@ impl std::fmt::Display for GroupRef {
 }
 
 /// The original sender's identity category.
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthorKind {
     /// A non-bot Telegram user.

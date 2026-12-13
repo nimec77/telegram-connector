@@ -51,6 +51,9 @@ pub struct HostedConfig {
     /// Retention for the replayable group journal.
     #[serde(default)]
     pub group_changes: GroupChangesConfig,
+    /// Registered direct clients explicitly permitted to request recorded author thumbnails.
+    #[serde(default)]
+    pub author_avatar_clients: HashSet<String>,
     /// Explicit OAuth client IDs allowed to use public directory discovery.
     #[serde(default)]
     pub discovery_clients: HashSet<String>,
@@ -110,6 +113,7 @@ pub(super) struct Hosted {
     pub(super) store: Arc<AccountStore>,
     pub(super) uploads: Option<super::uploads::Uploads>,
     pub(super) media: super::media::MediaStore,
+    pub(super) avatars: super::author_avatars::AvatarStore,
     pub(super) config: HostedConfig,
     pub(super) groups: GroupMonitoring,
     pub(super) cancellation: CancellationToken,
@@ -177,6 +181,9 @@ impl Hosted {
             || !config
                 .discovery_clients
                 .is_subset(&config.registered_clients)
+            || !config
+                .author_avatar_clients
+                .is_subset(&config.registered_clients)
             || config.eligible_channels.as_ref().is_some_and(|channels| {
                 channels.len() > 10_000
                     || channels.iter().any(|id| positive_channel_id(id).is_none())
@@ -233,6 +240,7 @@ impl Hosted {
             groups,
             uploads,
             media: super::media::MediaStore::default(),
+            avatars: super::author_avatars::AvatarStore::default(),
             registry: AccountRegistry::new(
                 config.max_accounts,
                 Duration::from_secs(config.idle_seconds),
@@ -342,7 +350,8 @@ impl Hosted {
                             Arc::clone(&self.groups.changed),
                             self.groups.pending_gap(generation.id())?,
                         )
-                        .with_peer_cache(&client),
+                        .with_peer_cache(&client)
+                        .with_author_avatars(!self.config.author_avatar_clients.is_empty()),
                     );
                     self.groups.register(generation.id(), &capture)?;
                     Some(capture)
@@ -436,6 +445,7 @@ async fn maintain(hosted: Weak<Hosted>) {
                 uploads.reap();
             }
             service.media.purge_expired();
+            service.avatars.purge_expired();
             prune_group_journal(&service, &mut journal_purge_after).await;
             let _ = service.linking.reap(&service.store).await;
             cleanup_retired(&service).await;
@@ -827,6 +837,7 @@ pub(super) async fn unlink(
             uploads.invalidate(&generation, None);
         }
         hosted.media.invalidate(&generation, None);
+        hosted.avatars.invalidate(&generation, None);
         if let Some(capture) = hosted.groups.capture(generation.id())? {
             capture
                 .replace_selection(
@@ -952,6 +963,7 @@ pub(super) async fn update_grant(
         uploads.invalidate(&generation, Some(&client));
     }
     hosted.media.invalidate(&generation, Some(&client));
+    hosted.avatars.invalidate(&generation, Some(&client));
     hosted.writers.revoke(&generation, Some(&client));
     let _ = hosted.grant_changes.send(());
     Ok(Json(GrantView {

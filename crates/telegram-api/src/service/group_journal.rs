@@ -9,6 +9,7 @@ use telegram_core::UtcTimestamp;
 use telegram_core::telegram::session_storage::prepare_private_database;
 use tokio::sync::Mutex;
 
+mod avatars;
 mod cursor;
 mod messages;
 mod periods;

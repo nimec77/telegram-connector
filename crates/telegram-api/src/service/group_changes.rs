@@ -382,7 +382,18 @@ pub(super) async fn require_membership(
     lease: &AccountLease<ActiveAccount>,
     group: GroupRef,
 ) -> Result<(), ApiError> {
-    lease.limiter().acquire(1).await.map_err(from_telegram)?;
+    require_membership_preserving(lease, group, 0).await
+}
+
+pub(super) async fn require_membership_preserving(
+    lease: &AccountLease<ActiveAccount>,
+    group: GroupRef,
+    reserve: u32,
+) -> Result<(), ApiError> {
+    lease
+        .limiter()
+        .acquire_preserving(1, reserve)
+        .map_err(from_telegram)?;
     if joined_group(&lease.client().client, group)
         .await
         .map_err(from_telegram)?
