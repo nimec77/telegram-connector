@@ -91,6 +91,8 @@ impl TelegramClient {
             runner_handle: tokio::sync::Mutex::new(runner_handle),
             #[cfg(all(feature = "image-preview", any(test, feature = "test-support")))]
             media_source: None,
+            #[cfg(all(feature = "image-preview", any(test, feature = "test-support")))]
+            avatar_source: None,
             #[cfg(any(test, feature = "test-support"))]
             metadata_fixture: None,
             stream_updates,

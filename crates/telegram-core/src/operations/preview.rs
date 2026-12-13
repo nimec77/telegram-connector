@@ -5,6 +5,25 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageDecoder as _, ImageReader, Limits};
 use std::borrow::Cow;
 use std::io::Cursor;
+use tokio::sync::Semaphore;
+
+static IMAGE_JOBS: Semaphore = Semaphore::const_new(2);
+
+pub(crate) async fn image_job<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    let permit = IMAGE_JOBS
+        .acquire()
+        .await
+        .map_err(|_| Error::Internal("preview worker unavailable"))?;
+    tokio::task::spawn_blocking(move || {
+        // Hold capacity for the entire job even after a timeout drops its waiter.
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|_| Error::Internal("preview worker failed"))?
+}
 
 /// Maximum source side length, checked before decoding pixels.
 pub const MAX_DECODED_DIMENSION: u32 = 8192;
@@ -52,6 +71,23 @@ const MAX_CAP_ITERATIONS: usize = 5;
 /// JPEG SOI magic — cheap already-JPEG sniff for the passthrough branch.
 fn is_jpeg(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xff, 0xd8])
+}
+
+pub(crate) fn author_avatar(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    const CAP: usize = 32 * 1024;
+    if !is_jpeg(bytes) || !bytes.ends_with(&[0xff, 0xd9]) {
+        return Err(Error::DownloadFailed("Incomplete author JPEG".into()));
+    }
+    // A fitting source could still carry identifying metadata. Only encode pixels.
+    let decoded = decode_bounded(bytes).map_err(|error| match error {
+        Error::DownloadFailed(_) => Error::DownloadFailed("Invalid author JPEG".into()),
+        typed => typed,
+    })?;
+    let jpeg = encode_jpeg(&downscale(&decoded, 96))?;
+    if jpeg.len() > CAP {
+        return Err(Error::PayloadCapExceeded { limit: CAP });
+    }
+    Ok(jpeg)
 }
 
 /// Bounded preview bytes and their actual pixel dimensions.

@@ -3,6 +3,7 @@
 use crate::contracts::groups::{Author, AuthorKind};
 use grammers_client::tl;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use telegram_core::telegram::types::PeerNamespace;
 
 const MAX_PROFILES: usize = 4096;
@@ -15,6 +16,37 @@ pub(super) struct Profile {
     name: Option<String>,
     username: Option<String>,
     name_source: NameSource,
+    photo: PhotoState,
+}
+
+#[derive(Clone, Default)]
+struct PhotoState {
+    full: bool,
+    // A new allocation invalidates old handles even if the same photo returns after removal.
+    id: Option<Arc<i64>>,
+}
+
+impl PhotoState {
+    fn update(&self, user: &tl::types::User) -> Self {
+        if user.min && !user.apply_min_photo && self.full && !user.deleted {
+            return self.clone();
+        }
+        let id = match &user.photo {
+            Some(tl::enums::UserProfilePhoto::Photo(photo))
+                if !user.deleted && !photo.personal && photo.photo_id != 0 && photo.dc_id > 0 =>
+            {
+                Some(match &self.id {
+                    Some(old) if **old == photo.photo_id => Arc::clone(old),
+                    _ => Arc::new(photo.photo_id),
+                })
+            }
+            _ => None,
+        };
+        Self {
+            full: self.full || !user.min,
+            id,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -26,6 +58,7 @@ enum NameSource {
 
 #[derive(Default)]
 pub(super) struct SenderProfiles {
+    pub(super) collect_avatars: bool,
     known: Profiles,
     insertion_order: VecDeque<PeerKey>,
 }
@@ -36,6 +69,14 @@ pub(super) struct BatchProfiles<'a> {
 }
 
 impl SenderProfiles {
+    pub(super) fn avatar(&self, id: i64, kind: AuthorKind) -> Option<Arc<i64>> {
+        let profile = self.known.get(&(PeerNamespace::User, id))?;
+        if profile.kind != kind || !matches!(kind, AuthorKind::User | AuthorKind::Bot) {
+            return None;
+        }
+        profile.photo.id.clone()
+    }
+
     pub(super) fn batch(
         &self,
         users: &[tl::enums::User],
@@ -47,10 +88,27 @@ impl SenderProfiles {
             observed: Profiles::new(),
         };
         for user in users {
-            if let tl::enums::User::User(user) = user {
-                let key = (PeerNamespace::User, user.id);
-                let profile = Profile::user(user, batch.get(&key));
-                batch.observed.insert(key, profile);
+            let key = (PeerNamespace::User, user.id());
+            match user {
+                tl::enums::User::User(user) => {
+                    let previous = batch.get(&key);
+                    let mut profile = Profile::user(user, previous);
+                    if self.collect_avatars {
+                        profile.photo = previous
+                            .map(|p| &p.photo)
+                            .unwrap_or(&PhotoState::default())
+                            .update(user);
+                    }
+                    batch.observed.insert(key, profile);
+                }
+                tl::enums::User::Empty(_) => {
+                    if let Some(mut profile) =
+                        batch.get(&key).filter(|p| p.photo.id.is_some()).cloned()
+                    {
+                        profile.photo.id = None;
+                        batch.observed.insert(key, profile);
+                    }
+                }
             }
         }
         for chat in chats {
@@ -97,6 +155,7 @@ impl BatchProfiles<'_> {
             name,
             username: active_username(None, &update.usernames),
             name_source,
+            photo: previous.map(|p| p.photo.clone()).unwrap_or_default(),
         };
         self.observed.insert(key, profile);
     }
@@ -149,6 +208,7 @@ impl Profile {
         }
         Self {
             kind,
+            photo: PhotoState::default(),
             name: user_name(
                 user.first_name.as_deref().unwrap_or_default(),
                 user.last_name.as_deref().unwrap_or_default(),
@@ -189,6 +249,7 @@ impl Profile {
             key,
             Self {
                 kind: AuthorKind::Chat,
+                photo: PhotoState::default(),
                 name: Some(title.clone()),
                 username,
                 name_source: NameSource::Full,
@@ -223,6 +284,93 @@ fn active_username(primary: Option<&str>, handles: &[tl::enums::Username]) -> Op
 mod tests {
     use super::*;
     use telegram_core::test_helpers::raw_tl_user;
+
+    #[test]
+    fn avatar_updates_are_independent_of_names_and_do_not_revive_removed_photos() {
+        let mut cache = SenderProfiles {
+            collect_avatars: true,
+            ..Default::default()
+        };
+        let mut user = raw_tl_user(5, Some("Full"), None, None);
+        let photo = |id, personal| {
+            Some(
+                tl::types::UserProfilePhoto {
+                    has_video: false,
+                    personal,
+                    photo_id: id,
+                    stripped_thumb: None,
+                    dc_id: 2,
+                }
+                .into(),
+            )
+        };
+        let observe = |cache: &mut SenderProfiles, user: &tl::types::User| {
+            let observed = cache.batch(&[user.clone().into()], &[]).observed;
+            cache.remember(observed);
+            cache.avatar(5, AuthorKind::User)
+        };
+        user.photo = photo(101, false);
+        let first = observe(&mut cache, &user).expect("full user thumbnail");
+        assert_eq!(*first, 101);
+        assert!(cache.avatar(5, AuthorKind::Bot).is_none());
+        user.min = true;
+        user.photo = None;
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            &observe(&mut cache, &user).unwrap()
+        ));
+        user.apply_min_photo = true;
+        assert!(observe(&mut cache, &user).is_none());
+        user.photo = photo(101, false);
+        assert!(!std::sync::Arc::ptr_eq(
+            &first,
+            &observe(&mut cache, &user).unwrap()
+        ));
+        user.photo = photo(102, true);
+        assert!(observe(&mut cache, &user).is_none());
+        user.min = false;
+        user.photo = photo(103, false);
+        assert_eq!(observe(&mut cache, &user).as_deref(), Some(&103));
+        user.photo = Some(tl::enums::UserProfilePhoto::Empty);
+        assert!(observe(&mut cache, &user).is_none());
+        user.photo = photo(104, false);
+        user.deleted = true;
+        assert!(observe(&mut cache, &user).is_none());
+    }
+
+    #[test]
+    fn avatar_minimal_profile_stays_minimal_after_a_rename() {
+        let mut cache = SenderProfiles {
+            collect_avatars: true,
+            ..Default::default()
+        };
+        let mut user = raw_tl_user(5, Some("First"), None, None);
+        user.min = true;
+        user.photo = Some(
+            tl::types::UserProfilePhoto {
+                has_video: false,
+                personal: false,
+                photo_id: 42,
+                stripped_thumb: None,
+                dc_id: 2,
+            }
+            .into(),
+        );
+        let mut batch = cache.batch(&[user.clone().into()], &[]);
+        batch.rename(&tl::types::UpdateUserName {
+            user_id: 5,
+            first_name: "Second".into(),
+            last_name: String::new(),
+            usernames: vec![],
+        });
+        let observed = batch.observed;
+        cache.remember(observed);
+        assert_eq!(cache.avatar(5, AuthorKind::User).as_deref(), Some(&42));
+        user.photo = None;
+        let observed = cache.batch(&[user.into()], &[]).observed;
+        cache.remember(observed);
+        assert!(cache.avatar(5, AuthorKind::User).is_none());
+    }
 
     #[test]
     fn entire_batch_is_available_before_history_is_bounded() {

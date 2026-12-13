@@ -1,6 +1,6 @@
 //! Account charging, deadlines and ordered preview shaping for joined channels.
 
-use super::preview::shape_jpeg;
+use super::preview::{image_job, shape_jpeg};
 use super::{AccountOperations, BoundedOperation, OperationContext};
 use crate::error::Error;
 use crate::rate_limiter::RateLimiterTrait;
@@ -15,13 +15,11 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
 
 const MAX_IDS: usize = 10;
 /// Maximum size of one hosted JPEG preview.
 pub const MAX_PREVIEW_JPEG_BYTES: usize = 1_179_648;
 const MAX_BATCH_BYTES: usize = 6 * 1024 * 1024;
-static IMAGE_JOBS: Semaphore = Semaphore::const_new(2);
 
 /// An explicit joined channel and an ordered set of requested preview messages.
 pub struct MediaPreviewRequest {
@@ -460,12 +458,7 @@ async fn shape(
     if cap == 0 {
         return Err(Error::PayloadCapExceeded { limit: cap });
     }
-    let permit = IMAGE_JOBS
-        .acquire()
-        .await
-        .map_err(|_| Error::Internal("preview worker unavailable"))?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    image_job(move || {
         let _raw = download.lease;
         let encoded = shape_jpeg(&download.bytes, max_dimension, cap, Some)?;
         let (width, height) = (encoded.width, encoded.height);
@@ -483,7 +476,6 @@ async fn shape(
         })
     })
     .await
-    .map_err(|_| Error::Internal("preview worker failed"))?
 }
 
 #[cfg(test)]

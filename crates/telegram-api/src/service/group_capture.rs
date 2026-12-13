@@ -2,7 +2,7 @@
 
 use super::group_journal::{GroupJournal, PendingChange};
 use super::storage::{RecordingStart, StorageError};
-use crate::contracts::groups::{Change, GapReason, GroupRef, ReplyKind};
+use crate::contracts::groups::{AuthorKind, Change, GapReason, GroupRef, ReplyKind};
 use grammers_client::tl;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -33,6 +33,8 @@ pub(super) struct Capture {
     monitoring: AtomicBool,
     changed: Arc<Notify>,
     pending_journal_gap: Arc<AtomicBool>,
+    // Shared only by on-demand photo reads. The observer never waits on this lock.
+    pub(super) avatar_retry_at: std::sync::Mutex<Option<Instant>>,
 }
 
 struct CaptureState {
@@ -134,6 +136,7 @@ impl Capture {
             monitoring,
             changed,
             pending_journal_gap,
+            avatar_retry_at: std::sync::Mutex::default(),
         }
     }
 
@@ -143,8 +146,23 @@ impl Capture {
         self
     }
 
+    #[must_use]
+    pub(super) fn with_author_avatars(mut self, enabled: bool) -> Self {
+        self.state.get_mut().profiles.collect_avatars = enabled;
+        self
+    }
+
+    pub(super) async fn avatar(&self, id: i64, kind: AuthorKind) -> Option<Arc<i64>> {
+        self.state.lock().await.profiles.avatar(id, kind)
+    }
+
     pub(super) async fn selected(&self) -> Vec<GroupRef> {
         self.state.lock().await.selected.keys().copied().collect()
+    }
+
+    pub(super) async fn membership_reserve(&self) -> u32 {
+        // One membership probe per selected recording (at most 20).
+        self.state.lock().await.selected.len() as u32
     }
 
     pub(super) async fn membership_losses(&self) -> u64 {

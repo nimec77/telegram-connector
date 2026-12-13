@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Opted-in direct API clients can request current user and bot thumbnails for
+  retained group messages. [Author thumbnails](docs/hosted-services.md#read-current-author-thumbnails)
+  use short-lived authenticated reads and leave journal replay unchanged.
+
 ### Changed
 
 - Limit future binary releases to Apple Silicon macOS and x86-64 Linux to

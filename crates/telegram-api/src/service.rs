@@ -1,6 +1,7 @@
 //! Hosted HTTP edge for configured identity and browser sessions.
 
 mod accounts;
+mod author_avatars;
 mod authorization;
 mod browser_auth;
 mod channels;
@@ -203,6 +204,14 @@ fn build_router(
             .route("/v1/events", get(events::subscribe))
             .route("/v1/groups/recordings", get(group_discovery::list))
             .route("/v1/groups/{group_ref}/changes", get(group_changes::read))
+            .route(
+                "/v1/groups/{group_ref}/author-avatars",
+                post(author_avatars::lookup),
+            )
+            .route(
+                "/v1/groups/{group_ref}/author-avatars/{handle}",
+                get(author_avatars::download),
+            )
             .route("/v1/messages/search", post(reads::search))
             .route("/v1/channels/{id}/messages", get(reads::history))
             .route("/v1/messages/batch", post(reads::batch))

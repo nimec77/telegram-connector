@@ -64,6 +64,7 @@ Create a private API JSON file using your issuer registrations and Telegram appl
     "client_names": {"telegram-account":"Account browser","personal-reader":"Personal reader","remote-assistant":"Remote assistant"},
     "group_changes": {"retention_seconds": 86400, "retention_bytes": 67108864},
     "discovery_clients": [],
+    "author_avatar_clients": [],
     "sending_enabled": false,
     "max_accounts": 64,
     "max_in_flight": 256,
@@ -419,6 +420,100 @@ An authorized HTTP 410 has `error.code` set to `cursor_expired` and includes the
 
 The journal retains up to 24 hours or 64 MiB of encoded entries per group by default. Configure `group_changes.retention_seconds` and `group_changes.retention_bytes` to change those limits. Keep the private journal and cursor key on the persistent encrypted data root. SQLite storage also includes metadata and indexes. Treat journal files and backups as sensitive message data and keep request queries and payloads out of service and proxy logs.
 
+### Read current author thumbnails
+
+To opt in, set `hosted.author_avatar_clients` to a subset of
+`hosted.registered_clients`, for example `["personal-reader"]`. Omission or
+`[]` disables both routes. Use a direct API bearer with `telegram.read`.
+Owner cookies and delegated MCP credentials cannot authorize these reads.
+Both routes require an active link, an explicit group grant, an eligible
+group selected for recording and current membership.
+
+Batch visible messages by typed `group_ref`. Send only `message_ids`, with
+1–20 distinct decimal strings from `"1"` to `"2147483647"` without leading zeros.
+The API derives the original sender from each message. It accepts no user IDs,
+usernames or URLs as lookup keys.
+
+```http
+POST /v1/groups/supergroup:42/author-avatars
+Authorization: Bearer <API-access-token>
+Content-Type: application/json
+
+{"message_ids":["120","121"]}
+```
+
+Results follow request order. Repeated authors share a handle within the batch.
+The following example uses fictional values.
+
+```json
+{
+  "results": [
+    {
+      "message_id": "120",
+      "status": "available",
+      "author_id": "51",
+      "version": "opaque-version",
+      "handle": "abcdefghijklmnopqrstuvwxyz012345",
+      "expires_at_unix": 1795770300
+    },
+    {"message_id": "121", "status": "unavailable"}
+  ]
+}
+```
+
+The journal must confirm that a retained message belongs to the current recording
+period and identify a user or bot. A legacy edit can use an original author retained
+in that period.
+Deleted or expired messages, chat senders and ambiguous identities yield
+`unavailable`. Capture must have observed photo metadata since startup and
+still hold it in memory. Both requests check current visibility with Telegram.
+Hidden, personal, changed or uncertain photos and failed individual lookups
+leave that author without a thumbnail. For a photo hosted outside the account's
+home Telegram data center, only the inline thumbnail in the confirmed profile
+is eligible. It may be lower resolution or absent.
+
+These reads use the account's rate budget and reserve one token per selected
+recording for the next membership sweep. Each request checks membership. Each
+distinct candidate costs one profile check and a cache miss can also spend
+the configured media download cost (at least one token). A GET checks the
+profile again. The API limits photo work to four concurrent operations, waits
+up to two seconds per author in a batch and remembers failures for ten seconds.
+It honors Telegram flood waits without retrying the failed operation.
+These reads never scan history, enumerate members, send messages or change
+journal entries, cursors or checkpoints.
+
+Compare `author_id` as an exact string with the stored author for that group
+and message. On a match, use the returned handle with the same caller and client.
+
+```http
+GET /v1/groups/supergroup:42/author-avatars/abcdefghijklmnopqrstuvwxyz012345
+Authorization: Bearer <API-access-token>
+```
+
+GET returns a re-encoded JPEG up to 96 pixels per side and 32 KiB. Both
+responses use `Cache-Control: private, no-store`. Treat `version` as opaque.
+The 32-character base64url handle expires at `expires_at_unix` (Unix seconds),
+at most five minutes after issue or sooner at credential expiry. Eviction or
+restart can invalidate it earlier. The link generation, grant revision,
+group, recording period, retained author evidence and photo must still match.
+
+HTTP 400 indicates a malformed group reference, invalid JSON, extra fields or
+invalid message IDs. POST bodies over 16 KiB return 413. Missing or invalid
+credentials return 401. A disabled feature or unlisted client returns 403.
+Unknown or inaccessible groups and unavailable handles return 404. Honor
+`Retry-After` on 429. On service or membership failures (503) and timeouts
+(504), keep showing messages and titles with initials.
+
+**Panel integration.** Keep handles and API credentials on the server. Use a
+private authenticated connection to the API. Exclude handle-bearing paths,
+request and response bodies and credentials from service and proxy logs.
+Serve images from the panel origin only after checking the session's access
+to that view, with `img-src 'self'` and private, non-storable responses. Keep
+the ride database read-only. For expired rows, a newer authorized message from
+the same group and exact author can supply a thumbnail. Otherwise use initials,
+including on older connectors, access failures or identity mismatches.
+Never substitute a private sign-in photo.
+
 ## Hosted MCP client
 
 POST to `/mcp` with the `2026-07-28` Streamable HTTP binding. The gateway is
@@ -457,3 +552,10 @@ including buffering, disconnect propagation and the upload limit. The API's sock
 stall deadline passed a separate TCP fixture. A production identity provider,
 live Telegram and the deployed edge's downstream stall behavior still need
 installation verification. [Hosted acceptance evidence](validation/2026-11-20-workspace-services.md)
+
+For a live thumbnail check, use only an authorized test deployment and a
+project-owned test group. Compare two retained messages from one consenting
+author who never signed in to the panel. Verify one shared handle, JPEG limits
+and unchanged replay. Check that another client cannot fetch the image and
+that a photo change, grant revocation or expiry blocks the old handle. Verify
+initials when access is missing and inspect proxy logs for accidental disclosure.
