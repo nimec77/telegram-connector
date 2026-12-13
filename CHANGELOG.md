@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-13
+
 ### Added
 
 - Opted-in direct API clients can request current user and bot thumbnails for
