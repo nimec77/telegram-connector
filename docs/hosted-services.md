@@ -104,6 +104,22 @@ Run the commands as separate services. `GET /readyz` on the API returns 204 afte
 
 On SIGINT or SIGTERM the API stops admission, ends account readers and senders even when requests hold leases, and gives the HTTP listener and account tasks one shared ten-second drain deadline. Clients must open fresh streams after a restart. Restart the gateway independently when its issuer settings or exchange secret change.
 
+### Upgrade to group journal schema 4
+
+The API automatically migrates the journal on open, even when thumbnail
+reads are disabled. The v0.34.0 API accepts journals only through schema 3.
+Before rollout, review schema 4 support in deployment checks,
+including the TaxMax updater. Keep the existing checks in place until that
+review is complete. The account and ride databases need no migration for this fix.
+
+Stop the API and verify a consistent encrypted backup of the data root, including
+the journal, cursor key and session checkpoints. Rehearse the upgrade and rollback
+on a copy. To roll back, stop the new service and restore the matching pre-upgrade
+data and binary together. Changing the version number alone is unsafe. Reconcile
+any activity since the backup with downstream readers. After rollout, check
+period IDs, replay state and saved cursors, then watch naturally arriving changes
+for continued capture and duplicate events.
+
 ### HTTPS edge
 
 Route the API hostname to port 3000 and the MCP hostname to port 3001. Preserve the registered public Host, HTTPS Origin, Authorization, Accept and MCP headers, and forward the matching protected-resource discovery paths. Replace the incoming `X-Real-IP` header at the trusted edge with the observed client IP for link admission. Keep callback and content request query strings, authorization, cookies, media handles, bodies, phone numbers, codes and passwords out of access logs. Set body and header timeouts on the edge. Allow a raw upload body only up to the selected service limit. Disable automatic upstream retries for mutations.
@@ -464,6 +480,15 @@ The following example uses fictional values.
 The journal must confirm that a retained message belongs to the current recording
 period and identify a user or bot. A legacy edit can use an original author retained
 in that period.
+
+If discovery reports `replay_start.state` as `unknown`, keep the group selected.
+When capture confirms membership, the API saves the current journal position
+once for thumbnail lookups. Only messages added after that position can qualify.
+An edit to an older message is insufficient. Both the addition and latest change
+must still be retained. Show initials until a qualifying message and a visible
+photo are available. Restarts preserve this position. The recording period,
+replay state and consumer cursors stay unchanged.
+
 Deleted or expired messages, chat senders and ambiguous identities yield
 `unavailable`. Capture must have observed photo metadata since startup and
 still hold it in memory. Both requests check current visibility with Telegram.

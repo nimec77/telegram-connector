@@ -52,7 +52,7 @@ async fn restart_replays_same_second_edits_and_keeps_group_types_separate() {
     for group in [BASIC, SUPERGROUP] {
         assert!(
             journal
-                .enable(GENERATION, group)
+                .enable(GENERATION, group, 1)
                 .await
                 .expect("enable group")
         );
@@ -83,7 +83,7 @@ async fn restart_replays_same_second_edits_and_keeps_group_types_separate() {
     let journal = open(root.path(), DEFAULT_RETENTION).await;
     assert!(
         !journal
-            .enable(GENERATION, BASIC)
+            .enable(GENERATION, BASIC, 1)
             .await
             .expect("existing group")
     );
@@ -124,7 +124,7 @@ async fn expiration_and_rebinding_return_the_earliest_boundary_to_the_same_owner
     let journal = open(root.path(), limits).await;
     assert!(GroupJournal::exists(root.path()));
     journal
-        .enable(GENERATION, BASIC)
+        .enable(GENERATION, BASIC, 1)
         .await
         .expect("enable group");
     let initial = page(&journal, BASIC, None, 100).await;
@@ -163,10 +163,10 @@ async fn expiration_and_rebinding_return_the_earliest_boundary_to_the_same_owner
         .await
         .expect("retire old account link");
     assert!(matches!(
-        journal.enable(GENERATION, BASIC).await,
+        journal.enable(GENERATION, BASIC, 1).await,
         Err(StorageError::Missing)
     ));
-    journal.enable("new", BASIC).await.expect("relink group");
+    journal.enable("new", BASIC, 1).await.expect("relink group");
     assert_eq!(
         journal
             .generations_after("")
@@ -201,7 +201,10 @@ async fn expiration_and_rebinding_return_the_earliest_boundary_to_the_same_owner
     drop(journal);
     std::fs::remove_file(root.path().join(JOURNAL_DB)).expect("recreate lost journal");
     let journal = open(root.path(), limits).await;
-    journal.enable("new", BASIC).await.expect("recreate group");
+    journal
+        .enable("new", BASIC, 1)
+        .await
+        .expect("recreate group");
     let PageResult::Expired(recreated) = journal
         .page("new", OWNER, BASIC, Some(&relinked.base_cursor), 100)
         .await
@@ -225,7 +228,7 @@ async fn byte_retention_keeps_whole_entries_and_independent_deletion_attribution
     )
     .await;
     journal
-        .enable(GENERATION, BASIC)
+        .enable(GENERATION, BASIC, 1)
         .await
         .expect("enable group");
     let body = "\u{0001}".repeat(2_000);
@@ -285,7 +288,7 @@ async fn page_stops_at_the_encoded_byte_cap_between_escaped_entries() {
     let root = tempfile::tempdir().expect("journal directory");
     let journal = open(root.path(), DEFAULT_RETENTION).await;
     journal
-        .enable(GENERATION, BASIC)
+        .enable(GENERATION, BASIC, 1)
         .await
         .expect("enable group");
     let body = "\u{0001}".repeat(4_096);
@@ -314,7 +317,7 @@ async fn failed_batch_advances_neither_boundary_nor_deduplication_index() {
     let root = tempfile::tempdir().expect("journal directory");
     let journal = open(root.path(), DEFAULT_RETENTION).await;
     journal
-        .enable(GENERATION, BASIC)
+        .enable(GENERATION, BASIC, 1)
         .await
         .expect("enable group");
     let initial = page(&journal, BASIC, None, 100).await;
@@ -434,7 +437,7 @@ fn saved_edit(id: i32, text: &str, author: Option<serde_json::Value>) -> Pending
 async fn reader_uses_captured_edit_author_and_retained_addition_for_legacy_edits() {
     let root = tempfile::tempdir().unwrap();
     let journal = open(root.path(), DEFAULT_RETENTION).await;
-    journal.enable(GENERATION, BASIC).await.unwrap();
+    journal.enable(GENERATION, BASIC, 1).await.unwrap();
     let unknown = serde_json::json!({
         "kind": "unknown", "user_id": null, "display_name": null, "username": null
     });
@@ -468,7 +471,7 @@ async fn reader_uses_captured_edit_author_and_retained_addition_for_legacy_edits
 async fn escaped_edit_authors_count_toward_replay_and_reader_page_limits() {
     let root = tempfile::tempdir().unwrap();
     let journal = open(root.path(), DEFAULT_RETENTION).await;
-    journal.enable(GENERATION, BASIC).await.unwrap();
+    journal.enable(GENERATION, BASIC, 1).await.unwrap();
     let author = serde_json::json!({
         "kind": "bot", "user_id": "9007199254740993",
         "display_name": "\u{0001}".repeat(256), "username": null
@@ -516,7 +519,7 @@ async fn reader_projects_retained_messages_and_paginates_in_numeric_order() {
     let empty = reader_page(&journal, None, 10).await;
     assert_eq!(empty["has_changes"], false);
     assert_eq!(empty["recording_started_at"], "2023-11-14T22:13:20Z");
-    journal.enable(GENERATION, BASIC).await.unwrap();
+    journal.enable(GENERATION, BASIC, 1).await.unwrap();
     journal
         .append(
             GENERATION,
@@ -631,7 +634,7 @@ async fn reader_drops_pruned_bodies_and_expires_anchors_without_revealing_other_
         },
     )
     .await;
-    journal.enable(GENERATION, BASIC).await.unwrap();
+    journal.enable(GENERATION, BASIC, 1).await.unwrap();
     journal
         .append(
             GENERATION,
@@ -677,7 +680,7 @@ async fn reader_drops_pruned_bodies_and_expires_anchors_without_revealing_other_
 async fn reader_migrates_v1_entries_and_bounds_escaped_text_pages() {
     let root = tempfile::tempdir().unwrap();
     let journal = open(root.path(), DEFAULT_RETENTION).await;
-    journal.enable(GENERATION, BASIC).await.unwrap();
+    journal.enable(GENERATION, BASIC, 1).await.unwrap();
     let text = "\u{0001}".repeat(4096);
     journal
         .append(
@@ -711,6 +714,8 @@ async fn reader_migrates_v1_entries_and_bounds_escaped_text_pages() {
              DROP TRIGGER group_reader_deleted;
              DROP INDEX group_reader_gaps;
              DROP TABLE group_reader_messages;
+             DROP TABLE group_recording_periods;
+             DROP TABLE group_period_restore;
              PRAGMA user_version=1;",
         )
         .await
@@ -757,7 +762,7 @@ async fn projection_version_tracks_off_page_changes_retention_recording_and_stre
     assert_ne!(version(&journal, 2, BASIC).await, pending);
     assert_ne!(version(&journal, 1, SUPERGROUP).await, pending);
 
-    journal.enable(GENERATION, BASIC).await.unwrap();
+    journal.enable(GENERATION, BASIC, 1).await.unwrap();
     let before = version(&journal, 1, BASIC).await;
     assert_ne!(before, pending);
     journal
@@ -795,7 +800,7 @@ async fn projection_version_tracks_off_page_changes_retention_recording_and_stre
     drop(journal);
     std::fs::remove_file(root.path().join(JOURNAL_DB)).unwrap();
     let journal = open(root.path(), DEFAULT_RETENTION).await;
-    journal.enable(GENERATION, BASIC).await.unwrap();
+    journal.enable(GENERATION, BASIC, 1).await.unwrap();
     assert_ne!(before, version(&journal, 1, BASIC).await);
 }
 
@@ -830,8 +835,8 @@ async fn period_replay_starts_before_first_event_and_moves_only_on_reselection()
             .entries
             .is_empty()
     );
-    assert!(journal.enable(GENERATION, BASIC).await.unwrap());
-    assert!(!journal.enable(GENERATION, BASIC).await.unwrap());
+    assert!(journal.enable(GENERATION, BASIC, 1).await.unwrap());
+    assert!(!journal.enable(GENERATION, BASIC, 1).await.unwrap());
     journal
         .append(GENERATION, BASIC, vec![edit("a", "one"), edit("b", "two")])
         .await
@@ -849,7 +854,7 @@ async fn period_replay_starts_before_first_event_and_moves_only_on_reselection()
     assert_eq!(restarted["base_seq"], "2");
     assert_eq!(restarted["base_cursor"], first.entries[1].cursor);
     assert_eq!(replay(&journal, SUPERGROUP, 1).await, other);
-    assert!(!journal.enable(GENERATION, BASIC).await.unwrap());
+    assert!(!journal.enable(GENERATION, BASIC, 3).await.unwrap());
 }
 
 #[tokio::test]
@@ -892,7 +897,7 @@ async fn period_replay_reports_logical_retention_without_mutating_the_journal() 
 async fn legacy_periods_prove_empty_stream_starts_and_preserve_unknown_across_restart() {
     let root = tempfile::tempdir().unwrap();
     let journal = open(root.path(), DEFAULT_RETENTION).await;
-    journal.enable(GENERATION, BASIC).await.unwrap();
+    journal.enable(GENERATION, BASIC, 1).await.unwrap();
     journal
         .append(GENERATION, BASIC, vec![edit("added:10", "ambiguous")])
         .await
@@ -909,7 +914,7 @@ async fn legacy_periods_prove_empty_stream_starts_and_preserve_unknown_across_re
         replay(&journal, BASIC, 1).await,
         serde_json::json!({"state":"unknown"})
     );
-    assert!(journal.enable(GENERATION, SUPERGROUP).await.unwrap());
+    assert!(journal.enable(GENERATION, SUPERGROUP, 2).await.unwrap());
     journal
         .append(GENERATION, SUPERGROUP, vec![edit("added:10", "new")])
         .await
@@ -984,7 +989,7 @@ async fn interrupted_legacy_upgrade_preserves_proof_for_remaining_empty_groups()
         .await
         .unwrap();
     let legacy = open(root.path(), DEFAULT_RETENTION).await;
-    legacy.enable(account.id(), BASIC).await.unwrap();
+    legacy.enable(account.id(), BASIC, 1).await.unwrap();
     legacy
         .db
         .lock()

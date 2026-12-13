@@ -35,6 +35,17 @@ impl AvatarSource for Photos {
             5 if Some(group) == PeerId::chat(41) => self.current.load(Ordering::Relaxed),
             6 if Some(group) == PeerId::channel(41) => 888,
             7 => 999,
+            8 | 9 if Some(group) == PeerId::channel(41) => {
+                let tl::enums::User::User(mut user) = avatar_user(user_id, 888, false) else {
+                    panic!("full fixture profile");
+                };
+                if user_id == 8 {
+                    user.photo = None;
+                } else if let Some(tl::enums::UserProfilePhoto::Photo(photo)) = &mut user.photo {
+                    photo.personal = true;
+                }
+                return Ok(vec![user.into()]);
+            }
             _ => panic!("wrong group or sender"),
         };
         Ok(vec![avatar_user(user_id, id, false)])
@@ -70,18 +81,26 @@ async fn record_author(
         .unwrap();
 }
 
-async fn setup(
-    issuer: &mut Issuer,
+async fn seed_photos(
     hosted: &Arc<Hosted>,
-) -> (Owner, AccountGeneration, Arc<Capture>, Arc<Photos>) {
-    let generation = link(hosted, issuer).await;
+    generation: &AccountGeneration,
+) -> (Arc<Capture>, Arc<Photos>) {
     let (mut client, _runner, _session) = stalled_client().await;
     client.set_metadata_fixture(dialogs());
     let photos = Arc::new(Photos::default());
     photos.current.store(777, Ordering::Relaxed);
     client.set_avatar_source(photos.clone());
-    let (limiter, capture) = seed_client(hosted, &generation, client).await;
+    let (limiter, capture) = seed_client(hosted, generation, client).await;
     limiter.refund(100);
+    (capture, photos)
+}
+
+async fn setup(
+    issuer: &mut Issuer,
+    hosted: &Arc<Hosted>,
+) -> (Owner, AccountGeneration, Arc<Capture>, Arc<Photos>) {
+    let generation = link(hosted, issuer).await;
+    let (capture, photos) = seed_photos(hosted, &generation).await;
     let owner = Owner::sign_in(issuer, hosted).await;
     let groups = ["chat:41", "supergroup:41"];
     owner.select(&generation, 0, &groups).await;
@@ -93,6 +112,109 @@ async fn setup(
     record_author(&capture, GroupRef::Chat(41), 2, 5, 777).await;
     record_author(&capture, GroupRef::Supergroup(41), 1, 6, 888).await;
     (owner, generation, capture, photos)
+}
+
+#[tokio::test]
+async fn legacy_avatars_after_v3_restore_wait_for_capture_and_recheck_the_new_message() {
+    let mut issuer = Issuer::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let hosted = enabled(root.path()).await;
+    let (owner, generation, capture, _) = setup(&mut issuer, &hosted).await;
+    let token = issuer.read_token("same-user", false);
+    let original = owner.snapshot(&token).await;
+    drop(capture);
+    stop(hosted, owner, &mut issuer).await;
+    {
+        // Reproduce a fully restored v3 journal without a pending upgrade marker.
+        let db = libsql::Builder::new_local(root.path().join("group-journal.db"))
+            .build()
+            .await
+            .unwrap()
+            .connect()
+            .unwrap();
+        db.execute_transactional_batch(concat!(
+            "DROP TABLE group_recording_periods; DROP TABLE group_period_restore;",
+            include_str!("../group_journal/periods.sql"),
+            "INSERT INTO group_recording_periods(stream_id, epoch, start_seq, awaiting_capture)
+             SELECT id, 1, NULL, 0 FROM group_streams;"
+        ))
+        .await
+        .expect("restored v3 periods");
+    }
+    let hosted = enabled(root.path()).await;
+    let (capture, _) = seed_photos(&hosted, &generation).await;
+    let owner = Owner::sign_in(&mut issuer, &hosted).await;
+    let before = owner.snapshot(&token).await;
+    let row = &before["groups"][0];
+    assert_eq!(
+        row["recording_period_id"],
+        original["groups"][0]["recording_period_id"]
+    );
+    assert_eq!(row["replay_start"], json!({"state":"unknown"}));
+    capture.started().await.unwrap();
+    // The initial membership probe missed this group. Its first confirmed
+    // update activates capture and carries the new addition in the same batch.
+    let group = GroupRef::Chat(41);
+    capture
+        .observe(
+            &[frame(update(message(group, 3, "new"), group, 103, false))],
+            &[avatar_user(5, 777, false)],
+            &[basic_group(41).into()],
+            false,
+        )
+        .await
+        .unwrap();
+    let page = owner.batch(&token, "chat:41", &["2", "3"]).await;
+    let rows = &page["results"];
+    assert_eq!(rows[0], json!({"message_id":"2", "status":"unavailable"}));
+    assert_eq!(rows[1]["status"], "available");
+    assert_eq!(rows[1]["author_id"], "5");
+    let handle = rows[1]["handle"].as_str().unwrap();
+    let get = || owner.photo("chat:41", handle).bearer_auth(&token).send();
+    let response = get().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+    let jpeg = response.bytes().await.unwrap();
+    assert!(jpeg.starts_with(&[0xff, 0xd8]) && jpeg.len() <= 32768);
+    assert_eq!(owner.snapshot(&token).await, before);
+
+    let deletion = tl::types::UpdateDeleteMessages {
+        messages: vec![3],
+        pts: 104,
+        pts_count: 1,
+    };
+    capture
+        .observe(&[frame(deletion.into())], &[], &[], false)
+        .await
+        .unwrap();
+    assert_eq!(get().await.unwrap().status(), StatusCode::NOT_FOUND);
+    hosted.cancellation.cancel();
+}
+
+#[tokio::test]
+async fn avatars_reject_absent_and_personal_photos_even_with_retained_evidence() {
+    let mut issuer = Issuer::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let hosted = enabled(root.path()).await;
+    let (owner, generation, capture, photos) = setup(&mut issuer, &hosted).await;
+    let token = issuer.read_token("same-user", false);
+    record_author(&capture, GroupRef::Supergroup(41), 2, 8, 888).await;
+    record_author(&capture, GroupRef::Supergroup(41), 3, 9, 888).await;
+    let authors = hosted
+        .groups
+        .journal()
+        .unwrap()
+        .avatar_authors(generation.id(), "supergroup:41", 1, &[1, 2, 3])
+        .await
+        .unwrap();
+    assert_eq!(authors.len(), 3);
+    let page = owner.batch(&token, "supergroup:41", &["1", "2", "3"]).await;
+    let rows = &page["results"];
+    assert_eq!(rows[0]["author_id"], "6");
+    assert_eq!(rows[1], json!({"message_id":"2", "status":"unavailable"}));
+    assert_eq!(rows[2], json!({"message_id":"3", "status":"unavailable"}));
+    assert_eq!(photos.downloads.load(Ordering::Relaxed), 1);
+    hosted.cancellation.cancel();
 }
 
 #[tokio::test]

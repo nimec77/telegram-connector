@@ -94,7 +94,8 @@ impl GroupJournal {
             tx.execute(
                 "INSERT INTO group_recording_periods(stream_id, epoch, start_seq, awaiting_capture)
                  VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(stream_id) DO UPDATE SET epoch = excluded.epoch, start_seq = excluded.start_seq
+                 ON CONFLICT(stream_id) DO UPDATE SET epoch = excluded.epoch,
+                     start_seq = excluded.start_seq, avatar_start_seq = NULL
                  WHERE group_recording_periods.epoch != excluded.epoch OR ?5",
                 params![
                     stream.id,
@@ -103,7 +104,9 @@ impl GroupJournal {
                     i64::from(fresh),
                     i64::from(matches!(origin, PeriodOrigin::Selection))
                 ],
-            ).await.map_err(unavailable)?;
+            )
+            .await
+            .map_err(unavailable)?;
         }
         tx.commit().await.map_err(unavailable)
     }

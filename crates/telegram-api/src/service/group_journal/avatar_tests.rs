@@ -246,3 +246,213 @@ async fn avatar_authors_require_the_exact_proven_period_even_for_legacy_edit_fal
         .expect("look up current period");
     assert!(authors == HashMap::from([(3, (7, AuthorKind::User))]));
 }
+
+async fn legacy_journal(root: &Path) -> GroupJournal {
+    let journal = open(root, DEFAULT_RETENTION).await;
+    journal
+        .start_periods(GENERATION, &[(BASIC.into(), 1)], PeriodOrigin::Unproven)
+        .await
+        .expect("restore unknown period");
+    journal
+}
+
+#[tokio::test]
+async fn legacy_avatars_require_a_new_addition_even_for_attributed_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = legacy_journal(root.path()).await;
+    journal
+        .append(
+            GENERATION,
+            BASIC,
+            vec![added(1, "old"), added(2, "at cutoff")],
+        )
+        .await
+        .unwrap();
+    let before = page(&journal, BASIC, None, 10).await;
+    journal.enable(GENERATION, BASIC, 1).await.unwrap();
+    assert!(page(&journal, BASIC, None, 10).await == before);
+    journal
+        .append(
+            GENERATION,
+            BASIC,
+            vec![
+                attributed_edit(1, "user", "7"),
+                added(3, "first eligible"),
+                attributed_edit(4, "user", "7"),
+                added(5, "conflicting"),
+                attributed_edit(5, "user", "8"),
+                added(6, "retained"),
+                saved_edit(6, "no author", None),
+            ],
+        )
+        .await
+        .unwrap();
+    let authors = journal
+        .avatar_authors(GENERATION, BASIC, 1, &[1, 2, 3, 4, 5, 6])
+        .await
+        .unwrap();
+    assert!(authors == HashMap::from([(3, (7, AuthorKind::User)), (6, (7, AuthorKind::User))]));
+    assert_eq!(replay(&journal, BASIC, 1).await["state"], "unknown");
+}
+
+#[tokio::test]
+async fn legacy_avatars_reuse_the_cutoff_on_restart_but_respect_logical_retention() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = legacy_journal(root.path()).await;
+    journal.enable(GENERATION, BASIC, 1).await.unwrap();
+    journal
+        .append_at(
+            GENERATION,
+            BASIC,
+            vec![added(1, "will expire")],
+            at(UtcTimestamp::now().unix_seconds() - 200),
+        )
+        .await
+        .unwrap();
+    journal
+        .append(
+            GENERATION,
+            BASIC,
+            vec![attributed_edit(1, "user", "7"), added(2, "new")],
+        )
+        .await
+        .unwrap();
+    drop(journal);
+    let journal = open(
+        root.path(),
+        Retention {
+            seconds: 100,
+            ..DEFAULT_RETENTION
+        },
+    )
+    .await;
+    assert!(!journal.enable(GENERATION, BASIC, 1).await.unwrap());
+    let authors = journal
+        .avatar_authors(GENERATION, BASIC, 1, &[1, 2])
+        .await
+        .unwrap();
+    assert!(authors == HashMap::from([(2, (7, AuthorKind::User))]));
+    assert_eq!(replay(&journal, BASIC, 1).await["state"], "unknown");
+}
+
+#[tokio::test]
+async fn legacy_avatar_cutoff_serializes_with_whole_append_batches() {
+    for capture_first in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let journal = legacy_journal(root.path()).await;
+        // Queue both writers on the journal lock in a deterministic order.
+        let lock = journal.db.lock().await;
+        let activate = journal.enable(GENERATION, BASIC, 1);
+        let append = journal.append(GENERATION, BASIC, vec![added(1, "one"), added(2, "two")]);
+        tokio::pin!(activate, append);
+        if capture_first {
+            assert!(futures::poll!(&mut activate).is_pending());
+            assert!(futures::poll!(&mut append).is_pending());
+        } else {
+            assert!(futures::poll!(&mut append).is_pending());
+            assert!(futures::poll!(&mut activate).is_pending());
+        }
+        drop(lock);
+        tokio::try_join!(activate, append).unwrap();
+        journal
+            .append(GENERATION, BASIC, vec![added(3, "after")])
+            .await
+            .unwrap();
+        let authors = journal
+            .avatar_authors(GENERATION, BASIC, 1, &[1, 2, 3])
+            .await
+            .unwrap();
+        assert_eq!(authors.contains_key(&1), capture_first);
+        assert_eq!(authors.contains_key(&2), capture_first);
+        assert!(authors.contains_key(&3));
+    }
+}
+
+#[tokio::test]
+async fn legacy_avatar_cutoff_does_not_follow_a_new_epoch_or_generation() {
+    use crate::contracts::groups::GroupRef;
+    use crate::service::group_capture::Capture;
+    use crate::service::storage::RecordingStart;
+    use std::sync::Arc;
+    use telegram_core::streams::UpdateObserver as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let journal = Arc::new(legacy_journal(root.path()).await);
+    let startup = |epoch| {
+        let group = GroupRef::Chat(42);
+        Capture::new(
+            Arc::clone(&journal),
+            GENERATION.into(),
+            [(
+                group,
+                RecordingStart {
+                    epoch,
+                    ..READER_START
+                },
+            )]
+            .into(),
+            [group].into(),
+            Arc::default(),
+            Arc::default(),
+        )
+        .with_author_avatars(true)
+    };
+    startup(1).started().await.unwrap();
+    journal
+        .append(GENERATION, BASIC, vec![added(1, "first")])
+        .await
+        .unwrap();
+    assert!(
+        journal
+            .avatar_authors(GENERATION, BASIC, 1, &[1])
+            .await
+            .unwrap()
+            .contains_key(&1)
+    );
+    journal
+        .start_periods(GENERATION, &[(BASIC.into(), 3)], PeriodOrigin::Unproven)
+        .await
+        .unwrap();
+    startup(1).started().await.unwrap();
+    journal
+        .append(GENERATION, BASIC, vec![added(3, "before current capture")])
+        .await
+        .unwrap();
+    for epoch in [1, 3] {
+        assert!(
+            journal
+                .avatar_authors(GENERATION, BASIC, epoch, &[1, 3])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    startup(3).started().await.unwrap();
+    journal
+        .append(GENERATION, BASIC, vec![added(2, "second")])
+        .await
+        .unwrap();
+    let authors = journal
+        .avatar_authors(GENERATION, BASIC, 3, &[1, 2, 3])
+        .await
+        .unwrap();
+    assert!(authors == HashMap::from([(2, (7, AuthorKind::User))]));
+    journal.retire(GENERATION).await.unwrap();
+    journal
+        .start_periods("replacement", &[(BASIC.into(), 3)], PeriodOrigin::Unproven)
+        .await
+        .unwrap();
+    journal
+        .append("replacement", BASIC, vec![added(2, "same id")])
+        .await
+        .unwrap();
+    for generation in [GENERATION, "replacement"] {
+        assert!(
+            journal
+                .avatar_authors(generation, BASIC, 3, &[2])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

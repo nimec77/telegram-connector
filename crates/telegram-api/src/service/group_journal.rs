@@ -133,10 +133,10 @@ impl GroupJournal {
             .get::<i64>(0)
             .map_err(unavailable)?;
         drop(rows);
-        if !(0..=3).contains(&version) {
+        if !(0..=4).contains(&version) {
             return Err(StorageError::Unavailable);
         }
-        if version < 3 {
+        if version < 4 {
             // A new journal must never look like a legacy journal after a crash
             // partway through schema initialization.
             let migration = db.transaction().await.map_err(unavailable)?;
@@ -149,15 +149,21 @@ impl GroupJournal {
                     .await
                     .map_err(unavailable)?;
             }
+            if version < 3 {
+                migration
+                    .execute_batch(include_str!("group_journal/periods.sql"))
+                    .await
+                    .map_err(unavailable)?;
+                migration
+                    .execute(
+                        "INSERT OR REPLACE INTO group_period_restore(id, legacy) VALUES (1, ?1)",
+                        [i64::from(version > 0)],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+            }
             migration
-                .execute_batch(include_str!("group_journal/periods.sql"))
-                .await
-                .map_err(unavailable)?;
-            migration
-                .execute(
-                    "INSERT OR REPLACE INTO group_period_restore(id, legacy) VALUES (1, ?1)",
-                    [i64::from(version > 0)],
-                )
+                .execute_batch(include_str!("group_journal/avatars.sql"))
                 .await
                 .map_err(unavailable)?;
             migration.commit().await.map_err(unavailable)?;
@@ -170,16 +176,33 @@ impl GroupJournal {
         })
     }
 
-    pub(super) async fn enable(&self, generation: &str, group: &str) -> Result<bool, StorageError> {
+    pub(super) async fn enable(
+        &self,
+        generation: &str,
+        group: &str,
+        epoch: u64,
+    ) -> Result<bool, StorageError> {
+        let epoch = i64::try_from(epoch).map_err(unavailable)?;
         let db = self.db.lock().await;
         let tx = db.transaction().await.map_err(unavailable)?;
         let fresh = create_stream(&tx, generation, group).await?;
         let opened = tx.execute(
             "UPDATE group_recording_periods SET awaiting_capture = 0
              WHERE stream_id = (SELECT id FROM group_streams WHERE generation = ?1 AND group_ref = ?2)
-               AND awaiting_capture = 1",
-            [generation, group],
+               AND epoch = ?3 AND awaiting_capture = 1",
+            params![generation, group, epoch],
         ).await.map_err(unavailable)?;
+        // Capture holds the committed selection stable. Serialize with appends
+        // even for restored periods whose first capture happened before v4.
+        tx.execute(
+            "UPDATE group_recording_periods AS p SET avatar_start_seq = s.last_seq
+             FROM group_streams AS s
+             WHERE p.stream_id = s.id AND s.generation = ?1 AND s.group_ref = ?2
+               AND p.epoch = ?3 AND p.start_seq IS NULL AND p.avatar_start_seq IS NULL",
+            params![generation, group, epoch],
+        )
+        .await
+        .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
         Ok(fresh || opened == 1)
     }
