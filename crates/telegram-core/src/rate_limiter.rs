@@ -36,16 +36,17 @@ impl TokenBucket {
     }
 
     /// Try to acquire tokens; on failure returns (available, retry_after_seconds)
-    fn try_acquire(&mut self, tokens: u32) -> Result<(), (f64, u64)> {
+    fn try_acquire(&mut self, tokens: u32, reserve: u32) -> Result<(), (f64, u64)> {
         self.refill();
 
         let tokens_f64 = tokens as f64;
-        if self.available_tokens >= tokens_f64 {
+        let required = tokens_f64 + f64::from(reserve);
+        if self.available_tokens >= required {
             self.available_tokens -= tokens_f64;
             Ok(())
         } else {
             // Calculate how long to wait for tokens to refill
-            let tokens_needed = tokens_f64 - self.available_tokens;
+            let tokens_needed = required - self.available_tokens;
             let retry_after = (tokens_needed / self.refill_rate).ceil() as u64;
             Err((self.available_tokens, retry_after))
         }
@@ -110,6 +111,20 @@ impl RateLimiter {
         let mut bucket = self.bucket()?;
         bucket.refill();
         Ok(bucket.available())
+    }
+
+    /// Atomically spend tokens only if the requested reserve will remain available.
+    /// A refusal spends nothing. The reserve is a floor for this call only.
+    ///
+    /// # Errors
+    /// Returns a rate limit error for insufficient tokens or unavailable state on poison.
+    pub fn acquire_preserving(&self, tokens: u32, reserve: u32) -> Result<(), Error> {
+        self.bucket()?
+            .try_acquire(tokens, reserve)
+            .map_err(|(available, retry_after_seconds)| Error::RateLimit {
+                retry_after_seconds,
+                detail: format!(": requested {tokens} tokens, {available:.2} available"),
+            })
     }
 
     #[cfg(feature = "test-support")]
@@ -179,13 +194,7 @@ pub trait RateLimiterTrait: Send + Sync {
 #[async_trait::async_trait]
 impl RateLimiterTrait for RateLimiter {
     async fn acquire(&self, tokens: u32) -> Result<(), Error> {
-        let mut bucket = self.bucket()?;
-        bucket
-            .try_acquire(tokens)
-            .map_err(|(available, retry_after_seconds)| Error::RateLimit {
-                retry_after_seconds,
-                detail: format!(": requested {tokens} tokens, {available:.2} available"),
-            })
+        self.acquire_preserving(tokens, 0)
     }
 
     fn refund(&self, tokens: u32) {

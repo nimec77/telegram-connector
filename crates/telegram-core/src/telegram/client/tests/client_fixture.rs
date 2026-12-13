@@ -1,6 +1,12 @@
 //! An actual grammers client whose runner is retained but never polled: no I/O.
 use super::{AccountStatus, Arc, Client, SqliteSession, TelegramClient, TimeoutConfig};
+#[cfg(feature = "image-preview")]
+use crate::error::Error;
+#[cfg(feature = "image-preview")]
+use grammers_client::tl;
 use grammers_mtsender::SenderPool;
+#[cfg(feature = "image-preview")]
+use grammers_session::types::PeerId;
 
 pub async fn stalled_client() -> (TelegramClient, impl Send, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -30,6 +36,8 @@ pub async fn stalled_client() -> (TelegramClient, impl Send, tempfile::TempDir) 
         runner_handle: tokio::sync::Mutex::new(runner_handle),
         #[cfg(feature = "image-preview")]
         media_source: None,
+        #[cfg(feature = "image-preview")]
+        avatar_source: None,
         metadata_fixture: None,
         stream_updates: None,
     };
@@ -42,4 +50,61 @@ impl TelegramClient {
     pub fn set_media_source(&mut self, source: Arc<dyn crate::operations::JoinedMediaSource>) {
         self.media_source = Some(source);
     }
+
+    /// Substitute Telegram responses while retaining profile validation and JPEG processing.
+    pub fn set_avatar_source(&mut self, source: Arc<dyn AvatarSource>) {
+        self.avatar_source = Some(source);
+    }
+}
+
+/// Offline Telegram boundary for hosted author photo tests.
+#[cfg(feature = "image-preview")]
+#[async_trait::async_trait]
+pub trait AvatarSource: Send + Sync {
+    /// Return a raw users.getUsers response for this message context.
+    ///
+    /// # Errors
+    /// Return the simulated Telegram failure.
+    async fn users(
+        &self,
+        group: PeerId,
+        message_id: i32,
+        user_id: i64,
+    ) -> Result<Vec<tl::enums::User>, Error>;
+
+    /// Return the raw small profile image.
+    ///
+    /// # Errors
+    /// Return the simulated Telegram failure.
+    async fn small_photo(&self, user_id: i64, photo_id: i64) -> Result<Vec<u8>, Error>;
+}
+
+/// Synthetic full Telegram user with a visible small photo.
+#[cfg(feature = "image-preview")]
+pub fn avatar_user(user_id: i64, photo_id: i64, bot: bool) -> tl::enums::User {
+    let mut user = crate::test_helpers::raw_tl_user(user_id, Some("Author"), None, None);
+    user.bot = bot;
+    user.bot_info_version = bot.then_some(1);
+    user.access_hash = Some(1234567);
+    user.photo = Some(
+        tl::types::UserProfilePhoto {
+            has_video: false,
+            personal: false,
+            photo_id,
+            stripped_thumb: None,
+            dc_id: 2,
+        }
+        .into(),
+    );
+    user.into()
+}
+
+/// A small, valid JPEG that fits the stalled client's download budget.
+#[cfg(feature = "image-preview")]
+pub fn avatar_jpeg() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+        .encode_image(&image::RgbImage::new(32, 32))
+        .expect("synthetic profile JPEG");
+    bytes
 }

@@ -25,6 +25,8 @@ mod channels;
 mod cursor;
 mod guard;
 mod lifecycle;
+#[cfg(feature = "image-preview")]
+mod ops_avatars;
 mod ops_groups;
 mod ops_history;
 mod ops_history_range;
@@ -91,6 +93,8 @@ pub mod metadata_fixture;
 #[path = "client/tests/session_upgrade_tests.rs"]
 mod session_upgrade_tests;
 
+#[cfg(feature = "image-preview")]
+pub use ops_avatars::AuthorPhoto;
 pub use ops_groups::GroupMembership;
 pub(crate) use resolve::username_to_resolve;
 
@@ -101,6 +105,8 @@ pub struct TelegramClient {
     send_adapter: send_transport::FinalSendAdapter,
     #[cfg(all(feature = "image-preview", any(test, feature = "test-support")))]
     media_source: Option<Arc<dyn crate::operations::JoinedMediaSource>>,
+    #[cfg(all(feature = "image-preview", any(test, feature = "test-support")))]
+    avatar_source: Option<Arc<dyn client_fixture::AvatarSource>>,
     #[cfg(any(test, feature = "test-support"))]
     metadata_fixture: Option<metadata_fixture::MetadataFixture>,
     session: Arc<SqliteSession>,
