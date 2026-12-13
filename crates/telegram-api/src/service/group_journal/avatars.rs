@@ -25,21 +25,28 @@ impl GroupJournal {
         self.apply_retention(&db, &mut stream, UtcTimestamp::now().unix_seconds())
             .await?;
 
-        // Both positions must follow the proven selection and retention boundaries.
-        // A NULL start_seq excludes the stream. Check the original JSON strings too,
-        // since the reader index casts message IDs to integers.
+        // A known period can use a standalone attributed edit. An avatar-only
+        // cutoff requires the retained addition too, even for attributed edits.
+        // With neither boundary the cutoff stays NULL. Check the original JSON
+        // strings too, since the reader index casts message IDs to integers.
         // CROSS JOIN keeps the small batch outside the reader's primary-key probes.
         let mut rows = db
             .query(
-                "SELECT m.message_id, e.change -> '$.author', a.change -> '$.author'
-                 FROM group_recording_periods p
+                "WITH period AS (
+                     SELECT stream_id, start_seq,
+                            max(coalesce(start_seq, avatar_start_seq), ?3) AS cutoff
+                     FROM group_recording_periods WHERE stream_id = ?1 AND epoch = ?2
+                 )
+                 SELECT m.message_id, e.change -> '$.author', a.change -> '$.author'
+                 FROM period p
                  CROSS JOIN json_each(?4) requested
                  CROSS JOIN group_reader_messages m
                      ON m.stream_id = p.stream_id AND m.message_id = requested.value
                  JOIN group_entries e ON e.stream_id = m.stream_id AND e.seq = m.latest_seq
                  LEFT JOIN group_entries a ON a.stream_id = m.stream_id AND a.seq = m.added_seq
-                     AND m.added_seq != m.latest_seq AND m.added_seq > max(p.start_seq, ?3)
-                 WHERE p.stream_id = ?1 AND p.epoch = ?2 AND m.latest_seq > max(p.start_seq, ?3)
+                     AND m.added_seq > p.cutoff AND (p.start_seq IS NULL OR m.added_seq != m.latest_seq)
+                 WHERE m.latest_seq > p.cutoff
+                     AND (p.start_seq IS NOT NULL OR a.change ->> '$.type' = 'added')
                      AND e.change -> '$.message_id' = json_quote(CAST(m.message_id AS TEXT))
                      AND (a.change IS NULL OR
                           a.change -> '$.message_id' = json_quote(CAST(m.message_id AS TEXT)))",

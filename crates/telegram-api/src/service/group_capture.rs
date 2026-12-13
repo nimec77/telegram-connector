@@ -268,9 +268,9 @@ impl Capture {
         .await
     }
 
-    async fn enable(&self, group: GroupRef) -> Result<bool, Error> {
+    async fn enable(&self, group: GroupRef, epoch: u64) -> Result<bool, Error> {
         self.journal
-            .enable(&self.generation, &group.to_string())
+            .enable(&self.generation, &group.to_string(), epoch)
             .await
             .map_err(journal_error)
     }
@@ -306,7 +306,7 @@ impl Capture {
         if state.active.contains(&group) {
             return Ok(());
         }
-        let fresh = self.enable(group).await?;
+        let fresh = self.enable(group, state.selected[&group].epoch).await?;
         if !fresh && !state.gaps_before_rejoin.contains(&group) {
             self.gap(group, GapReason::UpstreamDisconnect).await?;
         }
@@ -458,7 +458,7 @@ impl UpdateObserver for Capture {
         let journal_failed = self.pending_journal_gap.load(Ordering::Acquire);
         let joined: Vec<_> = state.initially_joined.iter().copied().collect();
         for group in joined {
-            let fresh = self.enable(group).await?;
+            let fresh = self.enable(group, state.selected[&group].epoch).await?;
             let reader_pts = match group {
                 GroupRef::Chat(_) => Some(checkpoint.pts),
                 GroupRef::Supergroup(id) => checkpoint

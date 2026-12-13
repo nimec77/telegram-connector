@@ -422,7 +422,7 @@ async fn group_pages_replay_and_revocation_hides_the_pending_boundary() {
         .expect("grant to replacement link");
     seed_fixture(&hosted, &replacement, &client, None).await;
     journal
-        .enable(replacement.id(), "chat:42")
+        .enable(replacement.id(), "chat:42", 1)
         .await
         .expect("replacement stream");
     assert_eq!(

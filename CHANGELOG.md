@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- New posts in recordings with an unknown replay start can now qualify for
+  author thumbnails without reselecting the group. Existing replay history is
+  preserved. Review the [schema 4 upgrade](docs/hosted-services.md#upgrade-to-group-journal-schema-4)
+  before deployment.
+
 ## [0.34.0] - 2026-12-13
 
 ### Added
