@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Concurrent requests now wait for the same signing key refresh when the
+  cache expires. This prevents temporary HTTP 503 responses while the hosted
+  API or MCP gateway fetches fresh keys.
+
 ## [0.34.1] - 2026-12-13
 
 ### Fixed

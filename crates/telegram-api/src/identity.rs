@@ -580,8 +580,10 @@ impl CredentialVerifier {
     }
 
     async fn key(&self, kid: &str) -> Result<Arc<TrustedKey>, AuthError> {
-        if let Some(result) = self.cached_key(kid).await {
-            return result;
+        // A refresh sets its retry deadline before fetching keys. Only honor
+        // a negative cache result once the in-flight refresh has finished.
+        if let Some(Ok(key)) = self.cached_key(kid).await {
+            return Ok(key);
         }
         let _refresh = self.0.refresh.lock().await;
         if let Some(result) = self.cached_key(kid).await {

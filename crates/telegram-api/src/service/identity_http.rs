@@ -512,6 +512,25 @@ async fn service_binds_credentials_to_verified_issuer_audience_and_client() {
 }
 
 #[tokio::test]
+async fn concurrent_reads_share_an_expired_signing_key_refresh() {
+    let fixture = Fixture::start().await;
+    let token = SecretString::from(fixture.direct_token(Audience::Api, "reader", "telegram.read"));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+
+    // Poll both reads in the same task before the loopback issuer can reply.
+    let (first, second) = tokio::join!(
+        biased;
+        fixture.verifier.verify(&token, &Audience::Api),
+        fixture.verifier.verify(&token, &Audience::Api),
+    );
+    first.expect("refresh owner verifies");
+    second.expect("concurrent reader waits for the same keys");
+    assert_eq!(fixture.issuer.key_reads.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn service_reloads_rotated_keys_once_and_limits_unknown_id_refreshes() {
     let fixture = Fixture::start().await;
     assert_eq!(fixture.issuer.key_reads.load(Ordering::Relaxed), 1);
