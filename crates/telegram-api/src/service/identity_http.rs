@@ -72,6 +72,7 @@ struct Issuer {
     base: String,
     active: AtomicUsize,
     key_reads: AtomicUsize,
+    stall_next_key_read: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     code_count: AtomicUsize,
     codes: Mutex<HashMap<String, (String, String, String)>>,
     bad_nonce: AtomicBool,
@@ -94,6 +95,7 @@ impl Fixture {
             base: format!("http://{}", listener.local_addr().expect("issuer address")),
             active: AtomicUsize::new(1),
             key_reads: AtomicUsize::new(0),
+            stall_next_key_read: Mutex::default(),
             code_count: AtomicUsize::new(0),
             codes: Mutex::default(),
             bad_nonce: AtomicBool::new(false),
@@ -301,6 +303,11 @@ async fn discovery(State(issuer): State<Arc<Issuer>>) -> Json<Value> {
 
 async fn jwks(State(issuer): State<Arc<Issuer>>) -> Json<Value> {
     issuer.key_reads.fetch_add(1, Ordering::Relaxed);
+    let stall = issuer.stall_next_key_read.lock().unwrap().take();
+    if let Some(started) = stall {
+        started.send(()).expect("waiting for the refresh");
+        return std::future::pending().await;
+    }
     let active = issuer.active.load(Ordering::Relaxed);
     let public = if active == 1 {
         FIRST_PUBLIC
@@ -509,6 +516,57 @@ async fn service_binds_credentials_to_verified_issuer_audience_and_client() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn concurrent_reads_share_an_expired_signing_key_refresh() {
+    let fixture = Fixture::start().await;
+    let token = SecretString::from(fixture.direct_token(Audience::Api, "reader", "telegram.read"));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+
+    // Poll both reads in the same task before the loopback issuer can reply.
+    let (first, second) = tokio::join!(
+        biased;
+        fixture.verifier.verify(&token, &Audience::Api),
+        fixture.verifier.verify(&token, &Audience::Api),
+    );
+    first.expect("refresh owner verifies");
+    second.expect("concurrent reader waits for the same keys");
+    assert_eq!(fixture.issuer.key_reads.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn queued_reads_share_a_refresh_timeout_and_a_later_request_can_retry() {
+    use crate::identity::AuthError;
+
+    let fixture = Fixture::start().await;
+    let token = SecretString::from(fixture.direct_token(Audience::Api, "reader", "telegram.read"));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
+
+    let (started, stalled) = tokio::sync::oneshot::channel();
+    *fixture.issuer.stall_next_key_read.lock().unwrap() = Some(started);
+    let verify = || fixture.verifier.verify(&token, &Audience::Api);
+    let reads = async { tokio::join!(biased; verify(), verify()) };
+    tokio::pin!(reads);
+    tokio::select! {
+        result = stalled => result.expect("issuer received the refresh"),
+        _ = &mut reads => panic!("expected an in-flight refresh"),
+    }
+    // The HTTP timeout and retry interval both elapse while the second read waits.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    let (first, second) = reads.await;
+    assert!(matches!(first, Err(AuthError::Unavailable)));
+    assert!(matches!(second, Err(AuthError::Unavailable)));
+    assert_eq!(fixture.issuer.key_reads.load(Ordering::Relaxed), 2);
+
+    verify().await.expect("a new request can refresh the keys");
+    assert_eq!(fixture.issuer.key_reads.load(Ordering::Relaxed), 3);
 }
 
 #[tokio::test]

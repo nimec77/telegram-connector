@@ -580,11 +580,14 @@ impl CredentialVerifier {
     }
 
     async fn key(&self, kid: &str) -> Result<Arc<TrustedKey>, AuthError> {
-        if let Some(result) = self.cached_key(kid).await {
-            return result;
+        let requested_at = Instant::now();
+        // A refresh sets its retry deadline before fetching keys. Only honor
+        // a negative cache result once the in-flight refresh has finished.
+        if let Some(Ok(key)) = self.cached_key(kid, requested_at).await {
+            return Ok(key);
         }
         let _refresh = self.0.refresh.lock().await;
-        if let Some(result) = self.cached_key(kid).await {
+        if let Some(result) = self.cached_key(kid, requested_at).await {
             return result;
         }
         self.0.keys.write().await.refresh_after = Instant::now() + REFRESH_INTERVAL;
@@ -599,7 +602,11 @@ impl CredentialVerifier {
         selected
     }
 
-    async fn cached_key(&self, kid: &str) -> Option<Result<Arc<TrustedKey>, AuthError>> {
+    async fn cached_key(
+        &self,
+        kid: &str,
+        requested_at: Instant,
+    ) -> Option<Result<Arc<TrustedKey>, AuthError>> {
         let cached = self.0.keys.read().await;
         let now = Instant::now();
         if cached.expires > now
@@ -607,7 +614,9 @@ impl CredentialVerifier {
         {
             return Some(Ok(Arc::clone(key)));
         }
-        if now < cached.refresh_after {
+        // Waiting for a slow refresh must not make this reader eligible to
+        // retry it. Key expiry still uses the current time.
+        if requested_at < cached.refresh_after {
             return Some(Err(if cached.expires > now {
                 AuthError::Credential
             } else {
