@@ -12,6 +12,7 @@ use std::time::Duration;
 use telegram_core::error::Error;
 use telegram_core::streams::{
     ChannelCheckpoint, DifferenceStart, ReaderCheckpoint, UpdateObserver, UpdatePosition,
+    UpdateReceipt,
 };
 use telegram_core::{TelegramClient, UtcTimestamp};
 use tokio::sync::{Mutex, Notify, watch};
@@ -521,6 +522,23 @@ impl UpdateObserver for Capture {
         recovering: bool,
         start: Option<DifferenceStart>,
     ) -> Result<(), Error> {
+        self.observe_received(updates, users, chats, recovering, start, None)
+            .await
+    }
+
+    fn wants_receipt(&self) -> bool {
+        self.journal.timing.is_some()
+    }
+
+    async fn observe_received(
+        &self,
+        updates: &[(tl::enums::Update, UpdatePosition)],
+        users: &[tl::enums::User],
+        chats: &[tl::enums::Chat],
+        recovering: bool,
+        start: Option<DifferenceStart>,
+        receipt: Option<UpdateReceipt>,
+    ) -> Result<(), Error> {
         let mut state = self.state.lock().await;
         // A startup difference can contain older membership snapshots. The
         // account already checked current membership before starting capture.
@@ -626,7 +644,22 @@ impl UpdateObserver for Capture {
             batch.classify_session_users(client.session()).await;
         }
         for (group, changes) in batch.groups {
-            self.append(group, changes).await?;
+            if self.wants_receipt() {
+                let timing = super::group_journal::timing::Batch::new(recovering, start, receipt);
+                self.journal
+                    .append_batch(
+                        &self.generation,
+                        &group.to_string(),
+                        changes,
+                        UtcTimestamp::now(),
+                        Some(timing),
+                    )
+                    .await
+                    .map_err(journal_error)?;
+                self.changed.notify_waiters();
+            } else {
+                self.append(group, changes).await?;
+            }
         }
         // A retried batch must start with its original profile history.
         let observed = profiles.observed;

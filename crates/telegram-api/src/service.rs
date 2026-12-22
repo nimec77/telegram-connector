@@ -5,6 +5,7 @@ mod author_avatars;
 mod authorization;
 mod browser_auth;
 mod channels;
+mod diagnostics;
 mod event_writer;
 mod events;
 mod group_capture;

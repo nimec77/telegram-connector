@@ -1,9 +1,10 @@
 //! Drive the pinned SDK's ordered message boxes on the account sender's native receiver.
 
+use super::receipt::IncomingAdditions;
 use super::subscription::Shared;
 use super::{
     ChannelCheckpoint, ChannelPost, ChannelPostMedia, DifferenceStart, InterruptionReason,
-    UpdateObserver,
+    UpdateInbox, UpdateObserver, UpdateReceipt,
 };
 use crate::TelegramClient;
 use crate::telegram::converters::{
@@ -21,7 +22,7 @@ use grammers_session::updates::{MessageBoxes, PrematureEndReason, UpdateAndPeers
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tracing::instrument::WithSubscriber as _;
 
@@ -35,7 +36,7 @@ use recovered::{apply_channel_batch, apply_common_batch};
 
 pub(super) async fn run(
     client: Arc<TelegramClient>,
-    updates: mpsc::Receiver<UpdatesLike>,
+    updates: UpdateInbox,
     shared: Arc<Shared>,
     maintenance_timeout: Duration,
     observer: Option<Arc<dyn UpdateObserver>>,
@@ -102,7 +103,7 @@ async fn selection_changed(updates: &mut Option<watch::Receiver<Option<Vec<Chann
 
 async fn read(
     client: &TelegramClient,
-    mut updates: mpsc::Receiver<UpdatesLike>,
+    mut updates: UpdateInbox,
     shared: &Shared,
     maintenance_timeout: Duration,
     observer: Option<&dyn UpdateObserver>,
@@ -146,6 +147,7 @@ async fn read(
         }
         let deadline = boxes.check_deadlines();
         let mut origin = None;
+        let mut receipt = None;
         let batch = if let Some(request) = boxes.get_difference() {
             origin = Some(DifferenceStart::Common(request.pts));
             count_difference(&mut differences, DifferenceTarget::Common)?;
@@ -219,8 +221,8 @@ async fn read(
                     }
                     continue;
                 }
-                incoming = updates.recv() => {
-                    let incoming = incoming.ok_or(())?;
+                incoming = updates.recv(observer.is_some_and(UpdateObserver::wants_receipt)) => {
+                    let (incoming, received) = incoming.ok_or(())?;
                     if matches!(incoming, UpdatesLike::ConnectionClosed | UpdatesLike::MalformedUpdates) {
                         return Err(ReadFailure::Upstream);
                     }
@@ -242,7 +244,15 @@ async fn read(
                     {
                         retain_channel_checkpoints(updates, &boxes.session_state(), &checkpoint_channels(observer));
                     }
+                    let additions = received.and_then(|_| {
+                        incoming_additions(&mut incoming)
+                    });
                     let batch = boxes.process_updates(incoming).ok();
+                    if let (Some(keys), Some((ordered, _, _))) = (&additions, &batch)
+                        && keys.matches(ordered)
+                    {
+                        receipt = received;
+                    }
                     if batch.is_some() {
                         recovering = false;
                     }
@@ -257,7 +267,7 @@ async fn read(
                     client.session(),
                     boxes.session_state(),
                     &batch,
-                    (recovering, origin),
+                    (recovering, origin, receipt),
                     maintenance_timeout,
                 )
                 .await?;
@@ -265,6 +275,29 @@ async fn read(
             observe_batch(client, shared, batch, maintenance_timeout).await?;
         }
     }
+}
+
+fn incoming_additions(incoming: &mut UpdatesLike) -> Option<IncomingAdditions> {
+    if let UpdatesLike::Updates(tl::enums::Updates::UpdateShortChatMessage(chat)) = incoming {
+        return Some(IncomingAdditions::short_chat(
+            chat.chat_id,
+            chat.id,
+            chat.pts,
+        ));
+    }
+    if let UpdatesLike::ShortSentMessage { request, update } = incoming
+        && let tl::enums::InputPeer::Chat(chat) = &request.peer
+    {
+        return Some(IncomingAdditions::short_chat(
+            chat.chat_id,
+            update.id,
+            update.pts,
+        ));
+    }
+    // Do not let diagnostics amplify a large envelope.
+    socket_updates(incoming)
+        .filter(|updates| updates.len() <= 4096)
+        .map(|items| IncomingAdditions::from_updates(items))
 }
 
 fn socket_updates(updates: &mut UpdatesLike) -> Option<&mut [tl::enums::Update]> {
@@ -406,12 +439,12 @@ async fn checkpoint_observed_batch(
     session: &impl Session,
     state: UpdatesState,
     (updates, users, chats): &UpdateAndPeers,
-    (recovering, origin): (bool, Option<DifferenceStart>),
+    (recovering, origin, receipt): (bool, Option<DifferenceStart>, Option<UpdateReceipt>),
     max_time: Duration,
 ) -> Result<(), ReadFailure> {
     timeout(
         max_time,
-        observer.observe_from(updates, users, chats, recovering, origin),
+        observer.observe_received(updates, users, chats, recovering, origin, receipt),
     )
     .await
     .map_err(|_| ReadFailure::Journal)?

@@ -1012,3 +1012,187 @@ async fn interrupted_legacy_upgrade_preserves_proof_for_remaining_empty_groups()
         assert_eq!(json["base_seq"], "0");
     }
 }
+
+#[tokio::test]
+async fn capture_timing_only_reports_additions_retained_at_commit() {
+    let root = tempfile::tempdir().expect("journal directory");
+    let mut journal = open(
+        root.path(),
+        Retention {
+            bytes: 256 * 1024,
+            ..DEFAULT_RETENTION
+        },
+    )
+    .await;
+    journal.enable(GENERATION, BASIC, 1).await.expect("enable");
+    let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    journal.timing = Some(timing::Reporter::new(tx));
+    let body = "x".repeat(4096);
+    journal
+        .append_batch(
+            GENERATION,
+            BASIC,
+            (1..=64).map(|id| added(id, &body)).collect(),
+            UtcTimestamp::now(),
+            Some(timing::Batch::new(false, None, None)),
+        )
+        .await
+        .expect("commit with byte retention");
+
+    let retained = page(&journal, BASIC, None, 100).await;
+    let base: i64 = retained.base_seq.parse().expect("base sequence");
+    assert!(
+        (1..64).contains(&base),
+        "fixture must prune part of this batch"
+    );
+    let reported: Vec<_> = rx
+        .try_iter()
+        .map(|sample| {
+            let json = sample.timing_json();
+            assert_eq!(json["dropped_before"], 0);
+            json["seq"].as_i64().expect("sequence")
+        })
+        .collect();
+    assert_eq!(reported, (base + 1..=64).collect::<Vec<_>>());
+}
+
+#[test]
+fn concurrent_capture_timing_reports_all_drops_on_the_next_success() {
+    use std::sync::{Barrier, mpsc};
+    use std::time::Instant;
+
+    // Each round starts with one free slot and ends with exactly one queued sample.
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 256;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let reporter = timing::Reporter::new(tx);
+    let turn = Barrier::new(WRITERS + 1);
+    let mut samples = Vec::new();
+    std::thread::scope(|scope| {
+        for _ in 0..WRITERS {
+            scope.spawn(|| {
+                let change = added(1, "text").change;
+                for seq in 1..=ROUNDS {
+                    let mut batch = timing::Batch::new(false, None, None);
+                    batch.inserting(seq as i64, &change);
+                    turn.wait();
+                    batch.committed(&reporter, "stream", UtcTimestamp::now(), Instant::now());
+                    turn.wait();
+                }
+            });
+        }
+        for _ in 0..ROUNDS {
+            turn.wait();
+            turn.wait();
+            samples.push(rx.try_recv());
+        }
+    });
+    for (round, sample) in samples.into_iter().enumerate() {
+        let json = sample.expect("one success").timing_json();
+        assert_eq!(
+            json["dropped_before"],
+            if round == 0 { 0 } else { WRITERS - 1 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn capture_timing_applies_the_sample_limit_to_the_retained_additions() {
+    // Exercise retention cutting both inside and past the unsampled prefix.
+    for size in [4096, 230] {
+        let root = tempfile::tempdir().expect("journal directory");
+        let mut journal = open(
+            root.path(),
+            Retention {
+                bytes: 256 * 1024,
+                ..DEFAULT_RETENTION
+            },
+        )
+        .await;
+        journal.enable(GENERATION, BASIC, 1).await.expect("enable");
+        let (tx, rx) = std::sync::mpsc::sync_channel(256);
+        journal.timing = Some(timing::Reporter::new(tx));
+        let body = "x".repeat(size);
+        let changes = (1..=540)
+            .map(|id| {
+                if id % 4 == 0 {
+                    edit(&format!("edit:{id}"), &body)
+                } else {
+                    added(id, &body)
+                }
+            })
+            .collect();
+        journal
+            .append_batch(
+                GENERATION,
+                BASIC,
+                changes,
+                UtcTimestamp::now(),
+                Some(timing::Batch::new(false, None, None)),
+            )
+            .await
+            .expect("commit oversized batch");
+        let page = page(&journal, BASIC, None, 1).await;
+        let base: i64 = page.base_seq.parse().expect("base sequence");
+        assert!(base > 0);
+        let retained: Vec<_> = (base + 1..=540).filter(|seq| seq % 4 != 0).collect();
+        let skipped = retained.len().saturating_sub(256);
+        assert_eq!(skipped > 0, size == 230);
+        let samples: Vec<_> = rx.try_iter().map(|sample| sample.timing_json()).collect();
+        assert_eq!(samples.len(), retained.len() - skipped);
+        for (i, (record, seq)) in samples.iter().zip(&retained[skipped..]).enumerate() {
+            assert_eq!(record["seq"], *seq);
+            assert_eq!(record["dropped_before"], if i == 0 { skipped } else { 0 });
+        }
+    }
+}
+
+#[tokio::test]
+async fn capture_timing_does_not_leak_rollbacks_or_block_on_a_full_queue() {
+    use std::sync::mpsc::sync_channel;
+    let root = tempfile::tempdir().expect("journal directory");
+    let mut journal = open(root.path(), DEFAULT_RETENTION).await;
+    journal
+        .enable(GENERATION, BASIC, 1)
+        .await
+        .expect("enable group");
+    let (tx, rx) = sync_channel(1);
+    journal.timing = Some(timing::Reporter::new(tx));
+    let append = |items| {
+        journal.append_batch(
+            GENERATION,
+            BASIC,
+            items,
+            UtcTimestamp::now(),
+            Some(timing::Batch::new(false, None, None)),
+        )
+    };
+    let mut bad = added(2, "do not persist");
+    bad.source = Some("x".repeat(257));
+    assert!(append(vec![added(1, "roll back"), bad]).await.is_err());
+    assert!(rx.try_recv().is_err());
+    assert!(page(&journal, BASIC, None, 10).await.entries.is_empty());
+
+    let mut one = added(1, "sensitive fixture");
+    one.source = Some("added:1".into());
+    let mut replay = added(1, "redelivery");
+    replay.source = Some("added:1".into());
+    append(vec![one, replay, edit("edit", "edit"), added(2, "second")])
+        .await
+        .expect("full diagnostic queue");
+    assert_eq!(page(&journal, BASIC, None, 10).await.entries.len(), 3);
+    let first = rx.try_recv().expect("first timing").timing_json();
+    assert_eq!(first["seq"], 1);
+    assert_eq!(first["dropped_before"], 0);
+    append(vec![added(3, "third")])
+        .await
+        .expect("continue recording");
+    let next = rx.try_recv().expect("next timing").timing_json();
+    assert_eq!(next["seq"], 4);
+    assert_eq!(next["dropped_before"], 1);
+    drop(rx);
+    append(vec![added(4, "unavailable sink")])
+        .await
+        .expect("record without writer");
+    assert_eq!(page(&journal, BASIC, None, 10).await.entries.len(), 5);
+}

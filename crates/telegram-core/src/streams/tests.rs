@@ -308,19 +308,14 @@ async fn one_full_subscriber_closes_while_the_other_continues() {
     assert_eq!(budget.used_bytes(), 0);
 }
 
-#[test]
-fn native_batches_include_own_text_and_captionless_media() {
-    use super::reader::{adapt_short_channel_send, decode_post};
-    use crate::test_helpers::raw_tl_message_grouped;
-    use grammers_client::tl::{self, Deserializable as _, Serializable as _};
-    use grammers_session::updates::{MessageBoxes, UpdatesLike};
+pub(super) fn short_text_send(
+    peer: grammers_client::tl::enums::InputPeer,
+) -> grammers_session::updates::UpdatesLike {
+    use grammers_client::tl;
+    use grammers_session::updates::UpdatesLike;
 
-    let mut state = MessageBoxes::new();
     let request = tl::functions::messages::SendMessage {
-        peer: tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
-            channel_id: 42,
-            access_hash: 73,
-        }),
+        peer,
         message: "my text".into(),
         random_id: 881,
         no_webpage: false,
@@ -367,10 +362,25 @@ fn native_batches_include_own_text_and_captionless_media() {
         entities: None,
         ttl_period: None,
     };
-    let as_received = adapt_short_channel_send(UpdatesLike::ShortSentMessage {
+    UpdatesLike::ShortSentMessage {
         request,
         update: short,
-    });
+    }
+}
+
+#[test]
+fn native_batches_include_own_text_and_captionless_media() {
+    use super::reader::{adapt_short_channel_send, decode_post};
+    use crate::test_helpers::raw_tl_message_grouped;
+    use grammers_client::tl::{self, Deserializable as _, Serializable as _};
+    use grammers_session::updates::{MessageBoxes, UpdatesLike};
+
+    let mut state = MessageBoxes::new();
+    let peer = tl::types::InputPeerChannel {
+        channel_id: 42,
+        access_hash: 73,
+    };
+    let as_received = adapt_short_channel_send(short_text_send(peer.into()));
     let (updates, _, _) = state
         .process_updates(as_received)
         .expect("channel message is sequenced");

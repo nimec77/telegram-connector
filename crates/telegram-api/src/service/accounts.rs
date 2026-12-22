@@ -1,5 +1,6 @@
 //! Owner account administration and hosted account-generation state.
 
+use super::diagnostics::{Record, STDERR};
 use super::group_capture::Capture;
 use super::group_changes::{GroupChangesConfig, GroupMonitoring};
 use super::group_journal::GroupJournal;
@@ -475,21 +476,11 @@ fn report_streams(
     let subscribers =
         service.config.events.max_total_subscriptions - service.subscribers.available_permits();
     let totals = service.streams.diagnostics();
-    if (subscribers, totals) != *reported {
+    if (subscribers, totals) != *reported
+        && let Some(tx) = STDERR.as_ref()
+        && tx.try_send(Record::Streams(subscribers, totals)).is_ok()
+    {
         *reported = (subscribers, totals);
-        use std::io::Write as _;
-        let _ = writeln!(
-            std::io::stderr(),
-            "Channel streams active_readers={} subscriptions={} queued_bytes={} rejected_setups={} slow_consumers={} upstream_disconnects={} membership_losses={} service_drains={}",
-            totals.active_readers,
-            subscribers,
-            totals.queued_bytes,
-            totals.rejected_setups,
-            totals.slow_consumers,
-            totals.upstream_disconnects,
-            totals.membership_losses,
-            totals.service_drains
-        );
     }
 }
 

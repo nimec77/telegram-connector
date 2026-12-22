@@ -1,0 +1,97 @@
+--- a/grammers-mtsender/src/sender.rs
++++ b/grammers-mtsender/src/sender.rs
+@@ -179,6 +179,14 @@
+     /// If an error is returned, the connection should be treated
+     /// as dead and the sender instance recreated.
+     pub async fn step(&mut self) -> Result<Vec<UpdatesLike>, ReadError> {
++        self.step_timed().await.map(|(updates, _)| updates)
++    }
++
++    /// Diagnostic build: attach the read that completed the transport frame.
++    pub async fn step_timed(
++        &mut self,
++    ) -> Result<(Vec<UpdatesLike>, Option<(SystemTime, std::time::Instant)>), ReadError> {
++        let mut received = None;
+         self.try_fill_write();
+
+         let (mut reader, mut writer) = self.stream.split();
+@@ -191,6 +199,7 @@
+         );
+         let res = tokio::select! {
+             n = reader.read(read) => {
++                received = Some((SystemTime::now(), std::time::Instant::now()));
+                 n.map_err(ReadError::Io).and_then(|n| self.on_net_read(n))
+             }
+             n = writer.write(write), if !write.is_empty() => {
+@@ -206,7 +215,7 @@
+         };
+
+         match res {
+-            Ok(ok) => Ok(ok),
++            Ok(ok) => Ok((ok, received)),
+             Err(err) => {
+                 self.on_error(&err);
+                 Err(err)
+--- a/grammers-mtsender/src/sender_pool.rs
++++ b/grammers-mtsender/src/sender_pool.rs
+@@ -35,6 +35,7 @@
+ const UPDATES_DROPPED_LOG_COOLDOWN: Duration = Duration::from_secs(300);
+
+ type InvokeResponse = Vec<u8>;
++type TimedUpdate = (UpdatesLike, Option<(std::time::SystemTime, Instant)>);
+
+ enum Request {
+     Invoke {
+@@ -103,7 +104,7 @@
+     ///
+     /// Update handling must be processed in a sequential manner,
+     /// so this is a separate instance with no way to clone it.
+-    pub updates: mpsc::Receiver<UpdatesLike>,
++    pub updates: mpsc::Receiver<TimedUpdate>,
+ }
+
+ /// Manages and runs a pool of zero or more [`Sender`]s.
+@@ -114,7 +115,7 @@
+     api_id: i32,
+     connection_params: ConnectionParams,
+     request_rx: mpsc::UnboundedReceiver<Request>,
+-    updates_tx: mpsc::Sender<UpdatesLike>,
++    updates_tx: mpsc::Sender<TimedUpdate>,
+     connections: Vec<ConnectionInfo>,
+     connection_pool: JoinSet<Result<(), ReadError>>,
+ }
+@@ -524,7 +525,7 @@
+ async fn run_sender(
+     mut sender: Sender<Box<dyn transport::Transport + Send>, grammers_mtproto::mtp::Encrypted>,
+     mut rpc_rx: mpsc::UnboundedReceiver<Rpc>,
+-    updates: mpsc::Sender<UpdatesLike>,
++    updates: mpsc::Sender<TimedUpdate>,
+     home_sender: bool,
+ ) -> Result<(), ReadError> {
+     let mut dropped: usize = 0;
+@@ -533,13 +534,13 @@
+
+     loop {
+         tokio::select! {
+-            step = sender.step() => match step {
+-                Ok(all_new_updates) => {
++            step = sender.step_timed() => match step {
++                Ok((all_new_updates, received)) => {
+                     if updates_closed {
+                         continue;
+                     }
+                     for new_updates in all_new_updates {
+-                        if let Err(e) = updates.try_send(new_updates) {
++                        if let Err(e) = updates.try_send((new_updates, received)) {
+                             match e {
+                                 mpsc::error::TrySendError::Full(_) => {
+                                     dropped += 1;
+@@ -565,7 +566,7 @@
+                 },
+                 Err(err) => {
+                     if home_sender {
+-                        let _ = updates.try_send(UpdatesLike::ConnectionClosed);
++                        let _ = updates.try_send((UpdatesLike::ConnectionClosed, None));
+                     }
+                     break Err(err)
+                 },

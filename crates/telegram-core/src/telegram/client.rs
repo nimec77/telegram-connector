@@ -7,6 +7,7 @@
 
 use crate::config::TimeoutConfig;
 use crate::error::Error;
+use crate::streams::UpdateInbox;
 use crate::telegram::trait_def::TelegramClientTrait;
 use crate::telegram::transcription::TranscriptionDeadline;
 use crate::telegram::types::{
@@ -15,7 +16,6 @@ use crate::telegram::types::{
 };
 use grammers_client::Client;
 use grammers_session::storages::SqliteSession;
-use grammers_session::updates::UpdatesLike;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
@@ -120,7 +120,7 @@ pub struct TelegramClient {
     account_status: tokio::sync::RwLock<AccountStatus>,
     runner_handle: tokio::sync::Mutex<JoinHandle<()>>,
     runner_abort: tokio::task::AbortHandle,
-    stream_updates: Option<std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<UpdatesLike>>>>,
+    stream_updates: Option<std::sync::Mutex<Option<UpdateInbox>>>,
 }
 
 #[async_trait::async_trait]

@@ -3,16 +3,16 @@
 use super::TelegramClient;
 use super::raw_page::raw_peer_id;
 use crate::error::Error;
-use crate::streams::{ChannelHead, ChannelHeadLookup, SubscribeError, broadcast_membership};
+use crate::streams::{
+    ChannelHead, ChannelHeadLookup, SubscribeError, UpdateInbox, broadcast_membership,
+};
 use crate::telegram::converters::channel_identity;
 use crate::telegram::types::{ChannelId, ChannelIdentity, MessageId};
 use grammers_client::peer::Peer;
 use grammers_client::{InvocationError, tl};
 use grammers_session::types::{PeerKind, PeerRef};
-use grammers_session::updates::UpdatesLike;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use tokio::sync::mpsc;
 
 #[derive(Clone, Copy)]
 pub(super) enum JoinedChannelKind {
@@ -39,9 +39,7 @@ impl JoinedChannel {
 }
 
 impl TelegramClient {
-    pub(crate) fn take_stream_updates(
-        &self,
-    ) -> Result<mpsc::Receiver<UpdatesLike>, SubscribeError> {
+    pub(crate) fn take_stream_updates(&self) -> Result<UpdateInbox, SubscribeError> {
         self.stream_updates
             .as_ref()
             .and_then(|updates| updates.lock().ok()?.take())
