@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-22
+
 ### Added
 
 - [Group capture timing](docs/group-capture-timing.md) reports opt-in, content-free reader and journal measurements for committed additions. A separate offline diagnostic build also timestamps socket reads. Recovery batches are reported separately.
