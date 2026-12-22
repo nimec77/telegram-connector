@@ -68,7 +68,8 @@ impl TelegramClient {
         // Create client before spawning runner (Client::new takes SenderPoolFatHandle)
         let client = Client::new(pool.handle);
 
-        let stream_updates = stream_enabled.then(|| std::sync::Mutex::new(Some(pool.updates)));
+        let stream_updates =
+            stream_enabled.then(|| std::sync::Mutex::new(Some(pool.updates.into())));
 
         // Spawn the runner in the background
         let runner_handle = tokio::spawn(async move {

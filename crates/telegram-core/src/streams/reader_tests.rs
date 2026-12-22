@@ -335,7 +335,7 @@ async fn failed_journal_append_leaves_checkpoint_available_for_recovery() {
             &session,
             next.clone(),
             &batch,
-            (false, None),
+            (false, None, None),
             Duration::from_secs(1),
         )
         .await
@@ -366,4 +366,118 @@ fn unrelated_channels_have_independent_difference_page_allowances() {
     }
     assert!(count_difference(&mut differences, DifferenceTarget::Channel(20)).is_err());
     assert!(count_difference(&mut differences, DifferenceTarget::Common).is_ok());
+}
+
+#[tokio::test]
+async fn queue_handoff_preserves_each_read_and_does_not_stamp_an_ordinary_sdk_envelope() {
+    use crate::streams::UpdateInbox;
+    use grammers_session::updates::UpdatesLike;
+    use std::time::{Duration, Instant, SystemTime};
+    use tokio::sync::mpsc;
+
+    let (tx, rx) = mpsc::channel(2);
+    let mut inbox = UpdateInbox::from(rx);
+    let a = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    let b = a + Duration::from_secs(3);
+    for stamp in [a, b] {
+        tx.try_send((UpdatesLike::MalformedUpdates, Some((stamp, Instant::now()))))
+            .expect("room in fixture queue");
+    }
+    for expected in [100, 103] {
+        let (_, timing) = inbox.recv(true).await.expect("dequeued");
+        let timing = timing.expect("requested timing");
+        let read = timing.socket_read.expect("original socket time");
+        assert_eq!(read.utc.unix_seconds(), expected);
+        assert!(timing.dequeued.monotonic >= read.monotonic);
+    }
+    let (tx, rx) = mpsc::channel(2);
+    let mut inbox = UpdateInbox::from(rx);
+    tx.try_send(UpdatesLike::MalformedUpdates)
+        .expect("ordinary queue");
+    let (_, stamp) = inbox.recv(true).await.expect("dequeued");
+    assert!(stamp.expect("dequeue timestamp").socket_read.is_none());
+    tx.try_send(UpdatesLike::ConnectionClosed)
+        .expect("ordinary queue");
+    assert!(inbox.recv(false).await.expect("dequeued").1.is_none());
+}
+
+#[test]
+fn a_gap_release_cannot_borrow_the_current_socket_receipt() {
+    use super::IncomingAdditions;
+    use crate::test_helpers::raw_tl_message_grouped;
+    use grammers_client::tl;
+    use grammers_session::updates::State;
+
+    let addition = |group, id, pts| {
+        let raw = raw_tl_message_grouped(id, 1_700_000_000, group, 7);
+        tl::enums::Update::NewChannelMessage(tl::types::UpdateNewChannelMessage {
+            message: raw,
+            pts,
+            pts_count: 1,
+        })
+    };
+    let pos = State {
+        date: 0,
+        seq: 0,
+        message_box: None,
+    };
+    let input = IncomingAdditions::from_updates(&[addition(42, 7, 30)]);
+    assert!(input.matches(&[(addition(42, 7, 30), pos.clone())]));
+    assert!(!input.matches(&[(addition(43, 7, 30), pos.clone())]));
+    assert!(!input.matches(&[(addition(42, 7, 28), pos.clone())]));
+    assert!(!input.matches(&[
+        (addition(42, 6, 29), pos.clone()),
+        (addition(42, 7, 30), pos)
+    ]));
+}
+
+#[test]
+fn short_basic_chat_additions_keep_their_receipt_after_sdk_expansion() {
+    use grammers_client::tl;
+    use grammers_session::updates::{MessageBoxes, UpdatesLike};
+    let mut input = UpdatesLike::Updates(tl::enums::Updates::UpdateShortChatMessage(
+        tl::types::UpdateShortChatMessage {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            silent: false,
+            id: 123,
+            from_id: 321,
+            chat_id: 32,
+            message: "private example".into(),
+            pts: 7,
+            pts_count: 1,
+            date: 1_700_000_000,
+            fwd_from: None,
+            via_bot_id: None,
+            reply_to: None,
+            entities: None,
+            ttl_period: None,
+        },
+    ));
+    let identities = super::incoming_additions(&mut input).expect("known short chat input");
+    let ordered = MessageBoxes::new()
+        .process_updates(input)
+        .expect("short message batch");
+    assert_eq!(ordered.0.len(), 1);
+    assert!(identities.matches(&ordered.0));
+}
+
+#[test]
+fn short_basic_chat_sends_keep_their_receipt_after_sdk_expansion() {
+    use crate::streams::tests::short_text_send;
+    use grammers_client::tl;
+    use grammers_session::updates::MessageBoxes;
+
+    let peer = tl::types::InputPeerChat { chat_id: 32 };
+    let mut input = super::adapt_short_channel_send(short_text_send(peer.into()));
+    let identities = super::incoming_additions(&mut input);
+    let (ordered, _, _) = MessageBoxes::new()
+        .process_updates(input)
+        .expect("outgoing chat message");
+    assert!(matches!(
+        &ordered[..],
+        [(tl::enums::Update::NewMessage(_), _)]
+    ));
+    assert!(identities.is_some_and(|keys| keys.matches(&ordered)));
 }

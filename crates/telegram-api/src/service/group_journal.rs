@@ -13,6 +13,7 @@ mod avatars;
 mod cursor;
 mod messages;
 mod periods;
+pub(super) mod timing;
 
 pub(super) use messages::{MessagePageResult, valid_message_cursor};
 pub(super) use periods::{PeriodOrigin, ReplayStart};
@@ -82,6 +83,7 @@ pub(super) enum PageResult {
 }
 
 pub(super) struct GroupJournal {
+    pub(super) timing: Option<timing::Reporter>,
     db: Mutex<Connection>,
     retention_seconds: i64,
     retention_bytes: i64,
@@ -170,6 +172,7 @@ impl GroupJournal {
         }
         Ok(Self {
             db: Mutex::new(db),
+            timing: timing::Reporter::configured(),
             retention_seconds: i64::try_from(limits.seconds).map_err(unavailable)?,
             retention_bytes: i64::try_from(limits.bytes).map_err(unavailable)?,
             cursors,
@@ -224,20 +227,47 @@ impl GroupJournal {
         changes: Vec<PendingChange>,
         observed_at: UtcTimestamp,
     ) -> Result<(), StorageError> {
+        self.append_batch(generation, group, changes, observed_at, None)
+            .await
+    }
+
+    pub(super) async fn append_batch(
+        &self,
+        generation: &str,
+        group: &str,
+        changes: Vec<PendingChange>,
+        observed_at: UtcTimestamp,
+        mut timing: Option<timing::Batch>,
+    ) -> Result<(), StorageError> {
         if changes.is_empty() {
             return Ok(());
         }
         let db = self.db.lock().await;
         let transaction = db.transaction().await.map_err(unavailable)?;
         let mut stream = load_stream(&transaction, generation, group).await?;
+        let previous_seq = stream.last_seq;
         // An adjusted wall clock must never create a hole in the retained prefix.
         stream.retention_time = stream.retention_time.max(observed_at.unix_seconds());
         let observation = observed_at.to_string();
         for change in changes {
-            insert_entry(&transaction, &mut stream, change, &observation).await?;
+            insert_entry(
+                &transaction,
+                &mut stream,
+                change,
+                &observation,
+                timing.as_mut(),
+            )
+            .await?;
         }
         self.prune(&transaction, &mut stream, observed_at.unix_seconds())
             .await?;
+        if stream.base_seq > previous_seq
+            && let Some(batch) = &mut timing
+            && batch.apply_retention(&transaction, &stream).await.is_err()
+        {
+            // A failed diagnostic count must never prevent recording the batch.
+            timing = None;
+        }
         save_stream(&transaction, &stream).await?;
         let index_base = stream.last_seq.saturating_sub(INDEX_SEQUENCES);
         for statement in [
@@ -249,7 +279,12 @@ impl GroupJournal {
                 .await
                 .map_err(unavailable)?;
         }
-        transaction.commit().await.map_err(unavailable)
+        transaction.commit().await.map_err(unavailable)?;
+        drop(db);
+        if let (Some(batch), Some(out)) = (timing, &self.timing) {
+            batch.committed(out, &stream.id, observed_at, std::time::Instant::now());
+        }
+        Ok(())
     }
 
     pub(super) async fn known_message(
@@ -603,6 +638,7 @@ async fn insert_entry(
     stream: &mut Stream,
     PendingChange { source, mut change }: PendingChange,
     observed_at: &str,
+    timing: Option<&mut timing::Batch>,
 ) -> Result<(), StorageError> {
     let seq = stream
         .last_seq
@@ -640,6 +676,9 @@ async fn insert_entry(
         encoded = serde_json::to_string(&change).map_err(unavailable)?;
     }
     let bytes = i64::try_from(encoded.len() + overhead).map_err(unavailable)?;
+    if let Some(batch) = timing {
+        batch.inserting(seq, &change);
+    }
     db.execute(
         "INSERT INTO group_entries(stream_id, seq, retention_time, observed_at, change, encoded_bytes)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",

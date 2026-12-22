@@ -260,6 +260,8 @@ Set stream limits under `hosted.events`. Closing the connection releases its acc
 
 ## Read and replay group changes
 
+For optional latency measurement from socket read through committed journal insertion, see [Group capture timing](group-capture-timing.md). The standard build can report reader timing without modifying the HTTP contract.
+
 In **Account settings**, select up to 20 joined groups for **Record changes**. This is an account-wide choice for the current Telegram link. Separately, grant a registered client access to the groups whose journals it may read. Discovering a group or granting access to a client does not start recording. A fresh link starts with no selected groups.
 
 For owner administration, list joined groups with `GET /v1/account/groups` using the same-origin owner session with `telegram.link`. The same numeric ID can identify different peers, so retain the typed reference, for example `chat:42` or `supergroup:42`. Read the recording selection with `GET /v1/account/recordings` and replace it with `PUT /v1/account/recordings` using the returned `generation`, `revision` as `expected_revision`, and the desired `group_refs`. Saving an empty array stops recording all groups for that link. The separate client grant also uses `group_refs`. Omitting it on a grant update preserves the existing grant. Channel read grants, including `all_joined`, do not grant journal access.

@@ -739,3 +739,154 @@ async fn newer_membership_loss_invalidates_in_flight_consent_probes_before_commi
         .await;
     assert!(matches!(result, Err(StorageError::Conflict)));
 }
+
+#[tokio::test]
+async fn capture_timing_is_opt_in() {
+    const CHILD: &str = "CONNECTOR_TEST_CAPTURE_TIMING";
+    if let Some(value) = std::env::var_os(CHILD) {
+        let (_dir, _journal, capture) = fixture().await;
+        assert_eq!(capture.wants_receipt(), value == "enabled");
+        return;
+    }
+    for value in ["disabled", "enabled"] {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        cmd.args([
+            "--exact",
+            "service::group_capture::tests::capture_timing_is_opt_in",
+        ])
+        .env(CHILD, value)
+        .env_remove("TELEGRAM_API_CAPTURE_TIMING");
+        if value == "enabled" {
+            cmd.env("TELEGRAM_API_CAPTURE_TIMING", "1");
+        }
+        let child = cmd.output().expect("run isolated journal fixture");
+        assert!(child.status.success());
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    }
+}
+
+#[tokio::test]
+async fn live_and_recovery_timing_do_not_share_socket_timestamps() {
+    use crate::service::group_journal::timing::Reporter;
+    use telegram_core::streams::{ReceiptTime, UpdateReceipt};
+
+    let dir = tempfile::tempdir().expect("private root");
+    let mut journal = GroupJournal::open(
+        dir.path(),
+        Retention {
+            seconds: 86400,
+            bytes: 1024 * 1024,
+        },
+    )
+    .await
+    .expect("journal");
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    journal.timing = Some(Reporter::new(tx));
+    let journal = Arc::new(journal);
+    let capture = Capture::new(
+        Arc::clone(&journal),
+        GENERATION.to_owned(),
+        [(CHAT, FIRST), (SUPERGROUP, FIRST)].into(),
+        [CHAT, SUPERGROUP].into(),
+        Arc::new(Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    capture.started().await.expect("activate");
+    let utc = UtcTimestamp::from_unix_seconds(1_700_000_004).expect("fixture receipt");
+    let monotonic = std::time::Instant::now();
+    let socket = ReceiptTime {
+        utc,
+        monotonic: monotonic - Duration::from_millis(18),
+    };
+    let dequeued = ReceiptTime {
+        utc: utc.checked_add(Duration::from_millis(15)).expect("clock"),
+        monotonic: monotonic - Duration::from_millis(3),
+    };
+    for (i, (group, start, recovering, stamp, source)) in [
+        (CHAT, None, false, Some(socket), "live"),
+        (CHAT, None, false, None, "live"),
+        (
+            CHAT,
+            Some(DifferenceStart::Common(0)),
+            true,
+            Some(socket),
+            "common_difference",
+        ),
+        (
+            SUPERGROUP,
+            Some(DifferenceStart::Channel { id: 42, pts: 0 }),
+            false,
+            Some(socket),
+            "channel_difference",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = i as i32 + 1;
+        let batch = [frame(update(
+            message(group, id, "private example"),
+            group,
+            id,
+            false,
+        ))];
+        capture
+            .observe_received(
+                &batch,
+                &[],
+                &[],
+                recovering,
+                start,
+                Some(UpdateReceipt {
+                    socket_read: stamp,
+                    dequeued,
+                }),
+            )
+            .await
+            .expect("capture");
+        let record = rx.try_recv().expect("committed sample").timing_json();
+        let output = record.to_string();
+        for private in [
+            "private example",
+            "chat:42",
+            "supergroup:42",
+            GENERATION,
+            "message_id",
+            "user_id",
+            "cursor",
+            "display_name",
+            "author",
+        ] {
+            assert!(!output.contains(private), "sensitive value in diagnostic");
+        }
+        assert_eq!(record["event"], "group_capture_timing");
+        assert!(record["stream"].as_str().is_some_and(|s| s.len() == 16));
+        assert!(record["append_to_insert_us"].is_number());
+        assert!(record["insert_to_commit_us"].is_number());
+        assert_eq!(record["source"], source);
+        assert_eq!(record["recovering"], recovering);
+        let saved = page(&journal, group).await.entries.pop().expect("entry");
+        assert_eq!(record["observed_at"], saved.observed_at);
+        assert_eq!(
+            record["seq"].as_i64().expect("sequence").to_string(),
+            saved.seq
+        );
+        if start.is_none() {
+            assert_eq!(record["posted_to_dequeue_ms"], 4015);
+            assert!(
+                record["dequeue_to_append_us"]
+                    .as_u64()
+                    .is_some_and(|n| n >= 3000)
+            );
+        } else {
+            assert!(record["dequeued_at"].is_null());
+        }
+        if i == 0 {
+            assert_eq!(record["posted_to_socket_ms"], 4000);
+            assert_eq!(record["socket_to_dequeue_us"], 15000);
+        } else {
+            assert!(record["socket_to_dequeue_us"].is_null());
+            assert!(record["socket_read_at"].is_null());
+        }
+    }
+}

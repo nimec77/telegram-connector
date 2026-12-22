@@ -168,6 +168,51 @@ async fn owner_grant_ceiling_blocks_new_exclusions_and_allows_removing_legacy_en
 }
 
 #[tokio::test]
+async fn blocked_stderr_does_not_delay_stream_reports_or_drain() {
+    const CHILD: &str = "CONNECTOR_TEST_BLOCKED_DIAGNOSTICS";
+    if std::env::var_os(CHILD).is_none() {
+        // Holding the process-wide stderr lock must not affect other tests.
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "service::accounts::tests::blocked_stderr_does_not_delay_stream_reports_or_drain",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TELEGRAM_API_CAPTURE_TIMING", "1")
+            .output()
+            .expect("run isolated service");
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        return;
+    }
+
+    let (service, _root) = hosted_fixture().await;
+    let (locked, ready) = std::sync::mpsc::channel();
+    let (drained, done) = std::sync::mpsc::channel();
+    let sink = std::thread::spawn(move || {
+        let _guard = std::io::stderr().lock();
+        locked.send(()).expect("notify runtime");
+        // A wall-clock watchdog releases stderr even if the sole Tokio worker stalls.
+        done.recv_timeout(Duration::from_secs(2))
+    });
+    ready.recv().expect("stderr held");
+    service.streams.record_rejected_setup();
+    service.cancellation.cancel();
+    tokio::time::timeout(Duration::from_secs(5), service.wait_drained())
+        .await
+        .expect("service drained");
+    let _ = drained.send(());
+    sink.join()
+        .expect("sink thread")
+        .expect("drain waited on stderr");
+}
+
+#[tokio::test]
 async fn shutdown_closes_the_reader_even_while_a_request_holds_a_lease() {
     let (service, _root) = hosted_fixture().await;
 

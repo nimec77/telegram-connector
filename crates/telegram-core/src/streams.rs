@@ -9,6 +9,7 @@ use std::time::Duration;
 
 mod queue;
 mod reader;
+mod receipt;
 mod subscription;
 
 pub use grammers_session::types::{
@@ -16,6 +17,8 @@ pub use grammers_session::types::{
 };
 pub use grammers_session::updates::State as UpdatePosition;
 pub use queue::{QueuedEvent, StreamBudget, StreamDiagnostics};
+pub(crate) use receipt::UpdateInbox;
+pub use receipt::{ReceiptTime, UpdateReceipt};
 pub use subscription::{AccountStreams, ChannelSubscription};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -233,6 +236,29 @@ pub trait UpdateObserver: Send + Sync {
         _start: Option<DifferenceStart>,
     ) -> Result<(), Error> {
         self.observe(updates, users, chats, recovering).await
+    }
+
+    /// Opt into live batch attribution. Existing consumers incur no identity matching.
+    fn wants_receipt(&self) -> bool {
+        false
+    }
+
+    /// Observe a batch with its optional live receipt. Recovered and mixed batches
+    /// never inherit the timestamp of a different socket envelope.
+    ///
+    /// # Errors
+    /// Fails if the observer could not commit selected changes.
+    async fn observe_received(
+        &self,
+        updates: &[(tl::enums::Update, UpdatePosition)],
+        users: &[tl::enums::User],
+        chats: &[tl::enums::Chat],
+        recovering: bool,
+        start: Option<DifferenceStart>,
+        _receipt: Option<UpdateReceipt>,
+    ) -> Result<(), Error> {
+        self.observe_from(updates, users, chats, recovering, start)
+            .await
     }
 
     /// Mark uncertainty for the affected channel or for the entire account.
