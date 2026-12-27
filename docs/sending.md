@@ -10,6 +10,21 @@ receipts. Read tools also support legacy output.
 For OAuth grants, HTTP uploads and hosted tool arguments, see
 [hosted sending](hosted-services.md#read-preview-and-send).
 
+## Personal supergroup text over the hosted API
+
+The [restricted writer](hosted-services.md#personal-supergroup-writer) is a separate,
+default-off API facility. Use a direct per-user bearer, explicit owner consent and
+one operation ID for each confirmed root or reply. The connector selects the verified
+personal account, checks current membership and fails closed when sender or parent
+evidence is incomplete. Ordinary sending tools retain their existing posting identity
+and grant behavior. No MCP tool accepts the restricted scope.
+
+Recover a lost response with `GET /v1/group-sends/{operation_id}`. Never replay the
+mutation automatically. A matched Telegram acknowledgement may lack independent
+author evidence. The reader must observe the author and parent before a downstream
+application treats the message as a ride request, offer or selection.
+[Example requests, responses and offline client](fixtures/group-sends/README.md)
+
 ## Enable text or local media
 
 Text-only sending needs no filesystem configuration:

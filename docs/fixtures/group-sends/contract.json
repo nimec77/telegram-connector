@@ -1,0 +1,96 @@
+{
+  "context": {
+    "telegram_user_id": "101",
+    "generation": "example-generation",
+    "revision": 3,
+    "group_refs": ["supergroup:42"]
+  },
+  "owner_replacement": {
+    "generation": "example-generation",
+    "expected_revision": 2,
+    "group_refs": ["supergroup:42"]
+  },
+  "passenger_context": {
+    "telegram_user_id": "100",
+    "generation": "passenger-generation",
+    "revision": 1,
+    "group_refs": ["supergroup:42"]
+  },
+  "root": {
+    "operation_id": "1798329590-b6b3f62effb340969b27e989a2213fd3",
+    "expected_generation": "passenger-generation",
+    "expected_revision": 1,
+    "expected_telegram_user_id": "100",
+    "group_ref": "supergroup:42",
+    "text": "Учебная поездка до площади"
+  },
+  "reply": {
+    "operation_id": "1798329600-6b8238aa3af34bbf9b04a1fa5851343c",
+    "expected_generation": "example-generation",
+    "expected_revision": 3,
+    "expected_telegram_user_id": "101",
+    "group_ref": "supergroup:42",
+    "reply_to_message_id": 812,
+    "text": "Через 5 минут"
+  },
+  "responses": {
+    "pending": {
+      "status": 202,
+      "headers": {"Cache-Control": "no-store", "Retry-After": "1"},
+      "body": {
+        "operation_id": "1798329600-6b8238aa3af34bbf9b04a1fa5851343c",
+        "delivery": "pending"
+      }
+    },
+    "sent": {
+      "status": 200,
+      "headers": {"Cache-Control": "no-store"},
+      "body": {
+        "operation_id": "1798329600-6b8238aa3af34bbf9b04a1fa5851343c",
+        "delivery": "sent",
+        "group_ref": "supergroup:42",
+        "message_id": 813,
+        "reply_to_message_id": 812,
+        "date": "2026-12-27T00:00:01Z"
+      }
+    },
+    "unknown": {
+      "status": 503,
+      "headers": {"Cache-Control": "no-store"},
+      "body": {
+        "operation_id": "1798329600-6b8238aa3af34bbf9b04a1fa5851343c",
+        "error": {"code": "delivery_unknown", "delivery": "unknown", "retryable": false}
+      }
+    },
+    "not_sent": {
+      "status": 429,
+      "headers": {"Cache-Control": "no-store", "Retry-After": "11"},
+      "body": {
+        "operation_id": "1798329600-6b8238aa3af34bbf9b04a1fa5851343c",
+        "error": {
+          "code": "rate_limited",
+          "delivery": "not_sent",
+          "retryable": true,
+          "retry_after_seconds": 11
+        }
+      }
+    },
+    "conflict": {
+      "status": 409,
+      "headers": {"Cache-Control": "no-store"},
+      "body": {"error": {"code": "conflict"}}
+    }
+  },
+  "observer": {
+    "group_ref": "supergroup:42",
+    "change": {
+      "type": "added",
+      "message_id": "813",
+      "posted_at": "2026-12-27T00:00:01Z",
+      "author": {"kind": "user", "user_id": "101", "display_name": "Example", "username": null},
+      "text": "Через 5 минут",
+      "reply_kind": "local",
+      "reply_to_message_id": "812"
+    }
+  }
+}
