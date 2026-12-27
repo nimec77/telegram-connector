@@ -29,8 +29,13 @@ stdio and Streamable HTTP conformance checks.
 
 `cargo deny --locked check sources advisories` checks the entire graph.
 The source policy allows crates.io and the pinned Codeberg grammers repository.
-All three direct grammers dependencies move together after review of upstream
-commits, TL changes, peer/session fixtures and wire tests.
+The SDK crates move together after review of upstream commits, TL changes,
+peer/session fixtures and wire tests. The [reviewed sender patch](../vendor/grammers-mtsender/README.md)
+uses the exact upstream pin and is selected by Cargo in every standard build.
+The policy checker binds the local distribution to its reviewed digest and
+origin and checks its license as an external package. The core's loopback tests
+also use the pinned transport directly. Recheck the diagnostic overlay and
+release notices when updating the sender.
 
 `python3 scripts/check_dependency_policy.py` reads complete locked Cargo metadata
 (including dev/build/platform packages). The checker recognizes first-party packages

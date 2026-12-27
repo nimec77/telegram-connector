@@ -1,0 +1,8 @@
+grammers-mtsender 0.12.0
+Copyright 2020 - developers of the grammers project.
+Licensed under MIT OR Apache-2.0. Both upstream licenses accompany the source.
+
+Based on https://codeberg.org/Lonami/grammers at
+e61cf8585e1e9969ab81eda9fb4725a1500e2d86.
+Telegram MCP Connector carries local changes to the package manifest and sender
+to configure home-connection keepalives and expose payload-free diagnostics.

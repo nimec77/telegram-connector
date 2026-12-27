@@ -5,6 +5,7 @@ members = [
     "crates/telegram-api",
     "crates/telegram-mcp-http",
 ]
+exclude = ["vendor/grammers-mtsender"]
 default-members = ["crates/telegram-connector"]
 resolver = "3"
 
@@ -44,3 +45,7 @@ getrandom = "0.4.3"
 secrecy = { version = "0.10", features = ["serde"] }
 tracing = "0.1.44"
 tempfile = "3.27.0"
+
+# See vendor/grammers-mtsender/README.md for provenance and the reviewed delta.
+[patch."https://codeberg.org/Lonami/grammers"]
+grammers-mtsender = { path = "vendor/grammers-mtsender" }

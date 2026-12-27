@@ -51,12 +51,13 @@
  }
 
  /// Manages and runs a pool of zero or more [`Sender`]s.
-@@ -114,7 +115,7 @@
+@@ -114,8 +115,8 @@
      api_id: i32,
      connection_params: ConnectionParams,
      request_rx: mpsc::UnboundedReceiver<Request>,
 -    updates_tx: mpsc::Sender<UpdatesLike>,
 +    updates_tx: mpsc::Sender<TimedUpdate>,
+     home_keepalive: Option<HomeKeepalive>,
      connections: Vec<ConnectionInfo>,
      connection_pool: JoinSet<Result<(), ReadError>>,
  }

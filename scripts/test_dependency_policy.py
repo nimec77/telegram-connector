@@ -138,6 +138,40 @@ class DependencyPolicyTests(unittest.TestCase):
         self.metadata["packages"].append(copy.deepcopy(self.metadata["packages"][0]))
         with self.assertRaises(PolicyError): self.check()
 
+    def use_sender_patch(self):
+        sender = self.metadata["packages"][1]
+        sender.update(name="grammers-mtsender", version="0.12.0", source=None,
+                      license="MIT OR Apache-2.0",
+                      manifest_path=str(PROJECT_ROOT / "vendor/grammers-mtsender/Cargo.toml"))
+        return sender
+
+    def test_reviewed_sender_is_external_and_requires_its_license(self):
+        sender = self.use_sender_patch()
+        self.assertEqual(self.check(), [])
+        sender["license"] = None
+        self.assert_code("dependency_unlicensed")
+
+    def test_sender_patch_rejects_wrong_path_or_version(self):
+        for change in ({"manifest_path": str(PROJECT_ROOT / "other/Cargo.toml")},
+                       {"version": "0.12.1"}, {"name": "other"}):
+            with self.subTest(change=change):
+                self.use_sender_patch().update(change)
+                self.assert_code("source_not_allowed")
+
+    def test_sender_patch_cannot_mix_grammers_revisions(self):
+        self.use_sender_patch()
+        self.metadata["packages"].append({
+            "id": "sdk", "name": "grammers-client", "version": "0.12.0", "license": "MIT",
+            "source": "git+https://codeberg.org/Lonami/grammers?rev=" + SHA + "#" + SHA,
+        })
+        self.metadata["resolve"]["nodes"].append({"id":"sdk","dependencies":[],"deps":[]})
+        self.assert_code("git_revision_mismatch")
+
+    def test_sender_patch_requires_an_explicit_reviewed_digest(self):
+        self.use_sender_patch()
+        self.policy["grammers_mtsender_sha256"] = "0" * 64
+        self.assert_code("source_not_allowed")
+
     def test_unknown_registry_is_rejected(self):
         self.metadata["packages"][1]["source"] = "registry+https://unreviewed.invalid/index"
         self.assert_code("source_not_allowed")

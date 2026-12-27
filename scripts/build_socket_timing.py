@@ -28,6 +28,10 @@ def prepare(path, sdk):
                        env=dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1"))
         archive.seek(0)
         subprocess.run(["tar", "-xf", "-"], stdin=archive, cwd=source, check=True)
+    # Keep the standard sender implementation. Only the isolated probe also
+    # attaches a timestamp to the update that completed a socket read.
+    sender = source / "grammers-mtsender" / "src"
+    shutil.copytree(ROOT / "vendor" / "grammers-mtsender" / "src", sender, dirs_exist_ok=True)
     subprocess.run(["git", "apply", "--whitespace=error", PROBES / "grammers-socket-timing.patch"],
                    cwd=source, check=True)
 
@@ -35,6 +39,12 @@ def prepare(path, sdk):
     app.mkdir()
     shutil.copytree(ROOT / "crates", app / "crates", ignore=shutil.ignore_patterns("target", ".git"))
     manifest = (ROOT / "Cargo.toml").read_text()
+    # The exported SDK uses sibling paths already. Drop the workspace patch
+    # in the copy because the source above now includes those same changes.
+    override = f'[patch."{SDK}"]\ngrammers-mtsender = {{ path = "vendor/grammers-mtsender" }}\n'
+    if manifest.count(override) != 1:
+        raise ValueError("review the local sender override before building the timing probe")
+    manifest = manifest.replace(override, "")
     for crate in ("grammers-client", "grammers-mtsender", "grammers-session"):
         expected = f'{crate} = {{ git = "{SDK}", rev = "{REVISION}" }}'
         if manifest.count(expected) != 1:
@@ -48,19 +58,18 @@ def prepare(path, sdk):
     with (core / "src" / "streams" / "reader_tests.rs").open("a") as tests:
         tests.write("\n" + (PROBES / "socket_timing.rs").read_text())
     core_manifest = core / "Cargo.toml"
+    transport = f'grammers-mtproto = {{ git = "{SDK}", rev = "{REVISION}" }}'
+    if core_manifest.read_text().count(transport) != 1:
+        raise ValueError("review the transport fixture pin")
     core_manifest.write_text(core_manifest.read_text().replace(
-        "[dev-dependencies]\n",
-        '[dev-dependencies]\ngrammers-mtproto = { path = "../../../grammers/grammers-mtproto" }\n',
+        transport, 'grammers-mtproto = { path = "../../../grammers/grammers-mtproto" }',
     ))
     # Convert only the source lines of this exact Git pin in the temporary lock.
     lock = (ROOT / "Cargo.lock").read_text()
     pin = f'source = "git+{SDK}?rev={REVISION}#{REVISION}"\n'
-    if lock.count(pin) != 8:
+    if lock.count(pin) != 7:  # grammers-mtsender already uses the reviewed local path
         raise ValueError("unexpected SDK package set")
     lock = lock.replace(pin, "")
-    start = lock.index('name = "telegram-core"')
-    insert = lock.index(' "grammers-mtsender",', start)
-    lock = lock[:insert] + ' "grammers-mtproto",\n' + lock[insert:]
     (app / "Cargo.lock").write_text(lock)
     return app
 
