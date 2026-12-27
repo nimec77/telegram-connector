@@ -61,6 +61,27 @@ sets become `Some(set)`. JSON omission corresponds to `None`. Explicit JSON
 Existing client grants keep their scope, and group capture requires a separate
 owner recording selection. [Migration guide](hosted-services.md#start-the-processes)
 
+### Recording keepalive compatibility
+
+The standard workspace build supplies a [reviewed sender override](../vendor/grammers-mtsender/README.md).
+The hosted API's `service` feature enables `telegram-core/recording-keepalive`.
+External Cargo workspaces embedding the hosted service or explicitly enabling
+that core feature must include the following patch in their **own root**
+manifest. Adjust the relative path to the same connector checkout as the crates.
+Cargo applies patches from the consuming workspace. Ordinary core and stdio
+consumers can keep using the existing constructors without this feature.
+
+```toml
+[patch."https://codeberg.org/Lonami/grammers"]
+grammers-mtsender = { path = "telegram-connector/vendor/grammers-mtsender" }
+```
+
+Rust literals for `telegram_api::service::GroupChangesConfig` now need
+`keepalive_interval_seconds: 60` or `..Default::default()`. JSON callers may
+omit the key. The new `TelegramClient::new_with_recording_control` constructor
+accepts one `HomeKeepalive` per client. The API retains that control across
+membership and recording changes. [Operator settings](hosted-services.md#recording-connection-keepalive)
+
 ## Charged operations and channel posts
 
 `telegram_core::operations::AccountOperations` binds a client and limiter.

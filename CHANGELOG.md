@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The hosted API supports [recording keepalives](docs/hosted-services.md#recording-connection-keepalive) from 5 to 60 seconds, with a 60-second default. Optional diagnostics separate Telegram waits from HTTP 429 responses and report traffic per connection.
+
 ## [0.36.0] - 2026-12-27
 
 ## [0.35.0] - 2026-12-22
