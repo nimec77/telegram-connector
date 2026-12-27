@@ -1,5 +1,49 @@
 # Dependency status
 
+## Bundled Telegram dependencies
+
+Starting with 0.38.1, Cargo uses a checked-in
+[directory source](https://doc.rust-lang.org/cargo/reference/source-replacement.html)
+for the exact Codeberg revision `e61cf8585e1e9969ab81eda9fb4725a1500e2d86`.
+The [workspace configuration](../.cargo/config.toml) replaces only that Git
+source. The seven generated packages and upstream MIT and Apache-2.0 licenses
+live under [vendor/grammers](../vendor/grammers). The separately reviewed
+[sender patch](../vendor/grammers-mtsender/README.md) still supplies the eighth
+package. Registry dependencies use the normal crates.io source. Build from the
+checkout root so Cargo discovers the configuration, including in CI.
+
+Cargo needs a matching lockfile to select the vendored Git revision. For a
+workspace version bump, update the four local `[[package]]` versions in
+`Cargo.lock` with the manifests before running `cargo check --workspace --offline`.
+Leave external entries unchanged and verify with `cargo metadata --locked`.
+
+Cargo verifies the per-file checksums. The dependency policy also verifies the
+resolved paths and a digest of the complete snapshot, including the generated
+manifests, checksum files and both licenses. All eight packages retain the same
+upstream revision for provenance and source-policy checks.
+
+### Refreshing the snapshot
+
+1. Review the new Codeberg revision, align the three workspace pins, lockfile,
+   sender patch and diagnostic tooling as described in the sender README. Use
+   a separate checkout without the old replacement to resolve a new revision.
+2. Use the pinned toolchain to run `cargo vendor --locked --versioned-dirs`
+   with a fresh temporary output directory. By default Cargo obtains the
+   original sources. Add `--offline` if the reviewed checkout is cached. Copy
+   only the seven Git packages to a fresh snapshot and include both license
+   files from that exact commit. Keep the normalized manifests and
+   `.cargo-checksum.json` files unchanged.
+3. Compare all other package files to the upstream Git tree. Review the
+   generated manifests, update the revision in the source replacement and
+   dependency policy tests, and compute the reviewed `grammers_snapshot_sha256`
+   using `distribution_digest(SNAPSHOT_ROOT)` from the policy script.
+4. Test `cargo fetch --locked` with a new Cargo home. With a populated registry
+   cache and empty Git cache, also run `cargo fetch --locked --offline`,
+   `python3 scripts/check_dependency_policy.py --offline`, `just policy-test`,
+   `python3 scripts/release_notices.py` and `CARGO_NET_OFFLINE=true just check`.
+   Verify the real checkout contains the source configuration and all checksum
+   files. A cache on the development machine can otherwise conceal missing files.
+
 ## Published rmcp SDK
 
 On 2026-11-28 the workspace moved from the temporary Git revision to crates.io

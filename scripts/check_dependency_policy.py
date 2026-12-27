@@ -56,18 +56,27 @@ def allowed_source(source, policy):
 
 SENDER_ROOT = PROJECT_ROOT / "vendor/grammers-mtsender"
 SENDER_REVISION = "e61cf8585e1e9969ab81eda9fb4725a1500e2d86"
+SNAPSHOT_ROOT = PROJECT_ROOT / "vendor/grammers"
+GRAMMERS_SOURCE = f"git+https://codeberg.org/Lonami/grammers?rev={SENDER_REVISION}#{SENDER_REVISION}"
 
 
-def sender_digest(root):
+def distribution_digest(root):
     """Bind every relative path and file in the reviewed source distribution."""
+    if root.is_symlink() or not root.is_dir():
+        raise PolicyError("expected a real source directory")
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*")):
         if path.is_symlink():
-            raise PolicyError("sender distribution must not contain symlinks")
+            raise PolicyError("source distribution must not contain symlinks")
         if path.is_file():
             digest.update(path.relative_to(root).as_posix().encode() + b"\0")
             digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
+
+
+def sender_digest(root):
+    """Keep the sender patch refresh command compatible."""
+    return distribution_digest(root)
 
 
 def dependency_source(package, policy):
@@ -80,7 +89,7 @@ def dependency_source(package, policy):
             or Path(manifest).resolve() != SENDER_ROOT / "Cargo.toml"
             or sender_digest(SENDER_ROOT) != policy.get("grammers_mtsender_sha256")):
         return None
-    return f"git+https://codeberg.org/Lonami/grammers?rev={SENDER_REVISION}#{SENDER_REVISION}"
+    return GRAMMERS_SOURCE
 
 
 def reviewed_workspace_members(metadata, by_id):
@@ -181,11 +190,20 @@ def validate_metadata(metadata, policy, today=None):
 
     issues = []
     git_revisions = {}
+    snapshot_valid = None
     for package_id, package in by_id.items():
         if package_id in first_party:
             continue
         label = package["name"] + "@" + package["version"]
         source = dependency_source(package, policy)
+        # Cargo retains the original Git source ID after source replacement.
+        # Check both the resolved path and the exact reviewed snapshot once per graph.
+        if package.get("source") == GRAMMERS_SOURCE:
+            if snapshot_valid is None:
+                snapshot_valid = distribution_digest(SNAPSHOT_ROOT) == policy.get("grammers_snapshot_sha256")
+            manifest = SNAPSHOT_ROOT / f"{package['name']}-{package['version']}" / "Cargo.toml"
+            if not snapshot_valid or package.get("manifest_path") != str(manifest) or not manifest.is_file():
+                issues.append({"code": "source_not_allowed", "package": label})
         if not allowed_source(source, policy):
             issues.append({"code": "source_not_allowed", "package": label})
         elif source.startswith("git+"):
