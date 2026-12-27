@@ -1,0 +1,4 @@
+# Cargo verifies the exact upstream bytes, including line endings.
+vendor/grammers/** -text
+# Retain the three trailing spaces covered by the upstream package checksums.
+vendor/grammers/grammers-client-0.12.0/examples/README.md whitespace=-blank-at-eol

@@ -172,6 +172,26 @@ class DependencyPolicyTests(unittest.TestCase):
         self.policy["grammers_mtsender_sha256"] = "0" * 64
         self.assert_code("source_not_allowed")
 
+    def use_snapshot(self):
+        revision = "e61cf8585e1e9969ab81eda9fb4725a1500e2d86"
+        package = self.metadata["packages"][1]
+        package.update(
+            name="grammers-client", version="0.12.0",
+            source=f"git+https://codeberg.org/Lonami/grammers?rev={revision}#{revision}",
+            manifest_path=str(PROJECT_ROOT / "vendor/grammers/grammers-client-0.12.0/Cargo.toml"),
+        )
+        return package
+
+    def test_snapshot_requires_reviewed_distribution(self):
+        self.use_snapshot()
+        self.assertEqual(self.check(), [])
+        self.policy["grammers_snapshot_sha256"] = "0" * 64
+        self.assert_code("source_not_allowed")
+
+    def test_snapshot_cannot_silently_fall_back_to_a_git_cache(self):
+        self.use_snapshot()["manifest_path"] = str(PROJECT_ROOT / "other/grammers-client/Cargo.toml")
+        self.assert_code("source_not_allowed")
+
     def test_unknown_registry_is_rejected(self):
         self.metadata["packages"][1]["source"] = "registry+https://unreviewed.invalid/index"
         self.assert_code("source_not_allowed")

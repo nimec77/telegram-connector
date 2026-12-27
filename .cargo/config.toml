@@ -1,0 +1,7 @@
+[source."git+https://codeberg.org/Lonami/grammers?rev=e61cf8585e1e9969ab81eda9fb4725a1500e2d86"]
+git = "https://codeberg.org/Lonami/grammers"
+rev = "e61cf8585e1e9969ab81eda9fb4725a1500e2d86"
+replace-with = "grammers-snapshot"
+
+[source.grammers-snapshot]
+directory = "vendor/grammers"
