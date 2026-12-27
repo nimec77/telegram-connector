@@ -97,3 +97,6 @@ async fn sending_text_private_rpc_suppresses_raw_upstream_diagnostics_across_pol
     assert!(!text.contains("secret"));
     assert!(text.contains("safe send outcome"));
 }
+
+#[path = "personal_group_send_tests.rs"]
+mod personal;

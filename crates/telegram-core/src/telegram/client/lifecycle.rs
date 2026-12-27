@@ -96,6 +96,8 @@ impl TelegramClient {
             avatar_source: None,
             #[cfg(any(test, feature = "test-support"))]
             metadata_fixture: None,
+            #[cfg(any(test, feature = "test-support"))]
+            personal_send_fixture: None,
             stream_updates,
         })
     }

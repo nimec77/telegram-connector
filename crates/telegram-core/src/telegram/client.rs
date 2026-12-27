@@ -51,6 +51,7 @@ mod send_media;
 #[cfg(all(test, unix))]
 #[path = "client/tests/send_media_tests.rs"]
 mod send_media_tests;
+mod send_personal;
 mod send_receipt;
 mod send_targets;
 mod send_transport;
@@ -109,6 +110,8 @@ pub struct TelegramClient {
     avatar_source: Option<Arc<dyn client_fixture::AvatarSource>>,
     #[cfg(any(test, feature = "test-support"))]
     metadata_fixture: Option<metadata_fixture::MetadataFixture>,
+    #[cfg(any(test, feature = "test-support"))]
+    personal_send_fixture: Option<Arc<dyn client_fixture::PersonalSendFixture>>,
     session: Arc<SqliteSession>,
     session_path: PathBuf,
     timeouts: TimeoutConfig,

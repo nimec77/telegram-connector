@@ -429,3 +429,20 @@ async fn sending_targets_successful_absence_remains_invalid() {
         assert!(!failure.retryable());
     }
 }
+
+#[test]
+fn personal_group_send_rejects_forum_parent_in_nonforum_destination() {
+    let tl::enums::Message::Service(forum) = reply(812, Some(9), 91) else {
+        unreachable!()
+    };
+    let mut parent = super::send_transport_tests::message(
+        812,
+        1234,
+        crate::telegram::types::PeerNamespace::Channel,
+    );
+    let tl::enums::Message::Message(message) = &mut parent else {
+        unreachable!()
+    };
+    message.reply_to = forum.reply_to;
+    assert!(super::send_targets::personal_reply(vec![parent]).is_none());
+}

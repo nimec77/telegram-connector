@@ -1,0 +1,136 @@
+//! Offline Telegram observations for exercising the hosted first-poll boundary.
+use crate::telegram::client::TelegramClient;
+use crate::telegram::client::send_personal::{PersonalReads, send_personal_with};
+use crate::telegram::sending::{DispatchGate, SendDeadline};
+use crate::telegram::types::sending::{
+    PersonalGroupText, SendFailure, SendFailureKind, SentMessage,
+};
+use crate::test_helpers::{raw_tl_channel, raw_tl_message_grouped, raw_tl_user};
+use grammers_client::tl::{self, Serializable as _};
+use grammers_mtsender::{InvocationError, RpcError};
+use grammers_session::types::{PeerId, PeerRef};
+use std::sync::Arc;
+
+/// Pause before authorization and count the first poll of the synthetic mutation.
+#[async_trait::async_trait]
+pub trait PersonalSendFixture: Send + Sync {
+    /// Runs after all target checks and before the API takes its transition lock.
+    async fn before_gate(&self);
+    /// Runs at the first SDK poll under the lock. Only the synchronous prefix
+    /// executes before authorization releases the lock.
+    ///
+    /// # Errors
+    /// Simulate a rate limit, posting denial, invalid reply or lost acknowledgement.
+    async fn submit(&self) -> Result<(), SendFailure>;
+}
+
+struct Script<'a> {
+    request: &'a PersonalGroupText,
+    gate: &'a dyn DispatchGate,
+    fixture: &'a dyn PersonalSendFixture,
+}
+
+#[async_trait::async_trait]
+impl DispatchGate for Script<'_> {
+    async fn submit(&self, enqueue: &mut (dyn FnMut() + Send)) -> Result<(), SendFailure> {
+        self.fixture.before_gate().await;
+        self.gate.submit(enqueue).await
+    }
+}
+
+impl PersonalReads for Script<'_> {
+    async fn users(&self) -> Result<Vec<tl::enums::User>, SendFailure> {
+        let mut user = raw_tl_user(self.request.sender().get(), None, None, None);
+        user.is_self = true;
+        Ok(vec![user.into()])
+    }
+
+    async fn group(&self, _: PeerId) -> Result<Vec<tl::enums::Chat>, SendFailure> {
+        let mut group = raw_tl_channel(self.request.supergroup().get(), "Fixture", None);
+        group.broadcast = false;
+        group.megagroup = true;
+        group.date = 1_700_000_000;
+        group.access_hash = Some(123);
+        Ok(vec![group.into()])
+    }
+
+    async fn identities(&self, _: PeerRef) -> Result<Vec<tl::enums::SendAsPeer>, SendFailure> {
+        Ok(vec![
+            tl::types::SendAsPeer {
+                premium_required: false,
+                peer: tl::types::PeerUser {
+                    user_id: self.request.sender().get(),
+                }
+                .into(),
+            }
+            .into(),
+        ])
+    }
+
+    async fn parents(
+        &self,
+        _: PeerRef,
+        id: i32,
+    ) -> Result<Vec<tl::enums::Message>, InvocationError> {
+        let mut raw = raw_tl_message_grouped(id, 1_700_000_000, self.request.supergroup().get(), 1);
+        if let tl::enums::Message::Message(m) = &mut raw {
+            m.grouped_id = None;
+            m.post = false;
+        }
+        Ok(vec![raw])
+    }
+}
+
+async fn submit(fixture: &dyn PersonalSendFixture) -> Result<Vec<u8>, InvocationError> {
+    if let Err(error) = fixture.submit().await {
+        let (code, name) = match error.kind() {
+            SendFailureKind::RateLimited => (420, "SLOWMODE_WAIT"),
+            SendFailureKind::SendForbidden => (403, "CHAT_WRITE_FORBIDDEN"),
+            SendFailureKind::InvalidReplyTarget => (400, "REPLY_TO_INVALID"),
+            _ => return Ok(Vec::new()),
+        };
+        return Err(InvocationError::Rpc(RpcError {
+            code,
+            name: name.into(),
+            value: error.retry_after_seconds().and_then(|n| n.try_into().ok()),
+            caused_by: None,
+        }));
+    }
+    let ack: tl::enums::Updates = tl::types::UpdateShortSentMessage {
+        out: true,
+        id: 813,
+        date: 1_798_329_601,
+        pts: 1,
+        pts_count: 1,
+        media: None,
+        entities: None,
+        ttl_period: None,
+    }
+    .into();
+    Ok(ack.to_bytes())
+}
+
+impl TelegramClient {
+    /// Substitute Telegram reads and the mutation for a stalled hosted account.
+    pub fn set_personal_send_fixture(&mut self, fixture: Arc<dyn PersonalSendFixture>) {
+        self.personal_send_fixture = Some(fixture);
+    }
+
+    pub(in crate::telegram::client) async fn send_fixture_personal(
+        &self,
+        request: &PersonalGroupText,
+        deadline: SendDeadline,
+        gate: &dyn DispatchGate,
+        fixture: &dyn PersonalSendFixture,
+    ) -> Result<SentMessage, SendFailure> {
+        let script = Script {
+            request,
+            gate,
+            fixture,
+        };
+        send_personal_with(&script, request, deadline, &self.timeouts, &script, |_| {
+            submit(fixture)
+        })
+        .await
+    }
+}

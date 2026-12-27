@@ -39,6 +39,7 @@ pub async fn stalled_client() -> (TelegramClient, impl Send, tempfile::TempDir) 
         #[cfg(feature = "image-preview")]
         avatar_source: None,
         metadata_fixture: None,
+        personal_send_fixture: None,
         stream_updates: None,
     };
     (client, pool.runner, dir)
@@ -108,3 +109,7 @@ pub fn avatar_jpeg() -> Vec<u8> {
         .expect("synthetic profile JPEG");
     bytes
 }
+
+#[path = "personal_send_fixture.rs"]
+mod personal_send_fixture;
+pub use personal_send_fixture::PersonalSendFixture;
