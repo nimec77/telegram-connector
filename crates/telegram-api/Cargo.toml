@@ -1,6 +1,6 @@
 [package]
 name = "telegram-api"
-version = "0.37.0"
+version = "0.38.0"
 edition = "2024"
 publish = false
 
@@ -9,7 +9,7 @@ default = ["service"]
 test-support = ["identity"]
 schemas = ["dep:schemars"]
 identity = ["dep:jsonwebtoken", "dep:reqwest", "dep:secrecy", "dep:serde_json", "dep:thiserror", "dep:tokio", "dep:url"]
-service = ["identity", "dep:axum", "dep:base64", "dep:getrandom", "dep:hmac", "dep:sha2", "dep:subtle", "dep:libsql", "dep:telegram-core", "dep:grammers-client", "dep:futures", "dep:tempfile", "dep:async-trait"]
+service = ["identity", "dep:axum", "dep:base64", "dep:getrandom", "dep:hmac", "dep:sha2", "dep:subtle", "dep:libsql", "dep:telegram-core", "dep:grammers-client", "dep:futures", "dep:tempfile", "dep:async-trait", "dep:qrcodegen"]
 
 [[bin]]
 name = "telegram-api"
@@ -17,17 +17,18 @@ path = "src/main.rs"
 required-features = ["service"]
 
 [dependencies]
+qrcodegen = { version = "1.8.0", optional = true }
 async-trait = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 grammers-client = { workspace = true, optional = true }
 libsql = { version = "0.10.0", default-features = false, features = ["core"], optional = true }
-telegram-core = { path = "../telegram-core", version = "0.37.0", optional = true, features = ["image-preview", "recording-keepalive"] }
+telegram-core = { path = "../telegram-core", version = "0.38.0", optional = true, features = ["image-preview", "recording-keepalive"] }
 serde.workspace = true
 serde_json = { version = "1.0.157", optional = true }
 thiserror = { workspace = true, optional = true }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"], optional = true }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "form"], optional = true }
 base64 = { version = "0.23.1", optional = true }
 getrandom = { workspace = true, optional = true }
 hmac = { version = "0.13.0", optional = true }

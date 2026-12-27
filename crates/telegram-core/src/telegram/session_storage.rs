@@ -4,7 +4,6 @@ use grammers_session::storages::SqliteSession;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(unix)]
 fn entry_paths(path: &Path) -> Vec<PathBuf> {
     ["", "-wal", "-shm", "-journal"]
         .into_iter()
@@ -75,8 +74,14 @@ async fn clear_file_acl(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Creation {
+    OpenOrCreate,
+    Fresh,
+}
+
 #[cfg(unix)]
-async fn prepare(path: &Path) -> Result<PathBuf, Error> {
+async fn prepare(path: &Path, creation: Creation) -> Result<PathBuf, Error> {
     use std::os::unix::fs::{
         DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
     };
@@ -122,6 +127,7 @@ async fn prepare(path: &Path) -> Result<PathBuf, Error> {
     // so an untrusted alias cannot be retargeted between checks and SQLite open.
     for entry in entry_paths(&path) {
         match std::fs::symlink_metadata(&entry) {
+            Ok(_) if creation == Creation::Fresh => return Err(failure()),
             Ok(metadata)
                 if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != uid =>
             {
@@ -135,6 +141,7 @@ async fn prepare(path: &Path) -> Result<PathBuf, Error> {
         }
     }
     match std::fs::symlink_metadata(&path) {
+        Ok(_) if creation == Creation::Fresh => return Err(failure()),
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::OpenOptions::new()
@@ -165,13 +172,22 @@ async fn prepare(path: &Path) -> Result<PathBuf, Error> {
 }
 
 #[cfg(not(unix))]
-async fn prepare(path: &Path) -> Result<PathBuf, Error> {
+async fn prepare(path: &Path, creation: Creation) -> Result<PathBuf, Error> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
         std::fs::create_dir_all(parent)
             .map_err(|_| Error::Auth("Unable to create session directory".into()))?;
+    }
+    if creation == Creation::Fresh {
+        let failure = || Error::Auth("Unable to prepare private session storage".into());
+        for entry in entry_paths(path) {
+            if entry.try_exists().map_err(|_| failure())? {
+                return Err(failure());
+            }
+        }
+        std::fs::File::create_new(path).map_err(|_| failure())?;
     }
     Ok(path.to_path_buf())
 }
@@ -181,14 +197,22 @@ async fn prepare(path: &Path) -> Result<PathBuf, Error> {
 /// # Errors
 /// Returns a redacted storage error if the path cannot be secured.
 pub async fn prepare_private_database(path: &Path) -> Result<PathBuf, Error> {
-    prepare(path).await
+    prepare(path, Creation::OpenOrCreate).await
 }
 
 pub(crate) async fn open_private_session(path: &Path) -> Result<Arc<SqliteSession>, Error> {
-    let path = prepare(path).await?;
+    open(path, Creation::OpenOrCreate).await
+}
+
+pub(super) async fn open_login_session(path: &Path) -> Result<Arc<SqliteSession>, Error> {
+    open(path, Creation::Fresh).await
+}
+
+async fn open(path: &Path, creation: Creation) -> Result<Arc<SqliteSession>, Error> {
+    let path = prepare(path, creation).await?;
     let session = SqliteSession::open(&path)
         .await
         .map_err(|_| Error::Auth("Unable to open session storage".into()))?;
-    prepare(&path).await?;
+    prepare(&path, Creation::OpenOrCreate).await?;
     Ok(Arc::new(session))
 }

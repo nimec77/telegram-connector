@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 use telegram_core::telegram::session_storage::prepare_private_database;
 use tokio::sync::Mutex;
 
-const LINK_RETENTION_SECONDS: u64 = 86_400;
+pub(super) const LINK_RETENTION_SECONDS: u64 = 86_400;
 const SESSION_FILE: &str = "session.db";
+const DIRECT_MARKER: &str = "telegram-direct.v1";
+
 const SCHEMA: &str = "
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS generations (
@@ -128,7 +130,7 @@ pub enum LinkState {
 #[derive(Clone)]
 pub struct RetiredGeneration {
     generation: AccountGeneration,
-    retired_at: u64,
+    pub(super) retired_at: u64,
 }
 
 impl RetiredGeneration {
@@ -170,8 +172,56 @@ pub(super) struct RecordingSettings {
     pub(super) groups: BTreeMap<String, RecordingStart>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StoreMode {
+    Reader,
+    Writer,
+    Direct,
+}
+
+impl StoreMode {
+    // Run under the root lock, before creating accounts.db or touching old sessions.
+    // The marker also protects a partially initialized root or a missing database.
+    fn claim_root(self, root: &Path) -> Result<bool, StorageError> {
+        let marker = root.join(DIRECT_MARKER);
+        match fs::symlink_metadata(&marker) {
+            Ok(entry) => {
+                if self != Self::Direct
+                    || !entry.is_file()
+                    || entry.len() != 0
+                    || !root.join("accounts.db").is_file()
+                {
+                    return Err(StorageError::Unavailable);
+                }
+                return Ok(false);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(StorageError::Unavailable),
+        }
+        if self != Self::Direct {
+            return Ok(false);
+        }
+        let unavailable = |_| StorageError::Unavailable;
+        for entry in fs::read_dir(root).map_err(unavailable)? {
+            if entry.map_err(unavailable)?.file_name() != "service.lock" {
+                return Err(StorageError::Unavailable);
+            }
+        }
+        let file = tempfile::NamedTempFile::new_in(root).map_err(unavailable)?;
+        file.as_file().sync_all().map_err(unavailable)?;
+        file.persist_noclobber(marker)
+            .map_err(|_| StorageError::Unavailable)?;
+        #[cfg(unix)]
+        File::open(root)
+            .and_then(|directory| directory.sync_all())
+            .map_err(unavailable)?;
+        Ok(true)
+    }
+}
+
 /// Private service metadata database and its exclusive data-root lock.
 pub struct AccountStore {
+    mode: StoreMode,
     pub(super) db: Mutex<Connection>,
     root: PathBuf,
     _lock: File,
@@ -194,6 +244,19 @@ impl AccountStore {
     // A reader-only deployment can stay on schema 3. Never downgrade an
     // existing writer root when disabling the restricted client policy.
     pub(super) async fn open_config(root: &Path, writer: bool) -> Result<Self, StorageError> {
+        let mode = if writer {
+            StoreMode::Writer
+        } else {
+            StoreMode::Reader
+        };
+        Self::open_mode(root, mode).await
+    }
+
+    pub(super) async fn open_direct(root: &Path) -> Result<Self, StorageError> {
+        Self::open_mode(root, StoreMode::Direct).await
+    }
+
+    async fn open_mode(root: &Path, mode: StoreMode) -> Result<Self, StorageError> {
         let lock_path = prepare_private_database(&root.join("service.lock"))
             .await
             .map_err(|_| StorageError::Unavailable)?;
@@ -210,6 +273,7 @@ impl AccountStore {
             .parent()
             .ok_or(StorageError::Unavailable)?
             .to_owned();
+        let fresh_direct = mode.claim_root(&root)?;
         let path = prepare_private_database(&root.join("accounts.db"))
             .await
             .map_err(|_| StorageError::Unavailable)?;
@@ -231,8 +295,11 @@ impl AccountStore {
             .get::<i64>(0)
             .map_err(db_failure)?;
         drop(rows);
-        if version > 4 {
-            return Err(StorageError::Unavailable);
+        match (mode, fresh_direct, version) {
+            (StoreMode::Direct, true, 0) => {}
+            (StoreMode::Direct, false, 5) => super::telegram_auth::store::validate(&db).await?,
+            (StoreMode::Reader | StoreMode::Writer, false, 0..=4) => {}
+            _ => return Err(StorageError::Unavailable),
         }
         db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")
             .await
@@ -261,12 +328,16 @@ impl AccountStore {
             .await
             .map_err(db_failure)?;
         }
-        if writer && version < 4 {
+        if mode != StoreMode::Reader && version < 4 {
             db.execute_transactional_batch(GROUP_SEND_SCHEMA)
                 .await
                 .map_err(db_failure)?;
         }
+        if fresh_direct {
+            super::telegram_auth::store::initialize(&db).await?;
+        }
         let store = Self {
+            mode,
             db: Mutex::new(db),
             root,
             _lock: lock,
@@ -284,6 +355,24 @@ impl AccountStore {
         issuer: &str,
         subject: &str,
     ) -> Result<AccountGeneration, StorageError> {
+        self.reserve(Some((issuer, subject))).await
+    }
+
+    pub(super) async fn start_direct(&self) -> Result<AccountGeneration, StorageError> {
+        self.reserve(None).await
+    }
+
+    pub(super) fn is_direct(&self) -> bool {
+        self.mode == StoreMode::Direct
+    }
+
+    async fn reserve(
+        &self,
+        owner: Option<(&str, &str)>,
+    ) -> Result<AccountGeneration, StorageError> {
+        if self.is_direct() != owner.is_none() {
+            return Err(StorageError::Conflict);
+        }
         let mut entropy = [0; 16];
         getrandom::fill(&mut entropy).map_err(|_| StorageError::Unavailable)?;
         let id = entropy
@@ -291,6 +380,9 @@ impl AccountStore {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let generation = self.generation(id)?;
+        // A pending reservation has only a random internal key, never a Telegram identity.
+        let (issuer, subject) =
+            owner.unwrap_or((super::telegram_auth::store::PENDING_ISSUER, generation.id()));
         let db = self.db.lock().await;
         let inserted = db.execute(
             "INSERT OR IGNORE INTO generations(id, issuer, subject, state) VALUES (?1, ?2, ?3, 'starting')",
@@ -321,7 +413,7 @@ impl AccountStore {
         generation: &AccountGeneration,
         telegram_id: i64,
     ) -> Result<(), StorageError> {
-        if telegram_id <= 0 {
+        if self.is_direct() || telegram_id <= 0 {
             return Err(StorageError::Conflict);
         }
         let db = self.db.lock().await;
@@ -499,18 +591,28 @@ impl AccountStore {
     /// # Errors
     /// Returns a storage failure if cleanup metadata cannot be read.
     pub async fn pending_retirements(&self) -> Result<Vec<RetiredGeneration>, StorageError> {
-        self.retirements_after(None).await
+        self.retirements_after(None, None).await
     }
 
     pub(super) async fn retirements_after(
         &self,
         after: Option<&RetiredGeneration>,
+        due: Option<u64>,
     ) -> Result<Vec<RetiredGeneration>, StorageError> {
         let db = self.db.lock().await;
-        let mut rows = db.query(
-            "SELECT id, retired_at FROM generations WHERE state = 'pending' AND id > ?1 ORDER BY id LIMIT 64",
-            [after.map_or("", |item| item.generation.id.as_str())],
-        ).await.map_err(db_failure)?;
+        let cursor = after.map_or("", |item| item.generation.id.as_str());
+        let mut rows = if self.is_direct() && let Some(now) = due {
+            db.query(
+                "SELECT id, retired_at FROM generations
+                 WHERE state='pending' AND id>?1 AND next_logout<=?2 ORDER BY id LIMIT 64",
+                params![cursor, integer(now)?],
+            ).await
+        } else {
+            db.query(
+                "SELECT id, retired_at FROM generations WHERE state = 'pending' AND id > ?1 ORDER BY id LIMIT 64",
+                [cursor],
+            ).await
+        }.map_err(db_failure)?;
         let mut pending = Vec::new();
         while let Some(row) = rows.next().await.map_err(db_failure)? {
             pending.push(RetiredGeneration {
@@ -534,14 +636,19 @@ impl AccountStore {
         let id = retired.generation.id.as_str();
         let mut rows = db
             .query(
-                "SELECT 1 FROM generations WHERE id = ?1 AND state = 'pending'",
+                "SELECT issuer FROM generations WHERE id = ?1 AND state = 'pending'",
                 [id],
             )
             .await
             .map_err(db_failure)?;
-        if rows.next().await.map_err(db_failure)?.is_none() {
-            return Err(StorageError::Missing);
-        }
+        let row = rows
+            .next()
+            .await
+            .map_err(db_failure)?
+            .ok_or(StorageError::Missing)?;
+        let unowned = self.is_direct()
+            && row.get::<String>(0).map_err(db_failure)?
+                == super::telegram_auth::store::PENDING_ISSUER;
         drop(rows);
         // Preserve the disposition before erasure so a restart can finish the purge
         // without treating a successfully logged-out session as unconfirmed.
@@ -559,7 +666,7 @@ impl AccountStore {
         db.execute("DELETE FROM grants WHERE generation = ?1", [id])
             .await
             .map_err(db_failure)?;
-        if matches!(outcome, RetirementOutcome::LoggedOut) {
+        if unowned || matches!(outcome, RetirementOutcome::LoggedOut) {
             db.execute("DELETE FROM generations WHERE id = ?1", [id])
                 .await
                 .map_err(db_failure)?;
@@ -715,6 +822,10 @@ impl AccountStore {
         &self,
         generation: &AccountGeneration,
     ) -> Result<(), StorageError> {
+        // A direct QR may already have been accepted. Never downgrade the logout intent.
+        if self.is_direct() {
+            return Err(StorageError::Conflict);
+        }
         let updated = self.db.lock().await.execute(
             "UPDATE generations SET state = 'starting', retired_at = NULL WHERE id = ?1 AND state = 'verifying'",
             [generation.id.as_str()],
@@ -811,6 +922,15 @@ impl AccountStore {
             "DELETE FROM grants WHERE generation IN (SELECT id FROM generations WHERE state IN ('logged_out', 'manual'));
              DELETE FROM generations WHERE state IN ('starting', 'logged_out');",
         ).await.map_err(db_failure)?;
+        if self.is_direct() {
+            // Recovery finished erasing files above. There is no owner for this warning.
+            db.execute(
+                "DELETE FROM generations WHERE state='manual' AND issuer=?1",
+                [super::telegram_auth::store::PENDING_ISSUER],
+            )
+            .await
+            .map_err(db_failure)?;
+        }
         Ok(())
     }
 
@@ -1206,3 +1326,6 @@ mod group_grant_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod direct_tests;

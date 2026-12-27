@@ -273,12 +273,15 @@ pub(super) async fn start(
     State(state): axum::extract::State<Arc<ServiceState>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let login = state.browser.begin(&headers)?;
-    let mut authorization = state.verifier.authorization_endpoint().clone();
+    let login = state.browser()?.begin(&headers)?;
+    let mut authorization = state.verifier()?.authorization_endpoint().clone();
     authorization.query_pairs_mut().extend_pairs([
         ("response_type", "code"),
-        ("client_id", state.browser.config.client_id.as_str()),
-        ("redirect_uri", state.browser.config.callback_url.as_str()),
+        ("client_id", state.browser()?.config.client_id.as_str()),
+        (
+            "redirect_uri",
+            state.browser()?.config.callback_url.as_str(),
+        ),
         (
             "scope",
             if state.hosted.is_some() {
@@ -287,7 +290,7 @@ pub(super) async fn start(
                 "openid telegram.link"
             },
         ),
-        ("resource", state.verifier.audience(Audience::Api)),
+        ("resource", state.verifier()?.audience(Audience::Api)),
         ("state", login.state.as_str()),
         ("nonce", login.nonce.as_str()),
         ("code_challenge", login.challenge.as_str()),
@@ -314,23 +317,24 @@ pub(super) async fn callback(
     }
     let Query(query) = Query::<CallbackQuery>::try_from_uri(&uri)
         .map_err(|_| ApiError::new(ErrorCode::InvalidRequest))?;
+    let verifier = state.verifier()?;
     if query
         .iss
         .as_deref()
-        .is_some_and(|iss| iss != state.verifier.issuer())
+        .is_some_and(|iss| iss != verifier.issuer())
     {
         return Err(AuthError::Credential.into());
     }
-    let attempt = state.browser.complete_attempt(&headers, &query.state)?;
+    let attempt = state.browser()?.complete_attempt(&headers, &query.state)?;
     let code = query
         .code
         .filter(|code| !code.is_empty() && code.len() <= 4096)
         .ok_or(AuthError::Credential)?;
-    let registration = &state.browser.config;
+    let registration = &state.browser()?.config;
     let response = state
-        .verifier
+        .verifier()?
         .http_client()
-        .post(state.verifier.token_endpoint().clone())
+        .post(state.verifier()?.token_endpoint().clone())
         .basic_auth(
             form_escape(&registration.client_id),
             Some(form_escape(registration.client_secret.expose_secret())),
@@ -340,7 +344,7 @@ pub(super) async fn callback(
             ("code", &code),
             ("code_verifier", attempt.verifier.expose_secret()),
             ("redirect_uri", registration.callback_url.as_str()),
-            ("resource", state.verifier.audience(Audience::Api)),
+            ("resource", state.verifier()?.audience(Audience::Api)),
         ])
         .send()
         .await
@@ -353,11 +357,11 @@ pub(super) async fn callback(
         return Err(AuthError::Credential.into());
     }
     let (principal, expiry) = state
-        .verifier
+        .verifier()?
         .verify_id_token(&reply.id_token, &registration.client_id, &attempt.nonce)
         .await?;
     let identity = state
-        .verifier
+        .verifier()?
         .verify(&reply.access_token, &Audience::Api)
         .await?;
     if identity.kind() != CredentialKind::Direct
@@ -367,7 +371,7 @@ pub(super) async fn callback(
     {
         return Err(AuthError::Forbidden.into());
     }
-    let (session, lifetime) = state.browser.open_session(&headers, identity, expiry)?;
+    let (session, lifetime) = state.browser()?.open_session(&headers, identity, expiry)?;
     let mut response = StatusCode::SEE_OTHER.into_response();
     let outgoing = response.headers_mut();
     let destination = if state.hosted.is_some() {
@@ -388,9 +392,9 @@ pub(super) async fn logout(
     State(state): axum::extract::State<Arc<ServiceState>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let (id, _) = state.browser.owner_mutation(&headers)?;
+    let (id, _) = state.browser()?.owner_mutation(&headers)?;
     state
-        .browser
+        .browser()?
         .memory
         .lock()
         .map_err(|_| AuthError::Unavailable)?
@@ -403,13 +407,13 @@ pub(super) async fn logout(
     Ok(response)
 }
 
-fn random_value() -> Result<String, AuthError> {
+pub(super) fn random_value() -> Result<String, AuthError> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|_| AuthError::Unavailable)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn same_token(expected: &str, presented: &str) -> bool {
+pub(super) fn same_token(expected: &str, presented: &str) -> bool {
     bool::from(expected.as_bytes().ct_eq(presented.as_bytes()))
 }
 
@@ -417,14 +421,14 @@ fn form_escape(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
-fn set_cookie(name: &str, value: &str, max_age: u64) -> Result<HeaderValue, AuthError> {
+pub(super) fn set_cookie(name: &str, value: &str, max_age: u64) -> Result<HeaderValue, AuthError> {
     HeaderValue::from_str(&format!(
         "{name}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}"
     ))
     .map_err(|_| AuthError::Unavailable)
 }
 
-fn cookie(headers: &HeaderMap, name: &str) -> Result<String, AuthError> {
+pub(super) fn cookie(headers: &HeaderMap, name: &str) -> Result<String, AuthError> {
     let mut found = None;
     for header in headers.get_all(header::COOKIE) {
         for part in header

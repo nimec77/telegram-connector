@@ -5,7 +5,7 @@ opt-in text and media sending over MTProto. Run `telegram-mcp` locally over
 stdio, or deploy the hosted HTTPS API and HTTP MCP gateway. The hosted API
 also streams live channel posts over SSE.
 
-Current package version: [0.37.0](CHANGELOG.md#0370---2026-12-27).
+Current package version: [0.38.0](CHANGELOG.md#0380---2026-12-27).
 
 [Download a binary](https://github.com/nimec77/telegram-connector/releases) ·
 [Choose your platform](#installation) · [Build from source](#build-from-source)
@@ -108,7 +108,7 @@ Use the absolute path to the extracted binary in your MCP client.
 Build the local stdio connector from a tagged checkout.
 
 ```bash
-git clone --branch v0.37.0 --single-branch https://github.com/nimec77/telegram-connector.git
+git clone --branch v0.38.0 --single-branch https://github.com/nimec77/telegram-connector.git
 cd telegram-connector
 cargo build --locked --release -p telegram-connector  # target/release/telegram-mcp
 ```
@@ -395,7 +395,13 @@ and safe recovery after uncertain delivery.
 
 ## Hosted services
 
-Run `telegram-api` and `telegram-mcp-http` as separate services. The API
+The default hosted mode uses OIDC. A separate API instance can offer
+[direct Telegram sign-in](docs/hosted-services.md#direct-telegram-authentication)
+for a website and its restricted personal writer. It needs a fresh private root
+and no external issuer. Sending stays off by default. Try the
+[offline consumer fixture](docs/fixtures/telegram-auth/README.md) without credentials.
+
+For OIDC, run `telegram-api` and `telegram-mcp-http` as separate services. The API
 owns the hosted sessions, account grants and live channel feed. The gateway
 exchanges caller credentials for scoped API access. The operator guide
 covers issuer registration, private storage, TLS termination, upload quotas

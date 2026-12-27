@@ -76,8 +76,10 @@ impl Fixture {
         .expect("browser fixture");
         Self {
             state: Arc::new(ServiceState {
-                verifier,
-                browser,
+                auth: crate::service::Authentication::Oidc {
+                    verifier,
+                    browser: Box::new(browser),
+                },
                 bearer_challenge: HeaderValue::from_static("Bearer"),
                 admission: Semaphore::new(8),
                 hosted: Some(hosted),
@@ -276,7 +278,7 @@ async fn per_client_and_aggregate_quotas_include_streams_in_progress_and_release
     let hosted = fixture.state.hosted.as_ref().unwrap();
     let generation = hosted
         .store
-        .active(fixture.state.verifier.issuer(), "owner")
+        .active(fixture.state.verifier().ok().unwrap().issuer(), "owner")
         .await
         .unwrap()
         .unwrap();
@@ -315,7 +317,7 @@ async fn revocation_before_publication_discards_the_completed_file() {
     let hosted = fixture.state.hosted.as_ref().unwrap();
     let generation = hosted
         .store
-        .active(fixture.state.verifier.issuer(), "owner")
+        .active(fixture.state.verifier().ok().unwrap().issuer(), "owner")
         .await
         .unwrap()
         .unwrap();

@@ -9,6 +9,14 @@ use axum::response::{IntoResponse, Response};
 pub(super) struct ApiError(pub(super) ErrorCode, Option<u64>);
 
 impl ApiError {
+    pub(super) fn retry_after(&self) -> Option<u64> {
+        self.1
+    }
+
+    pub(super) fn rate_limited(seconds: u64) -> Self {
+        Self(ErrorCode::RateLimited, Some(seconds.max(1)))
+    }
+
     pub(super) fn new(code: ErrorCode) -> Self {
         Self(code, None)
     }

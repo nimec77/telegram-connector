@@ -3,7 +3,25 @@ info:
   title: Telegram hosted API
   version: v1
   description: |
-    Authenticate against the registered HTTPS API resource. Hosted channel reads, previews and event
+    Each instance selects exactly one auth_mode. OIDC is the default and exposes all operations
+    except /auth/telegram/start and /v1/telegram/*. Telegram mode serves those paths plus GET
+    /readyz, GET /account and its /account.js and /account.css assets, GET and DELETE /v1/session,
+    GET /v1/account, DELETE /v1/account/link,
+    GET /v1/account/groups, GET and PUT /v1/account/group-send-grants/{client}, and the three
+    /v1/group-sends operations. No fallback, discovery, generic sends, uploads, reads, recording or
+    MCP delegation are available in Telegram mode. Shared paths accept only their selected mode's
+    credentials. BrowserSession and AccessToken belong to OIDC. Telegram-prefixed schemes belong
+    to Telegram mode. A backend secret alone cannot select an account, grant rights or send.
+    Telegram mode requires HTTPS, no-store responses and no referrers. Keep query strings, bodies,
+    account IDs, drafts and credentials out of logs. Only /auth/telegram/start accepts a query.
+    Direct browser reads require the configured Origin or Sec-Fetch-Site same-origin. For every
+    mutation send the exact Origin and the current X-CSRF-Token. Keep the attempt, device and
+    owner cookies in the original browser. These rules do not apply to the backend's Basic requests.
+    Limit bodies to 16 KiB. Use 400 for malformed input, 401 for invalid or expired credentials,
+    403 for refusal, 404 for unavailable or foreign objects, 409 for stale state, 413 for excessive
+    bodies, 429 with Retry-After for throttling, and 503 or 504 for bounded upstream failures.
+
+    In OIDC mode, authenticate against the registered HTTPS API resource. Hosted channel reads, previews and event
     subscriptions require telegram.read, deployment eligibility and an active account/client grant.
     An owner cookie used to read Telegram content requires the registered browser client grant and
     same-origin browser context. Owner administration requires telegram.link. Uploads and general sends
@@ -112,13 +130,381 @@ paths:
           $ref: "#/components/responses/Throttled"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /v1/telegram/transactions:
+    post:
+      operationId: createTelegramTransaction
+      summary: Request a browser handoff for the authenticated backend
+      description: |
+        Telegram mode only. Keep this endpoint private to confidential clients. Generate fresh state
+        and a verifier per initiating browser session, and retain both at the backend. Send only the
+        S256 challenge. A signed-out browser may request sign_in. For connect the backend supplies
+        its verified current user's ID solely as a mismatch check. Requesting writer rights requires
+        an enabled operator policy with at least one permitted group. This call grants no rights.
+      security:
+        - TelegramBackend: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TelegramTransaction'}
+      responses:
+        '201':
+          description: Open the single-use URL in the initiating browser within five minutes.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [authorization_url, expires_in]
+                properties:
+                  authorization_url: {type: string, format: uri}
+                  expires_in: {type: integer, const: 300}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        default: {$ref: '#/components/responses/Error'}
+  /auth/telegram/start:
+    get:
+      operationId: bindTelegramTransaction
+      summary: Consume a browser reference and redirect to the clean account URL
+      description: |
+        Telegram mode only. Bind the request to this browser without starting a Telegram login.
+        Never copy this URL into access logs, referrers, analytics, or application storage.
+      security: []
+      parameters:
+        - name: request
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/TelegramSecret'}
+      responses:
+        '303':
+          description: Browser bound to the original transaction and expiry.
+          headers:
+            Location:
+              schema: {type: string, const: /account}
+            Set-Cookie: {$ref: '#/components/headers/TelegramCookie'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '404': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/telegram/login:
+    get:
+      operationId: currentTelegramLogin
+      summary: Inspect the current browser's login or poll its QR challenge
+      description: |
+        Telegram mode only. Send Sec-Fetch-Site same-origin or the configured Origin.
+        A refresh never requests another phone code. A completed personal login rotates the
+        attempt cookie into a 15-minute owner session. A mismatch returns a neutral error.
+      security:
+        - TelegramAttempt: []
+        - TelegramOwner: []
+      parameters:
+        - name: Sec-Fetch-Site
+          in: header
+          schema: {type: string, const: same-origin}
+        - name: Origin
+          in: header
+          schema: {type: string, format: uri}
+      responses:
+        '200': {$ref: '#/components/responses/TelegramLogin'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '504': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: startTelegramLogin
+      summary: Begin a Telegram client login in the connector's standalone browser page
+      description: |
+        Telegram mode only. The absolute five-minute deadline also covers verification and QR
+        renewal. Never collect a phone, code, QR or password in an app backend, bot or Mini App.
+        Keep the device cookie returned by the page. Within each five-minute window allow up
+        to 12 starts per trusted source and four per browser. Admission also limits the client
+        and verified owner. Replace X-Real-IP at the trusted edge.
+      security:
+        - TelegramAttempt: []
+          TelegramDevice: []
+      parameters:
+        - {$ref: '#/components/parameters/TelegramOrigin'}
+        - {$ref: '#/components/parameters/TelegramCsrf'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [method]
+                  properties:
+                    method: {type: string, const: qr}
+                - type: object
+                  additionalProperties: false
+                  required: [method, phone]
+                  properties:
+                    method: {type: string, const: phone}
+                    phone: {type: string, pattern: '^[+][0-9]{3,16}$', writeOnly: true}
+      responses:
+        '200': {$ref: '#/components/responses/TelegramLogin'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '504': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: cancelTelegramLogin
+      summary: Cancel this browser's attempt and retire any unretained session
+      security:
+        - TelegramAttempt: []
+        - TelegramOwner: []
+      parameters:
+        - {$ref: '#/components/parameters/TelegramOrigin'}
+        - {$ref: '#/components/parameters/TelegramCsrf'}
+      responses:
+        '204':
+          description: Attempt cancelled. Changing a verified account rotates the attempt cookie and keeps the original application request until its five-minute deadline. Existing retained connections are independent.
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/telegram/login/code:
+    post:
+      operationId: verifyTelegramLoginCode
+      summary: Answer a pending phone challenge from the standalone connector page
+      security:
+        - TelegramAttempt: []
+      parameters:
+        - {$ref: '#/components/parameters/TelegramOrigin'}
+        - {$ref: '#/components/parameters/TelegramCsrf'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: {type: string, minLength: 1, maxLength: 64, writeOnly: true, description: Up to 64 bytes without control characters.}
+      responses:
+        '200': {$ref: '#/components/responses/TelegramLogin'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '504': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/telegram/login/password:
+    post:
+      operationId: verifyTelegramLoginPassword
+      summary: Answer Telegram two-step verification only when required for this attempt
+      security:
+        - TelegramAttempt: []
+      parameters:
+        - {$ref: '#/components/parameters/TelegramOrigin'}
+        - {$ref: '#/components/parameters/TelegramCsrf'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [password]
+              properties:
+                password: {type: string, format: password, minLength: 1, maxLength: 1024, writeOnly: true, description: Up to 1024 UTF-8 bytes.}
+      responses:
+        '200': {$ref: '#/components/responses/TelegramLogin'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '504': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/telegram/retain:
+    post:
+      operationId: retainTelegramSession
+      summary: Consent separately to keeping a broad Telegram client session
+      description: |
+        Identity alone does not require retention. Start with replace false. If an invalid prior
+        generation conflicts, obtain explicit confirmation before replacing it. Replacement
+        retires the old generation and conveys none of its grants. This operation alone cannot send.
+      security:
+        - TelegramOwner: []
+      parameters:
+        - {$ref: '#/components/parameters/TelegramOrigin'}
+        - {$ref: '#/components/parameters/TelegramCsrf'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [replace]
+              properties:
+                replace: {type: boolean}
+      responses:
+        '200': {$ref: '#/components/responses/TelegramLogin'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '504': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/telegram/decision:
+    post:
+      operationId: decideTelegramTransaction
+      summary: Approve or deny the named backend and exact requested rights
+      description: |
+        Requires a verified owner and the browser's original transaction. Supply grant only to
+        approve a writer request, after retaining the session. Echo generation and revision and
+        choose permitted groups currently joined. For identity approval or denial omit grant.
+        Navigate only to the returned callback. The backend must validate the original browser
+        session and consume state once, even on denial. Connect must never switch website users.
+      security:
+        - TelegramOwner: []
+      parameters:
+        - {$ref: '#/components/parameters/TelegramOrigin'}
+        - {$ref: '#/components/parameters/TelegramCsrf'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [approve]
+              properties:
+                approve: {type: boolean}
+                grant:
+                  $ref: '#/components/schemas/ReplaceGroupSendGrant'
+                  properties:
+                    group_refs: {minItems: 1}
+              dependentSchemas:
+                grant:
+                  properties:
+                    approve: {const: true}
+      responses:
+        '200':
+          description: Registered HTTPS callback with code and state or error=access_denied and state.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [redirect_uri]
+                properties:
+                  redirect_uri: {type: string, format: uri}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '504': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/telegram/token:
+    post:
+      operationId: exchangeTelegramProof
+      summary: Redeem one approved code or rotate a writer credential
+      description: |
+        Private backend only. A code expires after 60 seconds and is bound to the client, exact
+        callback, S256 verifier, verified account and decision. A writer code also requires the
+        same active generation and grant revision. Rotation immediately invalidates the previous
+        access and refresh credentials. Serialize refresh calls. Reusing a consumed refresh token
+        revokes the entire family and consent. Each family permits at most 20,000 rotations.
+        Never forward tokens to a browser, bot or Mini App.
+      security:
+        - TelegramBackend: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [grant_type, code, redirect_uri, code_verifier]
+                  properties:
+                    grant_type: {type: string, const: authorization_code}
+                    code: {$ref: '#/components/schemas/TelegramSecret'}
+                    redirect_uri: {type: string, format: uri}
+                    code_verifier: {type: string, pattern: '^[A-Za-z0-9._~-]{43,128}$', writeOnly: true}
+                - type: object
+                  additionalProperties: false
+                  required: [grant_type, refresh_token]
+                  properties:
+                    grant_type: {type: string, const: refresh_token}
+                    refresh_token: {$ref: '#/components/schemas/TelegramSecret'}
+      responses:
+        '200':
+          description: |
+            Identity grants no sending rights. A writer response grants only personal text in
+            the listed groups. Match the verified account independently before each action.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - {$ref: '#/components/schemas/TelegramIdentity'}
+                  - {$ref: '#/components/schemas/TelegramWriterTokens'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/telegram/revoke:
+    post:
+      operationId: revokeTelegramConnection
+      summary: Disconnect this authenticated client's writer connection
+      description: |
+        Private backend only. Supply one access or refresh credential. Repeated or unrelated
+        revocations reveal no ownership information. This leaves other clients and the retained
+        Telegram session intact. Already submitted messages cannot be withdrawn.
+      security:
+        - TelegramBackend: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: {$ref: '#/components/schemas/TelegramSecret'}
+      responses:
+        '204':
+          description: No further action required.
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        default: {$ref: '#/components/responses/Error'}
   /v1/session:
     get:
       operationId: currentSession
+      description: Telegram mode accepts only a verified owner cookie here. A writer bearer cannot start or inspect a session.
       summary: Inspect the authenticated client and its granted scopes
       security:
         - AccessToken: []
         - BrowserSession: []
+        - TelegramOwner: []
       responses:
         "200":
           description: Session data, including the CSRF token for a browser owner
@@ -136,9 +522,11 @@ paths:
           $ref: "#/components/responses/Unavailable"
     delete:
       operationId: closeBrowserSession
+      description: Close this browser only. Closing a session does not disconnect a client or unlink the retained account.
       summary: Close the first-party browser session using telegram.link and valid CSRF
       security:
         - BrowserSession: []
+        - TelegramOwner: []
       parameters:
         - name: Origin
           in: header
@@ -253,9 +641,13 @@ paths:
     get:
       operationId: listOwnerGroups
       summary: Page through the linked owner's joined Telegram groups
-      description: Requires a same-origin owner session with telegram.link. Listing groups does not start recording.
+      description: |
+        Requires a same-origin owner session. In OIDC mode use telegram.link and optional pagination.
+        In Telegram mode omit the query. A retained owner with a bound writer request sees only the
+        joined supergroups allowed for that client. Listing groups never starts recording.
       security:
         - BrowserSession: []
+        - TelegramOwner: []
       parameters:
         - name: limit
           in: query
@@ -265,24 +657,39 @@ paths:
           schema: {type: integer, minimum: 0, default: 0}
       responses:
         '200':
-          description: Basic groups and supergroups with their names and operator eligibility.
+          description: OIDC owner directory or Telegram mode's limited consent picker.
           content:
             application/json:
               schema:
-                type: object
-                required: [generation, groups, total]
-                properties:
-                  generation: {type: string}
-                  total: {type: integer, minimum: 0}
-                  groups:
-                    type: array
-                    items:
-                      type: object
-                      required: [group_ref, name, eligible]
-                      properties:
-                        group_ref: {$ref: '#/components/schemas/GroupRef'}
-                        name: {type: string}
-                        eligible: {type: boolean}
+                oneOf:
+                  - type: object
+                    required: [generation, groups, total]
+                    properties:
+                      generation: {type: string}
+                      total: {type: integer, minimum: 0}
+                      groups:
+                        type: array
+                        items:
+                          type: object
+                          required: [group_ref, name, eligible]
+                          properties:
+                            group_ref: {$ref: '#/components/schemas/GroupRef'}
+                            name: {type: string}
+                            eligible: {type: boolean}
+                  - type: object
+                    additionalProperties: false
+                    required: [groups]
+                    properties:
+                      groups:
+                        type: array
+                        maxItems: 20
+                        items:
+                          type: object
+                          additionalProperties: false
+                          required: [group_ref, name]
+                          properties:
+                            group_ref: {$ref: '#/components/schemas/GroupSendRef'}
+                            name: {type: string}
         default:
           $ref: '#/components/responses/Error'
   "/v1/account/groups/{group_ref}/messages":
@@ -561,11 +968,17 @@ paths:
   "/account":
     get:
       operationId: accountPage
+      description: |
+        In Telegram mode this page initializes a browser attempt when needed. A standalone visit
+        can manage the owner's account, but only a bound client request may obtain a new grant.
+        Serve the login page with a restrictive Content-Security-Policy and Referrer-Policy no-referrer.
       summary: Open the first-party Telegram account page
       security: []
       responses:
         '200':
           description: HTML page for sign-in, linking and grant management
+          headers:
+            Set-Cookie: {$ref: '#/components/headers/TelegramCookie'}
           content:
             text/html:
               schema:
@@ -578,6 +991,7 @@ paths:
       summary: Inspect the owner's link and remote revocation state
       security:
       - BrowserSession: []
+      - TelegramOwner: []
       responses:
         '200':
           description: Only the current owner's state
@@ -640,9 +1054,13 @@ paths:
           "$ref": "#/components/responses/Error"
     delete:
       operationId: unlinkAccount
+      description: |
+        Invalidate all grants and credentials for this generation before remote logout. Check
+        account status for retirement or manual revocation. Delivery receipts remain separate.
       summary: Revoke the current local generation and schedule remote logout
       security:
       - BrowserSession: []
+      - TelegramOwner: []
       parameters:
       - name: Origin
         in: header
@@ -864,6 +1282,7 @@ paths:
         no selection has ever been saved for this link and client.
       security:
         - BrowserSession: []
+        - TelegramOwner: []
       responses:
         '200':
           $ref: '#/components/responses/GroupSendConsent'
@@ -889,8 +1308,11 @@ paths:
         current membership. Removing entries remains possible when sending is disabled or a
         destination is excluded. An empty selection revokes all destinations for this app.
         Revocation cannot retract a message already submitted.
+        In Telegram mode this PUT may only remove permissions. Changes invalidate the writer
+        family. Use POST /v1/telegram/decision for additions under a bound request.
       security:
         - BrowserSession: []
+        - TelegramOwner: []
       parameters:
         - name: Origin
           in: header
@@ -938,6 +1360,7 @@ paths:
         does not prove current membership or posting rights. The server checks them at send time.
       security:
         - AccessToken: []
+        - TelegramWriter: []
       responses:
         '200':
           description: Linked account and effective destinations for this client
@@ -1925,6 +2348,7 @@ paths:
         a POST. After a lost response, look up the same operation ID.
       security:
         - AccessToken: []
+        - TelegramWriter: []
       requestBody:
         required: true
         content:
@@ -1975,6 +2399,7 @@ paths:
         that a previous submission failed. Never issue a new send to resolve uncertainty.
       security:
         - AccessToken: []
+        - TelegramWriter: []
       parameters:
         - name: operation_id
           in: path
@@ -2161,6 +2586,9 @@ paths:
           "$ref": "#/components/responses/Error"
 components:
   headers:
+    TelegramCookie:
+      description: Host-only Secure HttpOnly SameSite=Lax, Path=/. A separate __Host-direct_device cookie bounds starts.
+      schema: {type: string}
     BrowserReadVersion:
       description: Browser session responses identify the account generation and grant revision with an opaque version. Compare versions for equality before combining pages.
       schema:
@@ -2174,7 +2602,51 @@ components:
       type: apiKey
       in: cookie
       name: __Host-tg_session
+    TelegramBackend:
+      type: http
+      scheme: basic
+      description: One registered client ID and dedicated secret over TLS. Reject duplicate credentials, Origin and browser cookies.
+    TelegramAttempt:
+      type: apiKey
+      in: cookie
+      name: __Host-direct_attempt
+      description: Five-minute anonymous attempt. Conveys no owner rights.
+    TelegramDevice:
+      type: apiKey
+      in: cookie
+      name: __Host-direct_device
+      description: Browser rate limit cookie. Conveys no identity or permission.
+    TelegramOwner:
+      type: apiKey
+      in: cookie
+      name: __Host-direct_owner
+      description: Verified first-party browser owner, valid for at most 15 minutes in Telegram mode.
+    TelegramWriter:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: Telegram mode only. Accepted solely on the three group-send routes with active owner consent.
+  parameters:
+    TelegramOrigin:
+      name: Origin
+      in: header
+      required: true
+      schema: {type: string, format: uri}
+      description: Exact configured public HTTPS origin.
+    TelegramCsrf:
+      name: X-CSRF-Token
+      in: header
+      required: true
+      schema: {$ref: '#/components/schemas/TelegramSecret'}
+      description: Use the latest token for this browser session, including after cookie rotation.
   responses:
+    TelegramLogin:
+      description: Current browser-bound step. Reuse the current challenge until it expires or changes.
+      headers:
+        Set-Cookie: {$ref: '#/components/headers/TelegramCookie'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/TelegramLoginView'}
     GroupSendConsent:
       description: Stored selection for this active link and restricted app
       content:
@@ -2291,6 +2763,100 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
   schemas:
+    TelegramSecret:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{43}$'
+      description: Opaque unpadded base64url value with 32 bytes of entropy. Never log it.
+    TelegramUserId:
+      type: string
+      pattern: '^[1-9][0-9]{0,18}$'
+      description: Canonical positive decimal Telegram user ID verified by the personal client.
+    TelegramRequestedScope:
+      type: string
+      enum: [identity, 'identity telegram.group_send']
+    TelegramTransaction:
+      type: object
+      additionalProperties: false
+      required: [purpose, scope, redirect_uri, state, code_challenge, code_challenge_method]
+      properties:
+        purpose: {type: string, enum: [sign_in, connect]}
+        scope: {$ref: '#/components/schemas/TelegramRequestedScope'}
+        expected_telegram_user_id:
+          $ref: '#/components/schemas/TelegramUserId'
+          description: Required only for connect. The backend derives this from its existing verified session.
+        redirect_uri:
+          type: string
+          format: uri
+          description: Exact registered HTTPS callback, without a wildcard, query or fragment.
+        state:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43,128}$'
+          description: Fresh unpredictable value bound to the initiating browser session.
+        code_challenge:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Unpadded base64url SHA-256 digest of the verifier kept by the backend.
+        code_challenge_method: {type: string, const: S256}
+      oneOf:
+        - properties:
+            purpose: {const: connect}
+          required: [expected_telegram_user_id]
+        - properties:
+            purpose: {const: sign_in}
+          not:
+            required: [expected_telegram_user_id]
+    TelegramLoginView:
+      type: object
+      additionalProperties: false
+      required: [step, csrf_token]
+      properties:
+        step: {type: string, enum: [ready, qr, code, password, verified]}
+        csrf_token: {$ref: '#/components/schemas/TelegramSecret'}
+        app: {type: string, description: Registered display name of the requesting backend.}
+        client_id: {type: string}
+        scope: {$ref: '#/components/schemas/TelegramRequestedScope'}
+        qr:
+          type: array
+          description: Sensitive QR bitmap. Render rows locally and discard the old image on change or expiry.
+          items: {type: string, pattern: '^[01]+$'}
+        expires_at: {type: integer, minimum: 1, description: QR expiry in Unix seconds.}
+        telegram_user_id: {$ref: '#/components/schemas/TelegramUserId'}
+        retained: {type: boolean}
+        generation: {type: string, minLength: 1}
+    TelegramIdentity:
+      type: object
+      additionalProperties: false
+      required: [telegram_user_id, scope, group_refs, sending_enabled]
+      properties:
+        telegram_user_id: {$ref: '#/components/schemas/TelegramUserId'}
+        scope: {type: string, const: identity}
+        group_refs: {type: array, maxItems: 0, items: {$ref: '#/components/schemas/GroupSendRef'}}
+        sending_enabled: {type: boolean, const: false}
+      examples:
+        - {telegram_user_id: '101', scope: identity, group_refs: [], sending_enabled: false}
+    TelegramWriterTokens:
+      type: object
+      additionalProperties: false
+      required: [telegram_user_id, scope, group_refs, sending_enabled, access_token, token_type, expires_in, refresh_token, generation, revision]
+      properties:
+        telegram_user_id: {$ref: '#/components/schemas/TelegramUserId'}
+        scope: {type: string, const: telegram.group_send}
+        group_refs:
+          $ref: '#/components/schemas/GroupSendRefs'
+          minItems: 1
+        sending_enabled: {type: boolean, const: true}
+        access_token: {$ref: '#/components/schemas/TelegramSecret'}
+        token_type: {type: string, const: Bearer}
+        expires_in:
+          type: integer
+          minimum: 1
+          maximum: 300
+          description: Five minutes or the remaining family lifetime, whichever is shorter.
+        refresh_token:
+          $ref: '#/components/schemas/TelegramSecret'
+          description: Single use. Rotation never extends the family's absolute 30-day deadline.
+        generation: {type: string, minLength: 1}
+        revision: {type: integer, minimum: 1}
     Scope:
       type: string
       enum: [telegram.read, telegram.send, telegram.link, telegram.group_send]
@@ -2865,8 +3431,9 @@ components:
           type: array
           description: |
             Only the browser owner sees configured apps here. The list is omitted when none are
-            configured. Each group_refs list is an operator ceiling, independent of consent or
-            membership. A paused app has an empty list and may still have permissions to revoke.
+            configured. In OIDC mode each group_refs list is an operator ceiling independent of
+            consent or membership. In Telegram mode this list is always empty. Read the specific
+            client grant to inspect consent and use the group picker during a writer request.
           items:
             type: object
             additionalProperties: false

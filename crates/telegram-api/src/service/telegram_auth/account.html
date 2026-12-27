@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Telegram account · Telegram MCP Connector</title>
+  <link rel="stylesheet" href="/account.css">
+  <script defer src="/account.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <svg viewBox="0 0 40 40" width="40" height="40" fill="none" aria-hidden="true">
+        <circle cx="20" cy="20" r="20" fill="#0878ba"/>
+        <path d="M8 19 31 9l-4 21-8-6-4 3-1-6Z" fill="white"/>
+        <path d="m14 21 13-9-10 11-2 4Z" fill="#8dcaf1"/>
+      </svg>
+      Telegram MCP Connector
+    </header>
+    <article>
+      <div id="request" hidden>
+        <span>Request from</span>
+        <strong id="app" dir="auto"></strong>
+        <p id="rights"></p>
+      </div>
+      <div class="content" id="content">
+        <h1 id="title" tabindex="-1">Telegram account</h1>
+        <p id="status" role="status">Checking your sign-in…</p>
+        <noscript>Enable JavaScript to use this sign-in page.</noscript>
+        <section id="ready" hidden>
+          <p>Signing in creates a Telegram session on this connector. Like a desktop client, it can read chats and send messages as you. Continue only if you trust this service.</p>
+          <button id="start-qr" class="primary">Sign in with a QR code</button>
+          <div class="separator">or use this phone</div>
+          <form id="phone-form" autocomplete="off">
+            <label for="phone">Phone number with country code</label>
+            <input id="phone" type="tel" inputmode="tel" maxlength="16" placeholder="+1 000 000 0000" autocomplete="off" required>
+            <button>Request a login code</button>
+          </form>
+        </section>
+        <section id="scan" hidden>
+          <canvas id="qr" width="0" height="0" role="img" aria-label="Sign-in QR code for this browser"></canvas>
+          <ol>
+            <li>Open Telegram on a signed-in phone.</li>
+            <li>Go to <strong>Settings → Devices → Link Desktop Device</strong>.</li>
+            <li>Scan this code to sign in here. Keep it private.</li>
+          </ol>
+        </section>
+        <form id="code-form" autocomplete="off" hidden>
+          <label for="code">Telegram login code</label>
+          <input id="code" type="text" inputmode="numeric" maxlength="12" autocomplete="one-time-code" spellcheck="false" required>
+          <button class="primary">Verify code</button>
+        </form>
+        <form id="password-form" autocomplete="off" hidden>
+          <label for="password">Telegram two-step verification password</label>
+          <input id="password" type="password" autocomplete="off" required>
+          <button class="primary">Verify password</button>
+        </form>
+        <p id="safety" class="note" hidden>Enter your code or password only on this connector page. Never send it in a chat, bot or Mini App.</p>
+        <section id="verified" hidden>
+          <p class="identity">Telegram user ID <strong id="identity"></strong></p>
+          <div id="retention" hidden>
+            <h2>Keep this connection?</h2>
+            <p>The connector will keep a Telegram session with broad access to your account, including chats and sending. Signing out of this browser leaves it active. You can unlink it later.</p>
+            <button id="retain">Keep this connection</button>
+            <p id="replacement" hidden>The old session must be retired first. Replacing it removes all existing app permissions. You will need to grant them again.</p>
+            <button class="danger" id="replace" hidden>Replace old session and remove permissions</button>
+          </div>
+          <div id="consent" hidden>
+            <div id="picker" hidden>
+              <h2>Choose groups</h2>
+              <p>Allow this app to send text as you to the groups you select. This replaces any earlier list. Groups you leave unchecked lose access.</p>
+              <div id="groups" role="group" aria-label="Eligible groups"></div>
+              <p id="selection" role="status"></p>
+            </div>
+            <p id="consent-note"></p>
+            <button id="approve" class="primary" disabled>Approve</button>
+            <button id="deny">Deny request</button>
+          </div>
+          <section id="manage" hidden>
+            <h2>App access</h2>
+            <p>Disconnect an app to remove its sending permission and credentials. Your Telegram session stays active.</p>
+            <div id="clients"></div>
+            <details>
+              <summary>Unlink Telegram</summary>
+              <p>This removes every app permission and requests logout from Telegram. Check Settings → Devices in Telegram and terminate this session yourself if it remains active.</p>
+              <button id="unlink" class="danger">Unlink and remove all app access</button>
+            </details>
+          </section>
+        </section>
+        <p role="alert" id="error"></p>
+        <button id="retry" hidden>Check sign-in again</button>
+        <button id="cancel" class="link" hidden>Cancel sign-in</button>
+        <button id="logout" class="link" hidden>Sign out of this browser</button>
+      </div>
+    </article>
+    <footer>To end a Telegram session directly, open Settings → Devices in Telegram.</footer>
+  </main>
+</body>
+</html>

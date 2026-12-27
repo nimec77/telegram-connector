@@ -1,0 +1,247 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const root = path.join(__dirname, '../src/service/telegram_auth');
+const login = '/v1/telegram/login';
+const decision = '/v1/telegram/decision';
+const retain = '/v1/telegram/retain';
+const grant = '/v1/account/group-send-grants/example';
+const ready = { step: 'ready', csrf_token: 'attempt', app: 'Example', client_id: 'example', scope: 'identity' };
+const verified = { ...ready, step: 'verified', csrf_token: 'owner', telegram_user_id: '101', retained: false };
+const owner = { ...verified, app: undefined, client_id: undefined, scope: undefined, retained: true, generation: 'current' };
+const writer = { ...verified, scope: 'identity telegram.group_send' };
+const revision = { generation: 'current', revision: 3, group_refs: ['supergroup:11'] };
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const event = { preventDefault() {} };
+
+function fixture() {
+  const requests = [], links = [], timers = new Map(), events = {}, elements = new Map();
+  let next = 0;
+  class Element {
+    constructor(tag = '') {
+      this.children = [];
+      this.value = this.textContent = '';
+      this.checked = false;
+      this.hidden = /\bhidden\b/.test(tag);
+      this.disabled = /\bdisabled\b/.test(tag);
+      this.cells = [];
+    }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute() {}
+    focus() {}
+    getContext() { return { fillRect: (...cell) => this.cells.push(cell) }; }
+    set width(n) { this.size = n; this.cells = []; }
+    get width() { return this.size; }
+  }
+  const html = fs.readFileSync(path.join(root, 'account.html'), 'utf8');
+  for (const [tag, id] of html.matchAll(/<[^>]*?\bid="([^"]+)"[^>]*>/g)) elements.set(id, new Element(tag));
+  const el = id => elements.get(id);
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'account.js'), 'utf8'), {
+    document: { getElementById: el, createElement: () => new Element() },
+    window: { addEventListener(name, handler) { events[name] = handler; } },
+    location: { assign(url) { links.push(url); } },
+    setTimeout(fn, ms) { timers.set(++next, {fn, ms}); return next; },
+    clearTimeout(id) { timers.delete(id); },
+    AbortController, URL,
+    fetch(url, options) {
+      return new Promise(resolve => requests.push({ url, options, respond(body, status = 200) {
+        resolve({ok: status < 400, status, headers: {get: () => null}, json: async () => body});
+      } }));
+    },
+  });
+  function latest(url, method = 'GET', csrf) {
+    const req = requests.at(-1);
+    assert.equal(req.url, url);
+    assert.equal(req.options.method, method);
+    assert.equal(req.options.credentials, 'same-origin');
+    assert.equal(req.options.redirect, 'error');
+    assert.equal(req.options.cache, 'no-store');
+    if (csrf) assert.equal(req.options.headers['X-CSRF-Token'], csrf);
+    return req.options.body && JSON.parse(req.options.body);
+  }
+  async function reply(data, status) { requests.at(-1).respond(data, status); await tick(); }
+  function runSoonest() {
+    const [id, {fn}] = [...timers].sort((a,b) => a[1].ms-b[1].ms)[0];
+    timers.delete(id);
+    fn();
+  }
+  return { el, requests, links, events, latest, reply, runSoonest };
+}
+
+test('opening an app link only identifies the request, QR login is deliberate and stale scans are ignored', async () => {
+  const f = fixture();
+  f.latest(login);
+  await f.reply(ready);
+  assert.equal(f.requests.length, 1);
+  assert.match(f.el('app').textContent, /Example/);
+  f.el('start-qr').onclick();
+  f.el('start-qr').onclick();
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(f.latest(login, 'POST', 'attempt'), {method:'qr'});
+  const qr = Array(21).fill('1'.repeat(21));
+  await f.reply({...ready,step:'qr',qr,expires_at:Math.floor(Date.now()/1000)+30});
+  const canvas = f.el('qr');
+  assert.ok(canvas.cells.length >= 441);
+  const size = canvas.width/29;
+  assert.deepEqual(canvas.cells.at(-1), [24*size,24*size,size,size]);
+  f.runSoonest();
+  f.latest(login);
+  const poll = f.requests.at(-1);
+  f.el('cancel').onclick();
+  f.latest(login, 'DELETE', 'attempt');
+  assert.equal(canvas.cells.length, 0);
+  poll.respond(verified);
+  await tick();
+  assert.equal(f.el('identity').textContent, '');
+  await f.reply(null, 204);
+  assert.deepEqual(f.links, ['/account']);
+});
+
+test('phone, code and password stay on the connector, approval rotates CSRF and shares only identity', async () => {
+  const f = fixture();
+  await f.reply(ready);
+  for (const [id, secret, url, body, next] of [
+    ['phone', '+10000000000', login, {method:'phone',phone:'+10000000000'}, {...ready,step:'code'}],
+    ['code', '01234', login+'/code', {code:'01234'}, {...ready,step:'password'}],
+    ['password', 'test secret', login+'/password', {password:'test secret'}, verified],
+  ]) {
+    f.el(id).value = secret;
+    f.el(id+'-form').onsubmit(event);
+    assert.equal(f.el(id).value, '');
+    assert.deepEqual(f.latest(url, 'POST', 'attempt'), body);
+    await f.reply(next);
+  }
+  assert.match(f.el('identity').textContent, /101/);
+  assert.equal(f.requests.length, 4);
+  assert.equal(f.el('approve').disabled, false);
+  f.el('approve').onclick();
+  assert.deepEqual(f.latest(decision,'POST','owner'), {approve:true});
+  const callback = 'https://example.org/return?state=fixture&code=one';
+  await f.reply({redirect_uri:callback});
+  assert.deepEqual(f.links,[callback]);
+  assert.equal(f.el('identity').textContent,'');
+});
+
+test('writer requires separate retention, explicit replacement and a fresh group selection', async () => {
+  const f = fixture();
+  await f.reply(writer);
+  assert.equal(f.el('approve').disabled, true);
+  f.el('retain').onclick();
+  assert.deepEqual(f.latest(retain, 'POST', 'owner'), {replace:false});
+  await f.reply({}, 409);
+  assert.equal(f.el('replace').hidden, false);
+  f.el('replace').onclick();
+  assert.deepEqual(f.latest(retain, 'POST', 'owner'), {replace:true});
+  await f.reply({...writer,retained:true,generation:'current'});
+  f.latest(grant);
+  await f.reply(revision);
+  f.latest('/v1/account/groups');
+  await f.reply({groups: [{group_ref:'supergroup:11',name:'First'}, {group_ref:'supergroup:22',name:'Second'}]});
+  const choices = f.el('groups').children.map(row => row.children[0]);
+  assert.equal(choices[0].checked, false);
+  assert.equal(f.el('approve').disabled, true);
+  choices[1].checked = true;
+  choices[1].onchange();
+  assert.equal(f.el('approve').disabled, false);
+  f.el('approve').onclick();
+  assert.deepEqual(f.latest(decision,'POST','owner'), {
+    approve:true, grant:{generation:'current',expected_revision:3,group_refs:['supergroup:22']},
+  });
+});
+
+test('a changed generation blocks new grants but still permits denial', async () => {
+  const f = fixture();
+  await f.reply({...writer, retained:true, generation:'current'});
+  f.latest(grant);
+  await f.reply({...revision,generation:'other'});
+  assert.equal(f.el('approve').disabled, true);
+  f.el('deny').onclick();
+  assert.deepEqual(f.latest(decision,'POST','owner'), {approve:false});
+  await f.reply({redirect_uri:'javascript:alert(1)'});
+  assert.deepEqual(f.links,[]);
+});
+
+test('disconnect uses the current grant revision and does not unlink or log out', async () => {
+  const f = fixture();
+  await f.reply(owner);
+  f.latest('/v1/account');
+  await f.reply({generation:'current',group_send_clients:[{id:'example',name:'Example'}]});
+  f.el('clients').children[0].onclick();
+  f.latest(grant);
+  await f.reply(revision);
+  assert.deepEqual(f.latest(grant,'PUT','owner'),{generation:'current',expected_revision:3,group_refs:[]});
+  await f.reply({...revision,group_refs:[],revision:4});
+  assert.equal(f.requests.length,4);
+  assert.deepEqual(f.links,[]);
+});
+
+test('browser logout and confirmed unlink are distinct actions', async () => {
+  for (const [id,path] of [['logout','/v1/session'],['unlink','/v1/account/link']]) {
+    const f = fixture();
+    await f.reply(owner);
+    await f.reply({generation:'current',group_send_clients:[]});
+    f.el(id).onclick();
+    f.latest(path,'DELETE','owner');
+    await f.reply(null,204);
+    assert.deepEqual(f.links,['/account']);
+  }
+});
+
+test('errors and pagehide clear secrets and ignore late replies', async () => {
+  const f = fixture();
+  await f.reply({...ready,step:'password'});
+  f.el('password').value = 'test secret';
+  f.el('password-form').onsubmit(event);
+  await f.reply({error:{message:'never echoed'}},403);
+  assert.doesNotMatch(f.el('error').textContent,/never echoed/);
+  assert.equal(f.el('password').value,'');
+  const next = fixture();
+  next.events.pagehide();
+  await next.reply(verified);
+  assert.equal(next.el('identity').textContent,'');
+  assert.equal(next.el('approve').disabled,true);
+});
+
+test('preserve the mutation Origin under no-referrer and show a safe fallback for unsupported phone delivery', async () => {
+  const f = fixture();
+  await f.reply(ready);
+  f.el('phone').value = '+10000000000';
+  f.el('phone-form').onsubmit(event);
+  const {options} = f.requests.at(-1);
+  // Fetch §3.2 serializes Origin as null in same-origin mode under no-referrer.
+  assert.equal(options.referrerPolicy, 'no-referrer');
+  assert.equal(options.mode, 'cors');
+  await f.reply({},403);
+  assert.match(f.el('error').textContent, /QR/);
+  assert.equal(f.el('status').textContent,'');
+});
+
+test('a timed-out first status request offers recovery and an expired attempt opens a clean page', async () => {
+  const f = fixture();
+  f.runSoonest();
+  // Simulate the response arriving as the request times out.
+  await f.reply(ready);
+  assert.equal(f.el('retry').hidden, false);
+  assert.equal(f.el('ready').hidden, true);
+  f.el('retry').onclick();
+  await f.reply({}, 401);
+  f.el('retry').onclick();
+  assert.deepEqual(f.links, ['/account']);
+});
+
+test('app names are paired with registered IDs even when two clients share a display name', async () => {
+  const f = fixture();
+  await f.reply(ready);
+  assert.match(f.el('app').textContent, /Example.*example/);
+  const o = fixture();
+  await o.reply(owner);
+  await o.reply({generation:'current',group_send_clients:[
+    {id:'first',name:'Example'}, {id:'second',name:'Example'}
+  ]});
+  assert.match(o.el('clients').children[0].textContent, /Example.*first/);
+  assert.match(o.el('clients').children[1].textContent, /Example.*second/);
+});

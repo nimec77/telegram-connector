@@ -1,0 +1,310 @@
+(() => {
+  'use strict';
+  const el = id => document.getElementById(id);
+  const write = (id, text) => { el(id).textContent = text; };
+  const show = (id, on) => { el(id).hidden = !on; };
+  const login = '/v1/telegram/login';
+  const grantPath = id => '/v1/account/group-send-grants/' + encodeURIComponent(id);
+  const titles = {
+    ready: 'Sign in to Telegram', qr: 'Scan with Telegram', code: 'Enter your code',
+    password: 'Two-step verification', verified: 'Review your account',
+  };
+  let session, grant, poll, expiry, busy = false, choices = [];
+  let controller = new AbortController();
+
+  function clearQr() {
+    clearTimeout(poll);
+    clearTimeout(expiry);
+    el('qr').width = el('qr').height = 0;
+    show('scan', false);
+  }
+
+  function clearView() {
+    clearQr();
+    session = grant = undefined;
+    choices = [];
+    el('approve').disabled = true;
+    for (const id of ['phone', 'code', 'password']) el(id).value = '';
+    for (const id of ['app', 'identity', 'error', 'status', 'selection']) write(id, '');
+    for (const id of ['clients', 'groups']) el(id).replaceChildren();
+    for (const id of ['ready', 'code-form', 'password-form', 'safety', 'verified', 'consent',
+      'request', 'replace', 'replacement', 'retry', 'logout', 'cancel', 'manage', 'picker']) show(id, false);
+  }
+
+  function leave(url) {
+    controller?.abort();
+    controller = null;
+    clearView();
+    if (url) location.assign(url);
+  }
+
+  async function api(path, method = 'GET', body) {
+    const request = controller;
+    const headers = {};
+    if (method !== 'GET') {
+      if (!session?.csrf_token) throw {status:401};
+      headers['X-CSRF-Token'] = session.csrf_token;
+      headers['Content-Type'] = 'application/json';
+    }
+    const timeout = setTimeout(() => request.abort(), 35000);
+    try {
+      // Fetch §3.2 would send Origin: null for a no-referrer POST in same-origin mode.
+      // Paths are local, redirects are disabled and CSP restricts connections to self.
+      const response = await fetch(path, {
+        method, headers, signal: request.signal, credentials: 'same-origin', mode: 'cors',
+        cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      if (!response.ok) throw {status:response.status, wait:Number(response.headers.get('Retry-After'))};
+      const data = response.status === 204 ? null : await response.json();
+      if (request.signal.aborted) throw {status:504};
+      return data;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  // Mutations are single-flight. Cancellation can supersede a pending QR status read.
+  async function run(action, writing = false) {
+    if (busy || !controller) return;
+    controller.abort();
+    const request = controller = new AbortController();
+    busy = writing;
+    el('content').inert = busy;
+    write('error', '');
+    show('retry', false);
+    try {
+      await action();
+    } catch (error) {
+      if (controller !== request) return;
+      if (error?.status === 401) clearView();
+      write('status', '');
+      clearQr();
+      grant = undefined;
+      el('approve').disabled = true;
+      const wait = Number.isSafeInteger(error?.wait) && error.wait > 0 ? error.wait + ' seconds' : 'a moment';
+      write('error', ({
+        400:'Check your input and try again.',
+        401:'Your sign-in expired. Reopen the connector to start again.',
+        403:session?.step === 'ready'
+          ? 'Sign-in is unavailable. If phone delivery is unsupported, try a QR code.'
+          : 'This request could not be approved. Check your account and start again.',
+        409:'Your connection changed. Check the current account before continuing.',
+        429:'Too many attempts. Please wait ' + wait + '.',
+      })[error?.status] || 'Could not complete this request. Check your sign-in before trying again.');
+      const ended = error?.status === 401;
+      write('retry', ended ? 'Reopen connector' : 'Check sign-in again');
+      el('retry').onclick = () => ended ? leave('/account') : refresh();
+      show('retry', true);
+    } finally {
+      if (controller === request) {
+        busy = false;
+        el('content').inert = false;
+      }
+    }
+  }
+
+  function draw(rows, expires) {
+    const ms = expires * 1000 - Date.now();
+    if (!Array.isArray(rows) || rows.length < 21 || rows.length > 177 ||
+        !rows.every(row => row.length === rows.length && /^[01]+$/.test(row)) ||
+        !Number.isFinite(ms) || ms <= 0) throw {status:409};
+    const canvas = el('qr');
+    const scale = 8;
+    canvas.width = canvas.height = (rows.length + 8) * scale;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#000';
+    rows.forEach((row, y) => {
+      for (let x = 0; x < row.length; x++) {
+        if (row[x] === '1') ctx.fillRect((x+4)*scale, (y+4)*scale, scale, scale);
+      }
+    });
+    show('scan', true);
+    expiry = setTimeout(() => {
+      canvas.width = canvas.height = 0;
+      show('scan', false);
+      write('status', 'Refreshing QR code…');
+    }, ms);
+    poll = setTimeout(refresh, Math.max(600, Math.min(ms, 2000)));
+  }
+
+  async function currentGrant(id) {
+    const current = await api(grantPath(id));
+    if (!current.generation || current.generation !== session.generation ||
+        !Number.isSafeInteger(current.revision) || current.revision < 0) throw {status:409};
+    return {generation:current.generation, expected_revision:current.revision};
+  }
+
+  function selected() {
+    return choices.filter(box => box.checked).map(box => box.value);
+  }
+
+  function updateSelection() {
+    const count = selected().length;
+    el('approve').disabled = !grant || !count || count > 20;
+    write('selection', choices.length ? count + ' selected. Choose up to 20 groups.' : 'No groups are available.');
+  }
+
+  async function pickGroups() {
+    const current = await currentGrant(session.client_id);
+    const data = await api('/v1/account/groups');
+    if (data.generation && data.generation !== current.generation) throw {status:409};
+    for (const group of data.groups) {
+      const label = document.createElement('label');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = group.group_ref;
+      box.checked = false;
+      box.onchange = updateSelection;
+      const name = document.createElement('span');
+      name.dir = 'auto';
+      name.textContent = group.name;
+      const ref = document.createElement('code');
+      ref.textContent = group.group_ref;
+      label.append(box, name, ref);
+      el('groups').append(label);
+      choices.push(box);
+    }
+    grant = current;
+    updateSelection();
+    show('picker', true);
+  }
+
+  async function manageApps() {
+    show('manage', true);
+    const account = await api('/v1/account');
+    if (account.generation !== session.generation) throw {status:409};
+    for (const client of account.group_send_clients || []) {
+      const button = document.createElement('button');
+      const name = client.name ? client.name + ' (' + client.id + ')' : client.id;
+      button.textContent = 'Disconnect ' + name;
+      button.onclick = () => run(async () => {
+        const current = await currentGrant(client.id);
+        await api(grantPath(client.id), 'PUT', {...current,group_refs:[]});
+        button.textContent = name + ' disconnected';
+        button.disabled = true;
+      }, true);
+      el('clients').append(button);
+    }
+    if (!account.group_send_clients?.length) write('clients', 'No registered apps.');
+  }
+
+  async function render(view) {
+    const previous = session?.step;
+    clearView();
+    if (!view?.csrf_token || !Object.hasOwn(titles, view.step)) throw {status:401};
+    const {qr, ...rest} = view;
+    session = rest;
+    const verified = view.step === 'verified';
+    const writer = view.scope === 'identity telegram.group_send';
+    const app = Boolean(view.app && view.client_id);
+    write('title', titles[view.step]);
+    if (previous && previous !== view.step) el('title').focus();
+    show('request', app);
+    if (app) {
+      write('app', view.app + ' (' + view.client_id + ')');
+      write('rights', writer ? 'Requests your Telegram ID and permission to send text to selected groups.'
+        : 'Requests your Telegram ID only. This gives no messaging permission.');
+    }
+    show('ready', view.step === 'ready');
+    show('code-form', view.step === 'code');
+    show('password-form', view.step === 'password');
+    show('safety', ['code','password'].includes(view.step));
+    show('cancel', view.step !== 'ready' && (!verified || app || !view.retained));
+    write('cancel', verified ? 'Use a different account' : 'Cancel sign-in');
+    if (view.step === 'qr') draw(qr, view.expires_at);
+    if (!verified) return;
+    if (!view.telegram_user_id) throw {status:401};
+    show('verified', true);
+    write('identity', view.telegram_user_id);
+    show('logout', !app);
+    show('retention', !view.retained && (writer || !app));
+    show('retain', true);
+    if (!app) {
+      if (view.retained) await manageApps();
+      return;
+    }
+    show('consent', true);
+    write('approve', writer ? 'Approve selected groups' : 'Share my Telegram ID');
+    write('consent-note', writer ? 'You must keep a connection before choosing groups.'
+      : view.retained ? 'Your existing connection will stay active.' : 'This temporary session will be retired after sign-in.');
+    if (writer && view.retained) {
+      write('consent-note', '');
+      await pickGroups();
+    } else if (view.scope === 'identity') {
+      el('approve').disabled = false;
+    }
+  }
+
+  function refresh() { return run(async () => render(await api(login))); }
+
+  function start(path, body) {
+    return run(async () => {
+      write('status', 'Checking with Telegram…');
+      await render(await api(path, 'POST', body));
+    }, true);
+  }
+
+  function keep(replace) {
+    return run(async () => {
+      let next;
+      try {
+        next = await api('/v1/telegram/retain', 'POST', {replace});
+      } catch (error) {
+        if (replace || error.status !== 409) throw error;
+        show('retain', false);
+        show('replacement', true);
+        show('replace', true);
+        return;
+      }
+      await render(next);
+    }, true);
+  }
+
+  function decide(approve) {
+    if (!session?.client_id || (approve && el('approve').disabled)) return;
+    return run(async () => {
+      const body = {approve};
+      if (approve && session.scope === 'identity telegram.group_send') {
+        const refs = selected();
+        if (!grant || !refs.length || refs.length > 20) throw {status:409};
+        body.grant = {...grant, group_refs:refs};
+      }
+      const answer = await api('/v1/telegram/decision', 'POST', body);
+      const target = new URL(answer.redirect_uri);
+      if (target.protocol !== 'https:' || target.username || target.password || target.hash) throw {status:400};
+      leave(answer.redirect_uri);
+    }, true);
+  }
+
+  function remove(path) {
+    return run(async () => {
+      clearQr();
+      await api(path, 'DELETE', {});
+      leave('/account');
+    }, true);
+  }
+
+  for (const key of ['phone','code','password']) {
+    el(key+'-form').onsubmit = event => {
+      event.preventDefault();
+      const value = el(key).value;
+      el(key).value = '';
+      if (key === 'phone') start(login, {method:'phone', phone:value.replace(/[ ()-]/g, '')});
+      else start(login+'/'+key, {[key]:value});
+    };
+  }
+  el('start-qr').onclick = () => start(login, {method:'qr'});
+  el('retain').onclick = () => keep(false);
+  el('replace').onclick = () => keep(true);
+  el('approve').onclick = () => decide(true);
+  el('deny').onclick = () => decide(false);
+  el('cancel').onclick = () => remove(login);
+  el('logout').onclick = () => remove('/v1/session');
+  el('unlink').onclick = () => remove('/v1/account/link');
+  window.addEventListener('pagehide', () => leave());
+  window.addEventListener('pageshow', event => { if (event.persisted) leave('/account'); });
+  refresh();
+})();

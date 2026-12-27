@@ -99,6 +99,10 @@ def package_notices(package):
         repository, revision, filename = upstream
         files[NOTICE_DIR / filename] = f"https://github.com/{repository}/blob/{revision}/LICENSE.md"
         has_license = True
+    # This published crate carries its entire MIT notice in the Rust source header.
+    if not has_license and source == CRATES_IO and (name, version) == ("qrcodegen", "1.8.0"):
+        files[NOTICE_DIR / "qrcodegen-1.8.0-LICENSE.txt"] = "src/lib.rs (license header)"
+        has_license = True
     if not has_license:
         raise ValueError(f"{name} {version} has no primary license file")
 

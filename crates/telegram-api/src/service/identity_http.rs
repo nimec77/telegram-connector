@@ -491,6 +491,7 @@ async fn service_binds_credentials_to_verified_issuer_audience_and_client() {
         .await
         .expect("MCP audience");
     for invalid in [
+        "A".repeat(43),
         mcp_bearer,
         token(2, "1", "at+jwt", &claims),
         token(1, "1", "JWT", &claims),
