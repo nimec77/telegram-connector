@@ -104,7 +104,7 @@ async fn list(
     if !(1..=100).contains(&limit) {
         return Err(ApiError::new(ErrorCode::InvalidRequest));
     }
-    let (_, owner) = state.browser.owner_read(headers)?;
+    let (_, owner) = state.browser()?.owner_read(headers)?;
     require_owner(&owner.identity)?;
     let hosted = state.hosted()?;
     let principal = owner.identity.principal();
@@ -136,7 +136,7 @@ async fn list(
         if current.as_ref() != Some(&generation) || lease.cancellation().is_cancelled() {
             return Err(ApiError::new(ErrorCode::UnavailableResource));
         }
-        state.browser.owner_read(headers)?;
+        state.browser()?.owner_read(headers)?;
         page["generation"] = json!(generation.id());
         Ok(Json(page))
     };

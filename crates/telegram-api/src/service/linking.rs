@@ -416,20 +416,20 @@ impl Linking {
     }
 }
 
-struct LoginReservation {
+pub(super) struct LoginReservation {
     cleanup: Option<(Arc<AccountStore>, AccountGeneration)>,
     possibly_authorized: bool,
 }
 
 impl LoginReservation {
-    fn new(store: &Arc<AccountStore>, generation: &AccountGeneration) -> Self {
+    pub(super) fn new(store: &Arc<AccountStore>, generation: &AccountGeneration) -> Self {
         Self {
             cleanup: Some((Arc::clone(store), generation.clone())),
             possibly_authorized: false,
         }
     }
 
-    async fn verifying(
+    pub(super) async fn verifying(
         store: &Arc<AccountStore>,
         generation: &AccountGeneration,
     ) -> Result<Self, ApiError> {
@@ -441,7 +441,7 @@ impl LoginReservation {
         Ok(reservation)
     }
 
-    fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) {
         self.cleanup = None;
     }
 }

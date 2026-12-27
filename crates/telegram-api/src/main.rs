@@ -8,22 +8,45 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::ExitCode;
 use telegram_api::identity::{AuthorityConfig, CredentialVerifier};
-use telegram_api::service::{BrowserConfig, GroupChangesConfig, HostedConfig, serve_hosted};
+use telegram_api::service::{
+    BrowserConfig, GroupChangesConfig, HostedConfig, TelegramAuthConfig, serve_direct, serve_hosted,
+};
 use tokio::net::TcpListener;
 use url::Url;
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
-const USAGE: &str = "Usage: telegram-api <config.json>\nSet TELEGRAM_API_OIDC_SECRET to the confidential browser client secret.";
+const USAGE: &str = "Usage: telegram-api <config.json>\nOIDC (default) requires TELEGRAM_API_OIDC_SECRET. Telegram mode uses registered backend secrets.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     #[serde(default = "default_listen")]
     listen: SocketAddr,
-    authority: AuthorityConfig,
-    browser_client_id: String,
-    browser_callback: Url,
+    #[serde(default)]
+    auth_mode: Mode,
+    #[serde(default, deserialize_with = "present")]
+    authority: Option<AuthorityConfig>,
+    #[serde(default, deserialize_with = "present")]
+    browser_client_id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    browser_callback: Option<Url>,
+    #[serde(default, deserialize_with = "present")]
+    telegram_auth: Option<TelegramAuthConfig>,
     hosted: HostedConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    #[default]
+    Oidc,
+    Telegram,
+}
+
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn default_listen() -> SocketAddr {
@@ -79,11 +102,29 @@ async fn run() -> Result<(), &'static str> {
     if !config.listen.ip().is_loopback() {
         return Err("The hosted API must bind to loopback behind an HTTPS proxy");
     }
+    let (authority, client_id, callback_url) = match (
+        config.auth_mode,
+        config.authority,
+        config.browser_client_id,
+        config.browser_callback,
+        config.telegram_auth,
+    ) {
+        (Mode::Oidc, Some(authority), Some(client_id), Some(callback_url), None) => {
+            (authority, client_id, callback_url)
+        }
+        (Mode::Telegram, None, None, None, Some(auth)) => {
+            let listener = TcpListener::bind(config.listen)
+                .await
+                .map_err(|_| "Could not bind the hosted API listener")?;
+            return serve_direct(listener, auth, config.hosted, shutdown_signal()).await;
+        }
+        _ => return Err("Invalid hosted API authentication configuration"),
+    };
     let client_secret = SecretString::from(
         std::env::var("TELEGRAM_API_OIDC_SECRET")
             .map_err(|_| "Set TELEGRAM_API_OIDC_SECRET for the hosted API")?,
     );
-    let verifier = CredentialVerifier::discover(config.authority)
+    let verifier = CredentialVerifier::discover(authority)
         .await
         .map_err(|_| "Could not initialize hosted API identity")?;
     let listener = TcpListener::bind(config.listen)
@@ -93,9 +134,9 @@ async fn run() -> Result<(), &'static str> {
         listener,
         verifier,
         BrowserConfig {
-            client_id: config.browser_client_id,
+            client_id,
             client_secret,
-            callback_url: config.browser_callback,
+            callback_url,
         },
         config.hosted,
         shutdown_signal(),

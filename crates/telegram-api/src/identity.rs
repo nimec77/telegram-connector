@@ -99,6 +99,9 @@ impl Principal {
     }
 }
 
+#[cfg(feature = "service")]
+pub(crate) const DIRECT_ISSUER: &str = "urn:telegram-connector:direct:v1";
+
 /// Identity granted by verified claims.
 #[derive(Clone)]
 pub struct VerifiedIdentity {
@@ -110,6 +113,21 @@ pub struct VerifiedIdentity {
 }
 
 impl VerifiedIdentity {
+    /// Restricted to the service after Telegram self verification or a bound credential lookup.
+    #[cfg(feature = "service")]
+    pub(crate) fn native(subject: &str, client: &str, scope: Scope, expires_at: u64) -> Self {
+        Self {
+            principal: Principal {
+                issuer: DIRECT_ISSUER.into(),
+                subject: subject.into(),
+            },
+            client_id: client.into(),
+            scopes: BTreeSet::from([scope]),
+            expires_at,
+            kind: CredentialKind::Direct,
+        }
+    }
+
     /// Account lookup key.
     pub fn principal(&self) -> &Principal {
         &self.principal

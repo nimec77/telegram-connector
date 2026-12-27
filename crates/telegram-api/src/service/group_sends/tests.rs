@@ -1100,3 +1100,6 @@ async fn group_send_mutations_require_named_json_fields() {
     assert_eq!(transport.calls.load(Ordering::Relaxed), 0);
     assert_eq!(server.hosted.lease_attempts.load(Ordering::Relaxed), 0);
 }
+
+#[path = "native_tests.rs"]
+mod native;

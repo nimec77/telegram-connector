@@ -2,6 +2,7 @@
 
 use super::accounts::{ActiveAccount, Hosted, positive_channel_id};
 use super::registry::AccountLease;
+use super::telegram_auth::tokens::AccessProof;
 use super::{AccountGeneration, ApiError, ServiceState};
 use crate::contracts::{ErrorCode, GrantSnapshot, ReadGrant, Scope};
 use crate::identity::{CredentialKind, VerifiedIdentity, unix_now};
@@ -22,6 +23,7 @@ pub(super) struct ReadAccess {
     deadline: Instant,
     credential_deadline: Instant,
     browser_headers: Option<HeaderMap>,
+    native_writer: Option<AccessProof>,
 }
 
 impl ReadAccess {
@@ -68,9 +70,17 @@ impl ReadAccess {
         let service_deadline = (started + Duration::from_secs(hosted.config.request_seconds))
             .min(super::request_deadline());
         let authorization = async {
+            let mut native_writer = None;
             let (identity, browser_headers, expiry) = if headers.contains_key(header::AUTHORIZATION)
             {
-                let identity = if scope == Scope::GroupSend {
+                let identity = if state.is_direct() {
+                    if scope != Scope::GroupSend || !direct_bearer_only {
+                        return Err(ApiError::new(ErrorCode::Forbidden));
+                    }
+                    let (identity, proof) = AccessProof::verify(hosted, headers).await?;
+                    native_writer = Some(proof);
+                    identity
+                } else if scope == Scope::GroupSend {
                     super::verified_bearer(state, headers).await?
                 } else {
                     super::bearer_identity(state, headers).await?
@@ -80,7 +90,7 @@ impl ReadAccess {
             } else if direct_bearer_only {
                 return Err(ApiError::new(ErrorCode::Unauthenticated));
             } else {
-                let (_, owner) = state.browser.owner_read(headers)?;
+                let (_, owner) = state.browser()?.owner_read(headers)?;
                 let expiry = owner.info.expires_at_unix;
                 (owner.identity, Some(headers.clone()), expiry)
             };
@@ -101,6 +111,12 @@ impl ReadAccess {
                 .active(principal.issuer(), principal.subject())
                 .await?
                 .ok_or(ApiError::new(ErrorCode::UnavailableResource))?;
+            if native_writer
+                .as_ref()
+                .is_some_and(|proof| !proof.matches_generation(&generation))
+            {
+                return Err(ApiError::new(ErrorCode::Unauthenticated));
+            }
             let grant = if scope == Scope::GroupSend {
                 GrantSnapshot::default()
             } else {
@@ -146,6 +162,7 @@ impl ReadAccess {
                 deadline,
                 credential_deadline,
                 browser_headers,
+                native_writer,
             })
         };
         tokio::select! {
@@ -226,7 +243,12 @@ impl ReadAccess {
             return Err(ApiError::new(ErrorCode::Unavailable));
         }
         if let Some(headers) = &self.browser_headers {
-            self.state.browser.owner_read(headers)?;
+            self.state.browser()?.owner_read(headers)?;
+        }
+        if let Some(proof) = &self.native_writer {
+            // The dispatch gate calls current() under the same transition lock
+            // as refresh, revocation and consent changes, through final enqueue.
+            return proof.revalidate(&self.hosted, &self.identity).await;
         }
         if self.identity.scopes().contains(&Scope::GroupSend) {
             let principal = self.identity.principal();

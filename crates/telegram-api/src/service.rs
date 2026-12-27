@@ -26,6 +26,8 @@ mod registry;
 mod sends;
 mod shutdown;
 mod storage;
+mod telegram_auth;
+pub use telegram_auth::{TelegramAuthConfig, serve_direct};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
@@ -71,15 +73,47 @@ fn request_deadline() -> tokio::time::Instant {
         .unwrap_or_else(|_| tokio::time::Instant::now() + std::time::Duration::from_secs(30))
 }
 
+enum Authentication {
+    Oidc {
+        verifier: CredentialVerifier,
+        browser: Box<BrowserAuth>,
+    },
+    Telegram(Box<telegram_auth::Direct>),
+}
+
 struct ServiceState {
-    verifier: CredentialVerifier,
-    browser: BrowserAuth,
+    auth: Authentication,
     admission: Semaphore,
     bearer_challenge: HeaderValue,
     hosted: Option<Arc<accounts::Hosted>>,
 }
 
 impl ServiceState {
+    fn browser(&self) -> Result<&BrowserAuth, ApiError> {
+        match &self.auth {
+            Authentication::Oidc { browser, .. } => Ok(browser),
+            Authentication::Telegram(_) => Err(AuthError::Credential.into()),
+        }
+    }
+
+    fn verifier(&self) -> Result<&CredentialVerifier, ApiError> {
+        match &self.auth {
+            Authentication::Oidc { verifier, .. } => Ok(verifier),
+            Authentication::Telegram(_) => Err(AuthError::Credential.into()),
+        }
+    }
+
+    fn is_direct(&self) -> bool {
+        matches!(self.auth, Authentication::Telegram(_))
+    }
+
+    fn direct(&self) -> Result<&telegram_auth::Direct, ApiError> {
+        match &self.auth {
+            Authentication::Telegram(direct) => Ok(direct),
+            Authentication::Oidc { .. } => Err(AuthError::Credential.into()),
+        }
+    }
+
     fn hosted(&self) -> Result<&Arc<accounts::Hosted>, ApiError> {
         self.hosted
             .as_ref()
@@ -189,8 +223,10 @@ fn build_router(
         HeaderValue::from_str(&format!("Bearer resource_metadata=\"{metadata_url}\""))
             .map_err(|_| AuthError::Configuration)?;
     let state = Arc::new(ServiceState {
-        browser: BrowserAuth::new(browser, &verifier)?,
-        verifier,
+        auth: Authentication::Oidc {
+            browser: Box::new(BrowserAuth::new(browser, &verifier)?),
+            verifier,
+        },
         admission: Semaphore::new(
             hosted
                 .as_ref()
@@ -310,7 +346,9 @@ async fn admit(State(state): State<Arc<ServiceState>>, request: Request, next: N
             .uri()
             .path()
             .starts_with("/v1/account/group-send-grants/");
-    if group_send_path && request.uri().query().is_some() {
+    if (group_send_path || (state.is_direct() && request.uri().path() != "/auth/telegram/start"))
+        && request.uri().query().is_some()
+    {
         return ApiError::new(ErrorCode::InvalidRequest).into_response();
     }
     let original_file =
@@ -326,6 +364,7 @@ async fn admit(State(state): State<Arc<ServiceState>>, request: Request, next: N
         }
     });
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    let direct = state.is_direct();
     REQUEST_DEADLINE
         .scope(deadline, async move {
             let request = if matches!(
@@ -343,7 +382,13 @@ async fn admit(State(state): State<Arc<ServiceState>>, request: Request, next: N
                 };
                 // Serde also accepts structs as positional sequences. Mutations
                 // of consent and personal messages require named JSON fields.
-                if group_send_path && !bytes.trim_ascii_start().starts_with(b"{") {
+                let native_json = direct
+                    && parts.method == Method::POST
+                    && !matches!(
+                        parts.uri.path(),
+                        "/v1/telegram/token" | "/v1/telegram/revoke"
+                    );
+                if (group_send_path || native_json) && !bytes.trim_ascii_start().starts_with(b"{") {
                     return ApiError::new(ErrorCode::InvalidRequest).into_response();
                 }
                 Request::from_parts(parts, Body::from(bytes))
@@ -351,7 +396,7 @@ async fn admit(State(state): State<Arc<ServiceState>>, request: Request, next: N
                 request
             };
             let handler = next.run(request);
-            if original_file || group_send_path {
+            if original_file || group_send_path || direct {
                 tokio::time::timeout_at(deadline, handler)
                     .await
                     .unwrap_or_else(|_| ApiError::new(ErrorCode::Timeout).into_response())
@@ -367,6 +412,11 @@ async fn private_response(
     request: Request,
     next: Next,
 ) -> Response {
+    let confidential = state.is_direct()
+        && matches!(
+            request.uri().path(),
+            "/v1/telegram/transactions" | "/v1/telegram/token" | "/v1/telegram/revoke"
+        );
     let stream_setup = request.method() == Method::GET && request.uri().path() == "/v1/events";
     let mut response = next.run(request).await;
     // Count the actual HTTP response, including admission failures and stored
@@ -395,10 +445,24 @@ async fn private_response(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    if state.is_direct() {
+        response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+        ));
+        response.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+    }
     if response.status() == StatusCode::UNAUTHORIZED {
+        let challenge = if confidential {
+            HeaderValue::from_static("Basic realm=\"telegram-backend\"")
+        } else {
+            state.bearer_challenge.clone()
+        };
         response
             .headers_mut()
-            .insert(header::WWW_AUTHENTICATE, state.bearer_challenge.clone());
+            .insert(header::WWW_AUTHENTICATE, challenge);
     }
     response
 }
@@ -442,8 +506,8 @@ async fn resource(
         scopes_supported.push("telegram.group_send");
     }
     let metadata = ProtectedResource {
-        resource: state.verifier.audience(Audience::Api),
-        authorization_servers: [state.verifier.issuer()],
+        resource: state.verifier()?.audience(Audience::Api),
+        authorization_servers: [state.verifier()?.issuer()],
         scopes_supported,
     };
     serde_json::to_value(metadata)
@@ -457,7 +521,7 @@ async fn session(
 ) -> Result<Json<SessionInfo>, ApiError> {
     if !headers.contains_key(header::AUTHORIZATION) {
         return state
-            .browser
+            .browser()?
             .owner(&headers)
             .map(|(_, session)| Json(session.info));
     }
@@ -510,7 +574,7 @@ async fn verified_bearer(
         return Err(ApiError::new(ErrorCode::Unauthenticated));
     }
     state
-        .verifier
+        .verifier()?
         .verify(&SecretString::from(token.to_owned()), &Audience::Api)
         .await
         .map_err(ApiError::from)

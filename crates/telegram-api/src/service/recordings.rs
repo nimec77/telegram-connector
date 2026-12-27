@@ -61,7 +61,7 @@ pub(super) async fn get(
     State(state): State<Arc<ServiceState>>,
     headers: HeaderMap,
 ) -> Result<Json<View>, ApiError> {
-    let (_, owner) = state.browser.owner_read(&headers)?;
+    let (_, owner) = state.browser()?.owner_read(&headers)?;
     require_owner(&owner.identity)?;
     let hosted = state.hosted()?;
     let generation = active(hosted, &owner.identity).await?;
@@ -74,7 +74,7 @@ pub(super) async fn put(
     headers: HeaderMap,
     body: Result<Json<Update>, JsonRejection>,
 ) -> Result<Json<View>, ApiError> {
-    let (_, owner) = state.browser.owner_mutation(&headers)?;
+    let (_, owner) = state.browser()?.owner_mutation(&headers)?;
     let Json(body) = body.map_err(super::json_error)?;
     let hosted = state.hosted()?;
     let deadline = super::request_deadline();
@@ -84,7 +84,7 @@ pub(super) async fn put(
         _ = hosted.cancellation.cancelled() => Err(ApiError::new(ErrorCode::Unavailable)),
         _ = tokio::time::sleep_until(deadline) => Err(ApiError::new(ErrorCode::Timeout)),
         result = update(hosted, &owner.identity, body, &context, || {
-            state.browser.owner_mutation(&headers).map(|_| ())
+            state.browser()?.owner_mutation(&headers).map(|_| ())
         }) => result.map(Json),
     }
 }

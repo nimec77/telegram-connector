@@ -72,7 +72,7 @@ pub struct HostedConfig {
     #[serde(default = "instance_quota")]
     pub group_send_instance_limit: usize,
     #[serde(skip)]
-    group_send_key: Option<SecretString>,
+    pub(super) group_send_key: Option<SecretString>,
     /// Shared rate policy for hosted account generations.
     #[serde(default)]
     pub rate_limiting: RateLimitConfig,
@@ -237,8 +237,20 @@ impl Hosted {
     }
 
     pub(super) async fn open_config(
+        config: HostedConfig,
+        supervise_capture: bool,
+    ) -> Result<Arc<Self>, ApiError> {
+        Self::initialize(config, supervise_capture, false).await
+    }
+
+    pub(super) async fn open_direct(config: HostedConfig) -> Result<Arc<Self>, ApiError> {
+        Self::initialize(config, false, true).await
+    }
+
+    async fn initialize(
         mut config: HostedConfig,
         supervise_capture: bool,
+        direct: bool,
     ) -> Result<Arc<Self>, ApiError> {
         if config.telegram.api_id <= 0
             || config.telegram.api_hash.is_none()
@@ -303,13 +315,16 @@ impl Hosted {
             })
             .transpose()
             .map_err(|()| ApiError::new(ErrorCode::InvalidRequest))?;
-        let recording_possible = eligible_groups
-            .as_ref()
-            .is_none_or(|groups| !groups.is_empty());
-        let store = Arc::new(
+        let recording_possible = !direct
+            && eligible_groups
+                .as_ref()
+                .is_none_or(|groups| !groups.is_empty());
+        let store = Arc::new(if direct {
+            AccountStore::open_direct(&config.data_root).await?
+        } else {
             AccountStore::open_config(&config.data_root, !config.group_text_clients.is_empty())
-                .await?,
-        );
+                .await?
+        });
         let group_sends = if config.group_sending() {
             let ledger = GroupSendStore::try_new(
                 Arc::clone(&store),
@@ -331,7 +346,7 @@ impl Hosted {
         };
         let journal = if recording_possible {
             Some(GroupJournal::open(store.root(), config.group_changes.retention()).await?)
-        } else if GroupJournal::exists(store.root()) {
+        } else if !direct && GroupJournal::exists(store.root()) {
             GroupJournal::open(store.root(), config.group_changes.retention())
                 .await
                 .ok()
@@ -348,7 +363,11 @@ impl Hosted {
         store
             .replace_eligible_channels(config.eligible_channels.as_ref())
             .await?;
-        let uploads = super::uploads::Uploads::open(store.root(), config.sending_enabled).await?;
+        let uploads = if direct {
+            None
+        } else {
+            super::uploads::Uploads::open(store.root(), config.sending_enabled).await?
+        };
         let hosted = Arc::new(Self {
             store,
             group_sends,
@@ -752,7 +771,11 @@ async fn cleanup_retired(service: &Hosted) {
         if service.cancellation.is_cancelled() {
             return;
         }
-        let Ok(pending) = service.store.retirements_after(cursor.as_ref()).await else {
+        let Ok(pending) = service
+            .store
+            .retirements_after(cursor.as_ref(), Some(now))
+            .await
+        else {
             return;
         };
         if pending.is_empty() {
@@ -765,8 +788,74 @@ async fn cleanup_retired(service: &Hosted) {
     }
 }
 
+#[cfg(test)]
+#[path = "accounts/retirement_tests.rs"]
+mod retirement_tests;
+
+async fn cleanup_direct(
+    store: &AccountStore,
+    retired: &super::RetiredGeneration,
+    now: u64,
+    logout: impl Future<Output = Result<(), grammers_client::InvocationError>>,
+) {
+    use grammers_client::InvocationError;
+    if retired.expired_at(now) {
+        let _ = store
+            .finish_retirement(retired, RetirementOutcome::ManualRevocation)
+            .await;
+        return;
+    }
+    let started = tokio::time::Instant::now();
+    if !matches!(store.claim_logout(retired, now).await, Ok(true)) {
+        return;
+    }
+    match tokio::time::timeout(Duration::from_secs(5), logout).await {
+        Ok(Ok(())) => {}
+        Ok(Err(InvocationError::Rpc(error))) => match (error.code, error.name.as_str()) {
+            (401, "SESSION_REVOKED" | "SESSION_EXPIRED" | "USER_DEACTIVATED") => {}
+            // An unregistered key alone is inconclusive while an outstanding
+            // QR authorization can still complete.
+            (401, "AUTH_KEY_UNREGISTERED") => {
+                let login_deadline = retired.retired_at.saturating_add(300);
+                if now < login_deadline {
+                    let _ = store.defer_logout(retired, login_deadline).await;
+                    return;
+                }
+            }
+            (420, _) => {
+                // Round up the observed wait to a whole second. The durable
+                // backoff always sets a minimum even if Telegram omits a delay.
+                let until = now
+                    .saturating_add(started.elapsed().as_secs())
+                    .saturating_add(u64::from(error.value.unwrap_or(0)) + 1);
+                let _ = store.defer_logout(retired, until).await;
+                return;
+            }
+            _ => return,
+        },
+        _ => return,
+    }
+    let _ = store
+        .finish_retirement(retired, RetirementOutcome::LoggedOut)
+        .await;
+}
+
 async fn cleanup_one(service: &Hosted, retired: super::RetiredGeneration, now: u64) {
     if service.registry.busy(retired.generation()) {
+        return;
+    }
+    if service.store.is_direct() {
+        let Ok(now) = unix_now() else { return };
+        cleanup_direct(&service.store, &retired, now, async {
+            let settings = linking::session_config(&service.config.telegram, retired.generation());
+            let client = TelegramClient::new_for_logout(&settings)
+                .await
+                .map_err(|error| grammers_client::InvocationError::Session(Box::new(error)))?;
+            let result = client.client().sign_out().await.map(|_| ());
+            client.abort_sender();
+            result
+        })
+        .await;
         return;
     }
     let outcome = if retired.expired_at(now) {
@@ -820,7 +909,7 @@ pub(super) async fn status(
 ) -> Result<Json<AccountInfo>, ApiError> {
     let browser_owner = !headers.contains_key(axum::http::header::AUTHORIZATION);
     let identity = if browser_owner {
-        state.browser.owner(&headers)?.1.identity
+        state.browser()?.owner(&headers)?.1.identity
     } else {
         super::bearer_identity(&state, &headers).await?
     };
@@ -888,7 +977,7 @@ pub(super) async fn start(
     headers: HeaderMap,
     body: Result<Json<StartLink>, JsonRejection>,
 ) -> Result<Json<LinkReply>, ApiError> {
-    let (_, owner) = state.browser.owner_mutation(&headers)?;
+    let (_, owner) = state.browser()?.owner_mutation(&headers)?;
     let Json(body) = body.map_err(super::json_error)?;
     let hosted = state.hosted()?;
     // The trusted edge replaces this header with the real address. Requests from
@@ -916,7 +1005,7 @@ pub(super) async fn code(
     headers: HeaderMap,
     body: Result<Json<Code>, JsonRejection>,
 ) -> Result<Json<LinkReply>, ApiError> {
-    let (_, owner) = state.browser.owner_mutation(&headers)?;
+    let (_, owner) = state.browser()?.owner_mutation(&headers)?;
     let Json(body) = body.map_err(super::json_error)?;
     let hosted = state.hosted()?;
     link_step(
@@ -938,7 +1027,7 @@ pub(super) async fn password(
     headers: HeaderMap,
     body: Result<Json<Password>, JsonRejection>,
 ) -> Result<Json<LinkReply>, ApiError> {
-    let (_, owner) = state.browser.owner_mutation(&headers)?;
+    let (_, owner) = state.browser()?.owner_mutation(&headers)?;
     let Json(body) = body.map_err(super::json_error)?;
     let hosted = state.hosted()?;
     link_step(
@@ -969,11 +1058,19 @@ pub(super) async fn unlink(
     State(state): State<Arc<ServiceState>>,
     headers: HeaderMap,
 ) -> Result<Json<AccountInfo>, ApiError> {
-    let (_, owner) = state.browser.owner_mutation(&headers)?;
+    let (_, owner) = state.browser()?.owner_mutation(&headers)?;
     let hosted = state.hosted()?;
     let principal = owner.identity.principal();
     link_step(hosted, hosted.linking.cancel(&hosted.store, principal)).await?;
     let _transition = hosted.transition.lock().await;
+    retire_owner(hosted, principal).await
+}
+
+/// The caller holds the transition lock and has checked the current generation.
+pub(super) async fn retire_owner(
+    hosted: &Hosted,
+    principal: &crate::identity::Principal,
+) -> Result<Json<AccountInfo>, ApiError> {
     if let Some(generation) = hosted
         .store
         .retire(principal.issuer(), principal.subject(), unix_now()?)
@@ -1068,7 +1165,7 @@ pub(super) async fn grant(
     Path(client): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<GrantView>, ApiError> {
-    let (_, owner) = state.browser.owner(&headers)?;
+    let (_, owner) = state.browser()?.owner(&headers)?;
     require_owner(&owner.identity)?;
     let hosted = state.hosted()?;
     let generation = grant_generation(hosted, &owner.identity, &client).await?;
@@ -1085,7 +1182,7 @@ pub(super) async fn update_grant(
     headers: HeaderMap,
     body: Result<Json<GrantUpdateRequest>, JsonRejection>,
 ) -> Result<Json<GrantView>, ApiError> {
-    let (_, owner) = state.browser.owner_mutation(&headers)?;
+    let (_, owner) = state.browser()?.owner_mutation(&headers)?;
     let Json(body) = body.map_err(super::json_error)?;
     let hosted = state.hosted()?;
     let _transition = hosted.transition.lock().await;

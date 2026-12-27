@@ -128,7 +128,7 @@ pub(super) async fn grant(
     Path(client): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<GroupSendGrant>, ApiError> {
-    let (_, owner) = state.browser.owner(&headers)?;
+    let (_, owner) = state.browser()?.owner(&headers)?;
     let hosted = state.hosted()?;
     let generation = owner_generation(hosted, &owner.identity, &client).await?;
     let (grant, _) = hosted
@@ -144,7 +144,7 @@ pub(super) async fn update_grant(
     headers: HeaderMap,
     body: Result<Json<ReplaceGroupSendGrant>, JsonRejection>,
 ) -> Result<Json<GroupSendGrant>, ApiError> {
-    let (_, owner) = state.browser.owner_mutation(&headers)?;
+    let (_, owner) = state.browser()?.owner_mutation(&headers)?;
     let Json(mut update) = body.map_err(super::json_error)?;
     let hosted = state.hosted()?;
     let generation = owner_generation(hosted, &owner.identity, &client).await?;
@@ -176,7 +176,7 @@ pub(super) async fn update_grant(
 
     // Membership I/O must never block a revocation. The final CAS also checks the link is active.
     let _transition = hosted.transition.lock().await;
-    state.browser.owner_mutation(&headers)?;
+    state.browser()?.owner_mutation(&headers)?;
     let grant = hosted
         .store
         .replace_group_send_grant(&generation, &client, update)

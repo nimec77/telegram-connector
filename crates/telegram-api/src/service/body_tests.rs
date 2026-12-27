@@ -96,8 +96,12 @@ async fn admission_429_reports_http_wait_without_telegram_or_request_data() {
     hosted.groups = GroupMonitoring::new(Some(journal), None);
     let verifier = issuer.read_verifier();
     let state = Arc::new(ServiceState {
-        browser: BrowserAuth::new(crate::identity_http::browser_config(), &verifier).unwrap(),
-        verifier,
+        auth: Authentication::Oidc {
+            browser: Box::new(
+                BrowserAuth::new(crate::identity_http::browser_config(), &verifier).unwrap(),
+            ),
+            verifier,
+        },
         admission: Semaphore::new(0),
         bearer_challenge: HeaderValue::from_static("Bearer"),
         hosted: Some(Arc::new(hosted)),

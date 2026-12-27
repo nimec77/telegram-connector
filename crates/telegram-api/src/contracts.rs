@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 mod group_sends;
+#[cfg(feature = "service")]
+pub(crate) mod telegram_auth;
 pub use group_sends::{
     GroupSendContext, GroupSendError, GroupSendFailure, GroupSendGrant, GroupSendReceipt,
     GroupSendRequest, ReplaceGroupSendGrant,
