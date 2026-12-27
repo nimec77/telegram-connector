@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A separate [direct Telegram authentication mode](docs/hosted-services.md#direct-telegram-authentication) for the hosted API supports connector-owned QR and phone sign-in, identity-only handoff and revocable personal group permissions. OIDC remains the default. Sending requires explicit operator and owner approval.
+
 ## [0.37.0] - 2026-12-27
 
 ### Added

@@ -395,7 +395,13 @@ and safe recovery after uncertain delivery.
 
 ## Hosted services
 
-Run `telegram-api` and `telegram-mcp-http` as separate services. The API
+The default hosted mode uses OIDC. A separate API instance can offer
+[direct Telegram sign-in](docs/hosted-services.md#direct-telegram-authentication)
+for a website and its restricted personal writer. It needs a fresh private root
+and no external issuer. Sending stays off by default. Try the
+[offline consumer fixture](docs/fixtures/telegram-auth/README.md) without credentials.
+
+For OIDC, run `telegram-api` and `telegram-mcp-http` as separate services. The API
 owns the hosted sessions, account grants and live channel feed. The gateway
 exchanges caller credentials for scoped API access. The operator guide
 covers issuer registration, private storage, TLS termination, upload quotas

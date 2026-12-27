@@ -19,6 +19,13 @@ personal account, checks current membership and fails closed when sender or pare
 evidence is incomplete. Ordinary sending tools retain their existing posting identity
 and grant behavior. No MCP tool accepts the restricted scope.
 
+In [direct Telegram mode](hosted-services.md#direct-telegram-authentication),
+identity verification alone grants no messaging rights. Compare the context
+with the independently verified Telegram account. Ask the user to review the
+personal sender, selected group, exact text and immutable reply target before
+each submission. Clearing a grant or unlinking before enqueue blocks the send.
+Revocation cannot undo an already queued operation.
+
 Recover a lost response with `GET /v1/group-sends/{operation_id}`. Never replay the
 mutation automatically. A matched Telegram acknowledgement may lack independent
 author evidence. The reader must observe the author and parent before a downstream

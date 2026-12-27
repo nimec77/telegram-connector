@@ -12,7 +12,161 @@ Hosted MCP uses the `2026-07-28` Streamable HTTP revision. Both wire versions ar
 independent of the workspace release number. [REST OpenAPI contract](../crates/telegram-api/openapi/v1.yaml) ·
 [Stdio protocol versions](stdio-runtime.md)
 
+## Direct Telegram authentication
+
+Choose one mode per API process. Omitting `auth_mode` or setting it to
+`"oidc"` uses the original provider, browser callback, discovery and gateway
+routes described below. Missing OIDC settings or failed discovery stop startup.
+A separate `"telegram"` instance serves the connector-owned sign-in page and
+personal supergroup writer. It has no discovery, token exchange with an issuer,
+recording, broad API, upload or MCP routes. It can verify an identity while all
+sending is disabled. See the [OpenAPI operations](../crates/telegram-api/openapi/v1.yaml)
+and [executable consumer examples](fixtures/telegram-auth/README.md).
+
+### Start a disabled instance
+
+Build `telegram-api` from this revision with `--features service`. Run it as a
+separate service user with its own private JSON file, Telegram application
+credentials and **fresh, empty, encrypted volume**. Substitute the fictional
+application ID and hash locally. The API reads these two fields from the file.
+Only `secret_env` names an environment variable in this example.
+
+```json
+{
+  "auth_mode": "telegram",
+  "listen": "127.0.0.1:3100",
+  "telegram_auth": {
+    "public_origin": "https://connect.example.org",
+    "clients": {
+      "taxmax-web": {
+        "name": "TaxMax",
+        "redirect_uri": "https://taxmax.example.org/api/writer/callback",
+        "secret_env": "TAXMAX_CONNECTOR_CLIENT_SECRET"
+      }
+    }
+  },
+  "hosted": {
+    "telegram": {"api_id": 12345, "api_hash": "REPLACE_WITH_PRIVATE_APP_HASH"},
+    "data_root": "/var/lib/telegram-direct",
+    "registered_clients": ["taxmax-web"],
+    "group_text_clients": {"taxmax-web": []},
+    "eligible_groups": [],
+    "eligible_channels": [],
+    "sending_enabled": false
+  }
+}
+```
+
+Generate each backend secret independently from at least 32 random bytes,
+encoded as hex or unpadded base64url. Provision it in the backend and the API
+service environment. Keep secrets out of command lines and frontend bundles.
+Set the same client IDs in all three maps or lists. Reserve `telegram-owner`
+for the internal account page. Use one canonical HTTPS origin without a
+trailing slash and exact HTTPS callback URLs without user info, wildcard,
+query or fragment. Omit all OIDC settings, its secret and the dispatch key.
+Never provision another service's session or copy any recorder database.
+
+Run `telegram-api /private/path/direct.json` and check `GET /readyz` for 204.
+The process takes the exclusive root lock before checking the
+`telegram-direct.v1` marker and schema 5. Existing OIDC reader and writer roots
+remain on their own upgrade path. A mixed or partially restored root requires
+operator investigation. Never edit a marker or version to bypass this check.
+
+### HTTPS edge and login
+
+Use dedicated HTTPS origins. Terminate TLS at the trusted reverse proxy and
+allow only that proxy to reach the loopback listener. Enforce host and path
+allowlists, replace incoming `X-Real-IP` with the actual source, reject duplicate
+credentials, disable cross-origin access, request retries and caching, and
+suppress headers, bodies, query strings, identities and path parameters in logs.
+Bound headers, concurrent connections, request duration and body size at the
+edge. The application caps bodies at 16 KiB and uses `hosted.request_seconds`
+(default 30). Preserve CSP, no-referrer, no-store, cookie and Retry-After headers.
+
+| Edge | Allowed traffic |
+| --- | --- |
+| Public browser | GET `/account`, `/account.js`, `/account.css`, `/auth/telegram/start`. The account page calls the login, retain, decision, session, owner account, group picker, grant and unlink methods listed in OpenAPI. |
+| Private backend | Basic-authenticated POST to `/v1/telegram/transactions`, `/v1/telegram/token` and `/v1/telegram/revoke` over TLS. No browser Origin or cookies. Keep all three group-send routes blocked throughout disabled acceptance. |
+| Internal health check | GET `/readyz`. Deny all other paths and methods. |
+
+A transaction is valid for five minutes. Opening the one-time link binds
+the request to a host-only Secure, HttpOnly, SameSite=Lax attempt cookie and
+returns 303 to the clean account URL. Opening the link does not contact Telegram.
+The page reads the current step with same-origin fetch metadata. Every browser
+mutation needs the exact Origin and session-bound `X-CSRF-Token`. Limit starts
+to 12 per trusted source, four per browser, four completed proofs per owner
+and 128 starts per registered client in five minutes, with at most 128 pending
+attempts. Respect Telegram wait hints. Refreshing a page never requests a
+second code. Pending requests, browser sessions and codes expire on restart.
+
+On a desktop, choose QR and approve in a signed-in Telegram device. The server
+renders the [Telegram QR token](https://core.telegram.org/api/qr-login) locally.
+On one phone, open the same first-party page in a normal browser, enter a phone
+number with country code, then the code delivered by Telegram and any required
+two-step password. Unsupported delivery methods require a different supported
+client or QR. See [Telegram client login](https://core.telegram.org/api/auth).
+Never enter a code or password in TaxMax, a bot, a chat or a Mini App.
+
+After Telegram proves a complete personal self, the connector rotates to a
+separate owner cookie with a 15-minute maximum. Inspect the numeric ID before
+approving. Identity-only approval retires the temporary session unless the user
+explicitly kept it. A retained MTProto session permits broad account access.
+Retaining it and approving a named backend for selected groups are separate
+decisions. A second login verifies the previous active session before attaching
+to it. Replacing an invalid one requires confirmation, retires the previous
+generation and clears permissions. A mismatch gives a neutral error.
+
+### Application handoff and revocation
+
+The backend stores fresh state and an S256 verifier in the initiating website
+session. Use `sign_in` only from a signed-out session. Use `connect` with the
+current verified decimal Telegram ID for an existing user. Check state, callback
+and browser session once before exchange. On denial handle `access_denied`.
+On approval redeem the 60-second code once with the original callback and
+verifier. Validate the returned ID again. Preserve independent administrator
+role checks. See [OAuth security best practices](https://www.rfc-editor.org/rfc/rfc9700.html).
+For a Mini App, [validate launch data](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app)
+on the backend, use only the matching connection and open normal website
+onboarding if unlinked. Keep launch data and credentials out of URLs.
+
+`identity` returns an ID, empty groups and no reusable credentials. In a later
+separately approved writer deployment the master switch, stable dispatch key,
+client group map and deployment ceiling must all permit sending. The user must
+approve live joined supergroups. A successful `identity telegram.group_send`
+exchange yields only the restricted writer scope, exact groups, generation and
+revision. Use the [existing publication and recovery contract](#obtain-consent-and-send).
+Store credentials encrypted per account and backend. One family per client and
+generation has a five-minute access lifetime and a 30-day absolute limit.
+Serialize refresh requests. Each rotation invalidates the previous access token.
+Replaying a spent refresh token revokes the family. Reconnect on expiry, lost
+refresh response or the 20,000-rotation cap. A changed grant invalidates the old
+family. On restart, suspended, expired, removed or narrowed bindings lose access.
+
+* Browser logout ends the owner session. Website logout separately ends the
+  application session.
+* Disconnect one app from the owner page by replacing its grant with an empty
+  list and the expected generation and revision. The backend can also revoke
+  its own access or refresh token. Empty revocations work while sending is off.
+* Unlink retires the generation and removes all app access. The connector keeps
+  uncertain sessions for bounded remote logout attempts for up to 24 hours.
+  Retry delays start at 30 seconds and double up to an hour. A longer Telegram
+  wait takes precedence within the retention window, including across restart.
+  Check Telegram **Settings → Devices** and terminate any remaining session
+  manually, including after abandoned sign-in, device revocation or a crash.
+
+Rotate a backend secret by pausing new transactions, revoking existing families,
+updating its secret on both sides and restarting the isolated API. Rotating a
+Basic secret alone does not invalidate an issued bearer. For emergency removal,
+withdraw private routes and disable the client ceiling before restart. Keep the
+dispatch fingerprint key stable across ledger recovery. For rollback, withdraw
+native routes, revoke backend access, unlink retained sessions, verify Devices
+and restore the previous isolated, disabled OIDC writer with its original
+configuration. Preserve newer receipt history. Never copy a previous ledger
+over newer operations. The OIDC recorder and provider can remain unchanged.
+
 ## Identity provider and registrations
+
+The following setup uses the default OIDC mode.
 
 Use an HTTPS OpenID issuer with discovery, asymmetric JWT signing keys, authorization code with S256 PKCE and OAuth token exchange. Set distinct HTTPS resource identifiers for the API and the gateway, such as `https://service.example/v1` and `https://mcp.example/mcp`. The gateway requires the public `/mcp` path in its resource identifier. Access tokens use type `at+jwt`, an exclusive resource audience, and signed `iss`, `sub`, `client_id`, `scope`, `iat`, `exp` and `jti` claims. Pick `RS256`, `ES256` or `EdDSA` explicitly. Publish rotated keys under distinct `kid` values and overlap their availability until outstanding credentials expire. The signing key cache lasts five minutes and unknown-key refreshes are limited to one per five seconds. [JWT access tokens](https://www.rfc-editor.org/rfc/rfc9068.html)
 

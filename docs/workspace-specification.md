@@ -44,7 +44,19 @@ Expose an account-bound async operations facade above the existing injectable `T
 
 ## Hosted identity, linking, and operations
 
-**Service sign-in and delegation.** Use an existing OAuth authorization server with OIDC sign-in, HTTPS, and two resource audiences, API and MCP. Identify a service user by a stable internal key mapped from verified issuer and subject. Configure a common subject mapping where the provider uses pairwise identities. Use separate `telegram.read`, `telegram.send`, and `telegram.link` scopes. Bind the browser linking flow to the signed-in user with authorization code + PKCE, state, nonce, a secure HTTP-only session cookie and CSRF protection. Direct API clients present API-audience access tokens. The gateway validates the MCP audience and exchanges the incoming credential as an authenticated client for a short-lived API-audience token with the same user and at most the original scopes. The API independently validates issuer, signature, audience, expiry, scopes and account ownership. The gateway gets read/send scopes only. [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) · [OAuth token exchange](https://www.rfc-editor.org/rfc/rfc8693)
+**Authentication boundary.** One process selects one mode. The default is
+`oidc`. A separate [Telegram instance](hosted-services.md#direct-telegram-authentication)
+uses a dedicated encrypted root, a connector-hosted login and a one-use S256
+handoff to a registered backend. Only a fresh verified Telegram personal self
+can supply the canonical decimal subject under `urn:telegram-connector:direct:v1`.
+A pending generation cannot grant owner or writer access. Mark it recoverable
+before the first potentially authorizing operation. Require explicit retention
+and generation-bound consent before issuing a restricted writer credential.
+Recheck its family and grant under the final dispatch lock. Share the delivery
+ledger semantics with OIDC. Keep recording, generic operations, delegation and
+MCP outside the native router. No automatic fallback or identity migration.
+
+**OIDC service sign-in and delegation.** Use an existing OAuth authorization server with OIDC sign-in, HTTPS, and two resource audiences, API and MCP. Identify a service user by a stable internal key mapped from verified issuer and subject. Configure a common subject mapping where the provider uses pairwise identities. Use separate `telegram.read`, `telegram.send`, and `telegram.link` scopes. Bind the browser linking flow to the signed-in user with authorization code + PKCE, state, nonce, a secure HTTP-only session cookie and CSRF protection. Direct API clients present API-audience access tokens. The gateway validates the MCP audience and exchanges the incoming credential as an authenticated client for a short-lived API-audience token with the same user and at most the original scopes. The API independently validates issuer, signature, audience, expiry, scopes and account ownership. The gateway gets read/send scopes only. [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) · [OAuth token exchange](https://www.rfc-editor.org/rfc/rfc8693)
 
 Implement the identity integration through discovery and configuration. Prove it with a local test issuer, a registered OAuth client and an independent MCP client completing discovery, authorization and a real tool call. Document issuer URL, JWKS rotation, client registration/redirect URIs, exchange credentials and both audiences. Reject exchange results with a changed user or broader scope. A deployment can supply any provider that meets these capabilities. Named provider certification is a deployment choice.
 
