@@ -15,6 +15,8 @@ use crate::telegram::types::{
     TranscriptionOutcome,
 };
 use grammers_client::Client;
+#[cfg(feature = "recording-keepalive")]
+pub use grammers_mtsender::{HomeKeepalive, KeepaliveEvent};
 use grammers_session::storages::SqliteSession;
 use std::path::PathBuf;
 use std::sync::Arc;

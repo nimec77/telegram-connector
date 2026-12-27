@@ -3,6 +3,7 @@
 //! Unit of `client` (LM-2).
 
 use super::TelegramClient;
+use super::reader_session::{self, Mode};
 use crate::config::{SearchConfig, TelegramConfig};
 use crate::error::Error;
 use crate::telegram::timeout::with_timeout;
@@ -28,7 +29,7 @@ impl TelegramClient {
     /// Returns [`Error::Auth`] for session directory/open/migration failures.
     /// Does not prompt or perform interactive login.
     pub async fn new(config: &TelegramConfig, search: &SearchConfig) -> Result<Self, Error> {
-        Self::open(config, search, false).await
+        Self::open(config, search, Mode::Standard).await
     }
 
     /// Open a client whose single native update receiver is available for account streams.
@@ -42,13 +43,30 @@ impl TelegramClient {
         config: &TelegramConfig,
         search: &SearchConfig,
     ) -> Result<Self, Error> {
-        Self::open(config, search, true).await
+        Self::open(config, search, Mode::Streams).await
+    }
+
+    #[cfg(feature = "recording-keepalive")]
+    /// Open a streaming client with a keepalive control for its home connection.
+    ///
+    /// As with [Self::new_with_streams], the reader owns the channel checkpoints.
+    /// Pass a fresh control per account and retain a clone to apply later recording changes.
+    /// A new control keeps the default interval until the account starts recording.
+    ///
+    /// # Errors
+    /// Returns the same configuration and storage errors as [Self::new].
+    pub async fn new_with_recording_control(
+        config: &TelegramConfig,
+        search: &SearchConfig,
+        control: super::HomeKeepalive,
+    ) -> Result<Self, Error> {
+        Self::open(config, search, Mode::Recording(control)).await
     }
 
     async fn open(
         config: &TelegramConfig,
         search: &SearchConfig,
-        stream_enabled: bool,
+        mode: Mode,
     ) -> Result<Self, Error> {
         config.validate_media_limits().map_err(|_| {
             Error::InvalidInput(
@@ -61,8 +79,8 @@ impl TelegramClient {
 
         // Create sender pool
         tracing::info!("Creating sender pool...");
-        let pool =
-            super::reader_session::sender_pool(Arc::clone(&session), config.api_id, stream_enabled);
+        let stream_enabled = !matches!(mode, Mode::Standard);
+        let pool = reader_session::sender_pool(Arc::clone(&session), config.api_id, mode);
         let send_adapter = super::send_transport::FinalSendAdapter::new(pool.handle.thin.clone());
 
         // Create client before spawning runner (Client::new takes SenderPoolFatHandle)

@@ -14,6 +14,7 @@ use telegram_core::streams::{
     ChannelCheckpoint, DifferenceStart, ReaderCheckpoint, UpdateObserver, UpdatePosition,
     UpdateReceipt,
 };
+use telegram_core::telegram::client::HomeKeepalive;
 use telegram_core::{TelegramClient, UtcTimestamp};
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::time::Instant;
@@ -32,6 +33,7 @@ pub(super) struct Capture {
     channels: watch::Sender<Option<Vec<ChannelCheckpoint>>>,
     state: Mutex<CaptureState>,
     monitoring: AtomicBool,
+    keepalive: Option<(HomeKeepalive, u32)>,
     changed: Arc<Notify>,
     pending_journal_gap: Arc<AtomicBool>,
     // Shared only by on-demand photo reads. The observer never waits on this lock.
@@ -135,10 +137,18 @@ impl Capture {
                 last_membership_probe: Instant::now(),
             }),
             monitoring,
+            keepalive: None,
             changed,
             pending_journal_gap,
             avatar_retry_at: std::sync::Mutex::default(),
         }
+    }
+
+    #[must_use]
+    pub(super) fn with_keepalive(mut self, control: HomeKeepalive, seconds: u32) -> Self {
+        control.set_recording(self.is_monitoring().then_some(seconds));
+        self.keepalive = Some((control, seconds));
+        self
     }
 
     #[must_use]
@@ -199,10 +209,7 @@ impl Capture {
             .retain(|group| selected.contains_key(group));
         state.initially_joined.extend(joined);
         state.membership_epoch = state.membership_epoch.wrapping_add(1);
-        self.monitoring.store(
-            !state.active.is_empty() || !state.initially_joined.is_empty(),
-            Ordering::Release,
-        );
+        self.update_monitoring(&state);
         self.channels.send_replace(channel_selection(&selected));
         state.selected = selected;
         Ok(())
@@ -210,6 +217,16 @@ impl Capture {
 
     pub(super) fn is_monitoring(&self) -> bool {
         self.monitoring.load(Ordering::Acquire)
+    }
+
+    // Confirmed joins count during reader reconfiguration, until membership
+    // is lost or the owner removes those groups from the selection.
+    fn update_monitoring(&self, state: &CaptureState) {
+        let monitoring = !state.active.is_empty() || !state.initially_joined.is_empty();
+        self.monitoring.store(monitoring, Ordering::Release);
+        if let Some((control, seconds)) = &self.keepalive {
+            control.set_recording(monitoring.then_some(*seconds));
+        }
     }
 
     pub(super) async fn refresh_memberships(
@@ -314,7 +331,7 @@ impl Capture {
         state.gaps_before_rejoin.remove(&group);
         state.active.insert(group);
         state.membership_epoch = state.membership_epoch.wrapping_add(1);
-        self.monitoring.store(true, Ordering::Release);
+        self.update_monitoring(state);
         Ok(())
     }
 
@@ -330,9 +347,8 @@ impl Capture {
             state
                 .pending_suspensions
                 .insert(group, GapReason::UpstreamDisconnect);
-            self.monitoring
-                .store(!state.active.is_empty(), Ordering::Release);
         }
+        self.update_monitoring(state);
     }
 
     async fn flush_suspensions(&self, state: &mut CaptureState) -> Result<(), Error> {
@@ -482,10 +498,9 @@ impl UpdateObserver for Capture {
             state.active.insert(group);
             state.initially_joined.remove(&group);
         }
-        let monitoring = !state.active.is_empty();
         state.membership_epoch = state.membership_epoch.wrapping_add(1);
-        self.monitoring.store(monitoring, Ordering::Release);
-        if monitoring {
+        self.update_monitoring(&state);
+        if !state.active.is_empty() {
             self.pending_journal_gap.store(false, Ordering::Release);
         }
         Ok(())

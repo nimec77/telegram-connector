@@ -6,16 +6,25 @@ use grammers_session::types::{DcOption, PeerId, PeerInfo, UpdateState, UpdatesSt
 use grammers_session::{BoxFuture, Session};
 use std::sync::Arc;
 
-pub(super) fn sender_pool(
-    session: Arc<SqliteSession>,
-    api_id: i32,
-    stream_enabled: bool,
-) -> SenderPool {
-    if stream_enabled {
-        SenderPool::new(Arc::new(ReaderSession(session)), api_id)
-    } else {
-        SenderPool::new(session, api_id)
+pub(super) enum Mode {
+    Standard,
+    Streams,
+    #[cfg(feature = "recording-keepalive")]
+    Recording(super::HomeKeepalive),
+}
+
+pub(super) fn sender_pool(session: Arc<SqliteSession>, api_id: i32, mode: Mode) -> SenderPool {
+    if matches!(mode, Mode::Standard) {
+        return SenderPool::new(session, api_id);
     }
+    let pool = SenderPool::new(Arc::new(ReaderSession(session)), api_id);
+    #[cfg(feature = "recording-keepalive")]
+    if let Mode::Recording(control) = mode {
+        let mut pool = pool;
+        pool.runner.set_home_keepalive(control);
+        return pool;
+    }
+    pool
 }
 
 /// SDK dialog iteration writes speculative channel positions. The native
@@ -67,16 +76,24 @@ impl Session for ReaderSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{SqliteSession, sender_pool};
+    use super::{Mode, SqliteSession, sender_pool};
     use grammers_session::Session as _;
     use grammers_session::types::{ChannelState, UpdateState, UpdatesState};
     use std::sync::Arc;
 
     #[tokio::test]
     async fn sdk_dialog_heads_leave_hosted_reader_checkpoints_unchanged() {
-        for (stream_enabled, expected_pts) in [(true, 13), (false, 99)] {
+        for (mode, expected_pts) in [
+            (Mode::Streams, 13),
+            #[cfg(feature = "recording-keepalive")]
+            (
+                Mode::Recording(grammers_mtsender::HomeKeepalive::new(None)),
+                13,
+            ),
+            (Mode::Standard, 99),
+        ] {
             let session = Arc::new(SqliteSession::open(":memory:").await.expect("session"));
-            let pool = sender_pool(session.clone(), 1, stream_enabled);
+            let pool = sender_pool(session.clone(), 1, mode);
             session
                 .set_update_state(UpdateState::All(UpdatesState {
                     pts: 12,
