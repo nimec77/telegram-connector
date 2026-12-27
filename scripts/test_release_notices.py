@@ -6,6 +6,8 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+import release_notices
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "release_notices.py"
@@ -107,6 +109,22 @@ other-target-dep = { path = "../../other-target-dep" }
         self.assertEqual(result.stdout, "")
         self.assertIn("normal-dep 1.0.0", result.stderr)
         self.assertIn("license", result.stderr)
+
+    def test_qrcodegen_header_notice_is_scoped_to_reviewed_crate(self):
+        package = {
+            "name": "qrcodegen", "version": "1.8.0", "source": release_notices.CRATES_IO,
+            "manifest_path": str(self.root / "qr" / "Cargo.toml"),
+            "license": "MIT", "license_file": None, "repository": None,
+        }
+        self.write("qr/Cargo.toml", "")
+        notice = release_notices.package_notices(package)
+        self.assertIn("src/lib.rs", notice)
+        self.assertIn("Copyright (c) Project Nayuki", notice)
+        self.assertIn("Permission is hereby granted", notice)
+        self.assertIn("other dealings in the Software.", " ".join(notice.split()))
+        for change in ({"version": "1.8.1"}, {"source": None}):
+            with self.assertRaisesRegex(ValueError, "no primary license"):
+                release_notices.package_notices(package | change)
 
 
 if __name__ == "__main__":
