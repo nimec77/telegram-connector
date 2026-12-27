@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn expected() -> ExpectedSend {
     ExpectedSend {
+        personal_sender: None,
         random_id: 739,
         recipient: QualifiedRecipient::try_new(PeerNamespace::Channel, 91).expect("recipient"),
         saved_messages: false,
@@ -24,7 +25,7 @@ fn expected() -> ExpectedSend {
     }
 }
 
-fn short(id: i32, date: i32) -> tl::enums::Updates {
+pub(super) fn short(id: i32, date: i32) -> tl::enums::Updates {
     tl::types::UpdateShortSentMessage {
         out: true,
         id,
@@ -38,7 +39,7 @@ fn short(id: i32, date: i32) -> tl::enums::Updates {
     .into()
 }
 
-fn message(id: i32, date: i32, namespace: PeerNamespace) -> tl::enums::Message {
+pub(super) fn message(id: i32, date: i32, namespace: PeerNamespace) -> tl::enums::Message {
     // Hand-assembled minimal real TL message: out flag, no optional fields.
     let mut bytes = Vec::new();
     let mut write = |part: &[u8]| bytes.extend_from_slice(part);
@@ -689,4 +690,117 @@ async fn final_dispatch_gate_serializes_acceptance_and_revocation() {
         .expect("admitted dispatch");
     policy.0.store(false, Ordering::Release);
     assert_eq!(submitted.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn personal_group_send_receipt_rejects_contradictory_author_or_mapping() {
+    let expected_sender = crate::telegram::types::UserId::new(101).expect("sender");
+    let acknowledge = |random_id, namespace, sender: Option<tl::enums::Peer>, outgoing, reply| {
+        let mut raw = message(42, 1234, namespace);
+        let tl::enums::Message::Message(m) = &mut raw else {
+            unreachable!()
+        };
+        m.from_id = sender;
+        m.out = outgoing;
+        let mut expected = expected();
+        expected.personal_sender = Some(expected_sender);
+        expected.reply_to_message_id = reply;
+        map_ack(
+            full(
+                vec![
+                    mapping(random_id, 42),
+                    tl::types::UpdateNewChannelMessage {
+                        message: raw,
+                        pts: 1,
+                        pts_count: 1,
+                    }
+                    .into(),
+                ],
+                false,
+            ),
+            &expected,
+        )
+    };
+    let me = Some(tl::types::PeerUser { user_id: 101 }.into());
+    let channel = PeerNamespace::Channel;
+    assert!(acknowledge(739, channel, me.clone(), true, None).is_ok());
+    for result in [
+        acknowledge(
+            739,
+            channel,
+            Some(tl::types::PeerUser { user_id: 102 }.into()),
+            true,
+            None,
+        ),
+        acknowledge(
+            739,
+            channel,
+            Some(tl::types::PeerChannel { channel_id: 101 }.into()),
+            true,
+            None,
+        ),
+        acknowledge(739, channel, None, true, None),
+        acknowledge(739, channel, me.clone(), false, None),
+        acknowledge(739, PeerNamespace::Chat, me.clone(), true, None),
+        acknowledge(740, channel, me.clone(), true, None),
+        acknowledge(
+            739,
+            channel,
+            me.clone(),
+            true,
+            Some(crate::telegram::types::MessageId::new(812).expect("reply")),
+        ),
+    ] {
+        assert_eq!(
+            result.expect_err("uncertain personal delivery").kind(),
+            SendFailureKind::DeliveryUnknown
+        );
+    }
+    let mut expected = expected();
+    expected.personal_sender = Some(expected_sender);
+    assert_eq!(
+        map_ack(short(42, 1234), &expected)
+            .expect("short ack")
+            .message_id
+            .get(),
+        42
+    );
+}
+
+#[test]
+fn personal_group_send_identity_refusal_is_definitive_only_for_explicit_self() {
+    let refused = || {
+        InvocationError::Rpc(RpcError {
+            code: 400,
+            name: "SEND_AS_PEER_INVALID".into(),
+            value: None,
+            caused_by: None,
+        })
+    };
+    let mut expected = expected();
+    let failure = super::send_transport::classify_gated_error(refused(), &expected);
+    assert_eq!(failure.kind(), SendFailureKind::DeliveryUnknown);
+    expected.personal_sender = Some(crate::telegram::types::UserId::new(101).expect("sender"));
+    let failure = super::send_transport::classify_gated_error(refused(), &expected);
+    assert_eq!(failure.kind(), SendFailureKind::SendForbidden);
+}
+
+#[test]
+fn personal_group_send_loss_of_posting_rights_is_a_refusal() {
+    use super::send_transport::{ReadContext, classify_read_error};
+    for name in [
+        "USER_NOT_PARTICIPANT",
+        "CHAT_ADMIN_REQUIRED",
+        "CHAT_WRITE_FORBIDDEN",
+        "CHANNEL_PRIVATE",
+    ] {
+        let error = InvocationError::Rpc(RpcError {
+            code: 403,
+            name: name.into(),
+            value: None,
+            caused_by: None,
+        });
+        let failure = classify_read_error(error, ReadContext::PersonalGroup);
+        assert_eq!(failure.kind(), SendFailureKind::SendForbidden);
+    }
 }

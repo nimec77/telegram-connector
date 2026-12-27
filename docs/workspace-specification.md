@@ -80,6 +80,21 @@ checkpoints while serving channel subscriptions, and reports observed coverage g
 
 **Send grants.** The owner enables or revokes sending for a client on the account page. Once enabled, that client may send text or media to any supported destination the linked Telegram account can send to, including peers outside the client's read grants. The caller selects the recipient with each send. Apply this rule to both the direct API and the MCP gateway. Bind the send grant to the client and account generation, and check it at admission and immediately before final dispatch. Telegram enforces posting permissions at the destination. Revocation that races an already dispatched send follows the existing delivery-state contract.
 
+**Restricted personal group sends.** A dedicated confidential API client can request
+only `telegram.group_send`. The operator names eligible supergroups per registration.
+The owner grants a separate revisioned list for the active generation. Neither a
+recording choice nor a general send grant confers this capability. A listed client
+cannot use broad routes, uploads, delegated exchange or tools. The feature defaults off.
+
+The backend verifies the person's login, destination, draft and optional parent,
+then confirms a single operation. The API compares the expected generation,
+revision and numeric sender to the verified account. The core checks live membership,
+non-forum status, permitted personal identity and exact parent. Revalidate under the
+owner transition lock, durably mark the operation dispatching and enqueue once as
+self. Release the lock before awaiting Telegram. A lost acknowledgement is uncertain.
+The independent observer owns capture, replay and author evidence. No send advances
+a reader cursor. [Writer operations and recovery](hosted-services.md#personal-supergroup-writer)
+
 **Runtime.** Use a Tokio runtime per binary and a registry keyed by account and generation. Concurrent first requests share one client initialization. An active operation or subscription holds a lease. Evict idle clients, preserving account rate limits across eviction, and start conservatively after a service restart. Keep the number of accounts, in-flight calls, streams, queued bytes, downloads and CPU jobs bounded at both account and service level. Hold registry locks only while updating state. Reject saturated admission before Telegram charging. Unlink, shutdown, failed startup, and idle eviction must terminate the sender and update tasks and release capacity. Stop admission on shutdown and drain against one deadline. The gateway's liveness and the API's readiness must be checkable without contacting a user's Telegram account.
 
 ## HTTPS API and HTTP MCP
@@ -97,7 +112,9 @@ Publish a versioned OpenAPI contract, including status codes, scopes, request li
 | `GET /v1/channels/{id}/messages`, `POST /v1/messages/batch` | Paged channel history and bounded ID lookup. The history route supports the precise stream-to-history handoff below. A batch returns missing or omitted IDs explicitly. |
 | `GET /v1/events?channel_id=42&channel_id=73` | Authenticated live feed for one or more distinct joined broadcast channels. The public event contract follows below. |
 | Additional reads | Serve joined channel listing, info, channel resolution, message links, channel stats, discovery, media and transcription. Preserve existing operation-specific eligibility, limits, costs, and Premium checks. Media downloads require caller-bound authorization on each access. |
-| Hosted writes | Serve explicit opt-in text and media sends. Use `POST /v1/messages/send`, a bounded `POST /v1/uploads` returning a short-lived caller-owned handle, and `POST /v1/messages/send-media`. Require send scope, deployment enablement, and the active user's write grant. Enforce file type, size, expiry and quotas while streaming uploads. |
+| `GET` and `PUT /v1/account/group-send-grants/{client}` | Owner-only, conditional replacement of personal text consent. Empty lists revoke. |
+| `GET /v1/group-sends/context`, `POST /v1/group-sends`, `GET /v1/group-sends/{operation_id}` | Direct restricted bearer only. Obtain the consented sender and policy, submit a plain-text root or reply and recover the scoped result. |
+| General hosted writes | Serve explicit opt-in text and media sends. Use `POST /v1/messages/send`, a bounded `POST /v1/uploads` returning a short-lived caller-owned handle, and `POST /v1/messages/send-media`. Require send scope, deployment enablement, and the active user's write grant. Enforce file type, size, expiry and quotas while streaming uploads. |
 
 Return normal HTTP statuses with a stable error body such as `{"error":{"code":"rate_limited","retry_after_seconds":4}}`. Use 400 for malformed inputs, 401 for invalid credentials, 403 for insufficient scope, 404 for unavailable/foreign objects, 409 for account or linkage conflict, 413 for oversized input, 429 with `Retry-After` for quota, and 503/504 for upstream unavailability/deadline. Whole-operation failures differ from success with per-item errors. Redact upstream diagnostics. Carry send delivery state in errors, including `unknown` with `retryable=false` after ambiguous dispatch. Disable automatic retries for mutations at the gateway, proxy and API. A lost receipt does not authorize a resend. Document the lifetime and caller scope of any recovery facility before exposing it. [Existing receipt semantics](sending.md#receipts-charges-and-uncertain-delivery)
 

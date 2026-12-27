@@ -73,6 +73,7 @@ impl TelegramClient {
         let random_id = random_id()?;
         let body = prepare_text_request(request, &recipient, &targets, random_id).to_bytes();
         let expected = ExpectedSend {
+            personal_sender: None,
             random_id,
             recipient: recipient.identity,
             saved_messages: recipient.saved_messages,

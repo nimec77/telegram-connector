@@ -49,6 +49,20 @@ fn check_topic(
     Ok(())
 }
 
+// Preserve ambiguity until validation. A duplicate row, service action or
+// forum message is not a usable parent for an ordinary personal group reply.
+pub(super) fn personal_reply(mut rows: Vec<tl::enums::Message>) -> Option<tl::enums::Message> {
+    let [tl::enums::Message::Message(message)] = rows.as_slice() else {
+        return None;
+    };
+    if message.date <= 0
+        || matches!(&message.reply_to, Some(tl::enums::MessageReplyHeader::Header(header)) if header.forum_topic)
+    {
+        return None;
+    }
+    rows.pop()
+}
+
 fn check_reply(
     message: Option<&tl::enums::Message>,
     id: i32,

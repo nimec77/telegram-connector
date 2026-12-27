@@ -406,11 +406,17 @@ impl CredentialVerifier {
                 "telegram.read" => Scope::Read,
                 "telegram.send" => Scope::Send,
                 "telegram.link" => Scope::Link,
+                "telegram.group_send" => Scope::GroupSend,
                 // A gateway may only exchange scopes it can verify and narrow.
                 _ if claims.act.is_some() => return Err(AuthError::Forbidden),
                 _ => continue,
             };
             scopes.insert(scope);
+        }
+        if scopes.contains(&Scope::GroupSend)
+            && (!matches!(audience, Audience::Api) || claims.act.is_some() || scopes.len() != 1)
+        {
+            return Err(AuthError::Forbidden);
         }
         let kind = if let Some(actor) = claims.act {
             if !matches!(audience, Audience::Api)

@@ -62,7 +62,10 @@ async fn run() -> Result<(), &'static str> {
         println!("{USAGE}");
         return Ok(());
     }
-    let config = load_config(Path::new(&path))?;
+    let mut config = load_config(Path::new(&path))?;
+    if let Ok(key) = std::env::var("TELEGRAM_API_GROUP_SEND_KEY") {
+        config.hosted.set_group_send_key(SecretString::from(key));
+    }
     if !config.listen.ip().is_loopback() {
         return Err("The hosted API must bind to loopback behind an HTTPS proxy");
     }

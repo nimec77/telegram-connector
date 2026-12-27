@@ -47,6 +47,16 @@ impl ReadAccess {
         Self::verify(state, headers, Scope::Read, true).await
     }
 
+    pub(super) async fn direct_group_send(
+        state: &Arc<ServiceState>,
+        headers: &HeaderMap,
+    ) -> Result<Self, ApiError> {
+        if headers.contains_key(header::COOKIE) {
+            return Err(ApiError::new(ErrorCode::Unauthenticated));
+        }
+        Self::verify(state, headers, Scope::GroupSend, true).await
+    }
+
     async fn verify(
         state: &Arc<ServiceState>,
         headers: &HeaderMap,
@@ -60,7 +70,11 @@ impl ReadAccess {
         let authorization = async {
             let (identity, browser_headers, expiry) = if headers.contains_key(header::AUTHORIZATION)
             {
-                let identity = super::bearer_identity(state, headers).await?;
+                let identity = if scope == Scope::GroupSend {
+                    super::verified_bearer(state, headers).await?
+                } else {
+                    super::bearer_identity(state, headers).await?
+                };
                 let expiry = identity.expires_at();
                 (identity, None, expiry)
             } else if direct_bearer_only {
@@ -70,9 +84,14 @@ impl ReadAccess {
                 let expiry = owner.info.expires_at_unix;
                 (owner.identity, Some(headers.clone()), expiry)
             };
+            let permitted = if scope == Scope::GroupSend {
+                identity.scopes().len() == 1 && hosted.config.writer_enabled(identity.client_id())
+            } else {
+                hosted.authorized_client(identity.client_id())
+            };
             if (direct_bearer_only && identity.kind() != CredentialKind::Direct)
                 || !identity.scopes().contains(&scope)
-                || !hosted.authorized_client(identity.client_id())
+                || !permitted
             {
                 return Err(ApiError::new(ErrorCode::Forbidden));
             }
@@ -82,10 +101,14 @@ impl ReadAccess {
                 .active(principal.issuer(), principal.subject())
                 .await?
                 .ok_or(ApiError::new(ErrorCode::UnavailableResource))?;
-            let grant = hosted
-                .store
-                .grant(&generation, identity.client_id())
-                .await?;
+            let grant = if scope == Scope::GroupSend {
+                GrantSnapshot::default()
+            } else {
+                hosted
+                    .store
+                    .grant(&generation, identity.client_id())
+                    .await?
+            };
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| ApiError::new(ErrorCode::Unavailable))?;
@@ -205,6 +228,20 @@ impl ReadAccess {
         if let Some(headers) = &self.browser_headers {
             self.state.browser.owner_read(headers)?;
         }
+        if self.identity.scopes().contains(&Scope::GroupSend) {
+            let principal = self.identity.principal();
+            if self
+                .hosted
+                .store
+                .active(principal.issuer(), principal.subject())
+                .await?
+                .as_ref()
+                != Some(&self.generation)
+            {
+                return Err(ApiError::new(ErrorCode::UnavailableResource));
+            }
+            return Ok(());
+        }
         let grant = self
             .hosted
             .store
@@ -262,6 +299,7 @@ impl ReadAccess {
 
     pub(super) fn can_send(&self) -> bool {
         self.hosted.config.sending_enabled
+            && self.hosted.authorized_client(self.identity.client_id())
             && self.identity.scopes().contains(&Scope::Send)
             && self.grant.send_enabled
     }

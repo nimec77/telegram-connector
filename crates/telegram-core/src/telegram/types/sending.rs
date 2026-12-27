@@ -1,7 +1,7 @@
 //! Validated outgoing identities, content and safe delivery outcomes.
 
 use crate::UtcTimestamp;
-use crate::telegram::types::{MessageId, PeerNamespace, Username};
+use crate::telegram::types::{ChannelId, MessageId, PeerNamespace, UserId, Username};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -134,6 +134,70 @@ pub struct SendOptions {
     pub reply_to_message_id: Option<MessageId>,
     pub topic_id: Option<MessageId>,
     pub silent: bool,
+}
+
+/// One personal account's verbatim text for an ordinary supergroup.
+///
+/// The sender is a guard against session mismatch. It never selects a posting
+/// identity. Only the verified session's own user can be used.
+pub struct PersonalGroupText {
+    sender: UserId,
+    supergroup: ChannelId,
+    message: SendText,
+}
+
+impl std::fmt::Debug for PersonalGroupText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersonalGroupText").finish_non_exhaustive()
+    }
+}
+
+impl PersonalGroupText {
+    /// Constrain the request to one root or one exact reply with previews off.
+    ///
+    /// # Errors
+    /// Rejects invalid Telegram peer and reply IDs, blank text and more than
+    /// 4096 UTF-16 units before admission. Membership is checked at dispatch.
+    pub fn try_new(
+        sender: UserId,
+        supergroup: ChannelId,
+        reply_to_message_id: Option<MessageId>,
+        text: String,
+    ) -> Result<Self, SendFailure> {
+        use grammers_session::types::PeerId;
+        if PeerId::user(sender.get()).is_none() || PeerId::channel(supergroup.get()).is_none() {
+            return Err(SendFailure::not_sent(SendFailureKind::InvalidInput, None));
+        }
+        let recipient = QualifiedRecipient::try_new(PeerNamespace::Channel, supergroup.get())?;
+        let message = SendText {
+            options: SendOptions {
+                recipient: RecipientSpec::Peer(recipient),
+                reply_to_message_id,
+                topic_id: None,
+                silent: false,
+            },
+            text,
+            link_preview: false,
+        };
+        message.validate()?;
+        Ok(Self {
+            sender,
+            supergroup,
+            message,
+        })
+    }
+
+    pub(crate) fn sender(&self) -> UserId {
+        self.sender
+    }
+
+    pub(crate) fn supergroup(&self) -> ChannelId {
+        self.supergroup
+    }
+
+    pub(crate) fn message(&self) -> &SendText {
+        &self.message
+    }
 }
 
 /// A plain text send. Operation boundaries revalidate content and wire IDs.

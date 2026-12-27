@@ -250,9 +250,9 @@ fn success(sent: SentMessage) -> Response {
     })).into_response()
 }
 
-fn failure(error: SendFailure) -> Response {
+pub(super) fn failure_status(kind: SendFailureKind) -> StatusCode {
     use SendFailureKind as Kind;
-    let status = match error.kind() {
+    match kind {
         Kind::RecipientNotFound => StatusCode::NOT_FOUND,
         Kind::SendingDisabled | Kind::SendForbidden => StatusCode::FORBIDDEN,
         Kind::Unauthenticated => StatusCode::UNAUTHORIZED,
@@ -265,7 +265,11 @@ fn failure(error: SendFailure) -> Response {
         Kind::RateLimited | Kind::SendCapacityReached => StatusCode::TOO_MANY_REQUESTS,
         Kind::Timeout => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::SERVICE_UNAVAILABLE,
-    };
+    }
+}
+
+fn failure(error: SendFailure) -> Response {
+    let status = failure_status(error.kind());
     let retry = error.retry_after_seconds();
     let mut response = (
         status,

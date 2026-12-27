@@ -12,7 +12,7 @@ use grammers_client::peer::Peer;
 use grammers_client::tl;
 use grammers_mtsender::InvocationError;
 use grammers_session::Session as _;
-use grammers_session::types::{PeerId, PeerRef};
+use grammers_session::types::{PeerAuth, PeerId, PeerRef};
 use std::future::Future;
 
 pub(super) struct ResolvedRecipient {
@@ -22,6 +22,57 @@ pub(super) struct ResolvedRecipient {
     pub forum: bool,
     pub link_username: Option<Username>,
     is_self: bool,
+}
+
+impl ResolvedRecipient {
+    /// Require one fresh, full channel row for the exact requested supergroup.
+    /// A cached peer is only a capability to ask Telegram for this evidence.
+    pub(super) fn personal_group(id: i64, rows: &[tl::enums::Chat]) -> Result<Self, SendFailure> {
+        let forbidden = || SendFailure::not_sent(SendFailureKind::SendForbidden, None);
+        let [row @ tl::enums::Chat::Channel(group)] = rows else {
+            return Err(forbidden());
+        };
+        if group.id != id
+            || !super::ops_groups::joined_group(row)
+            || group.date <= 0
+            || group.forum
+            || group.gigagroup
+            || group
+                .send_paid_messages_stars
+                .is_some_and(|stars| stars > 0)
+            || (group.creator && group.admin_rights.is_none())
+            || group
+                .admin_rights
+                .as_ref()
+                .is_some_and(|tl::enums::ChatAdminRights::Rights(rights)| rights.anonymous)
+            || [
+                group.banned_rights.as_ref(),
+                group.default_banned_rights.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|tl::enums::ChatBannedRights::Rights(rights)| {
+                rights.view_messages || rights.send_messages || rights.send_plain
+            })
+        {
+            return Err(forbidden());
+        }
+        let hash = group
+            .access_hash
+            .filter(|hash| *hash != 0)
+            .ok_or_else(forbidden)?;
+        Ok(Self {
+            reference: PeerRef {
+                id: PeerId::channel(id).ok_or_else(forbidden)?,
+                auth: PeerAuth::from_hash(hash),
+            },
+            identity: QualifiedRecipient::try_new(PeerNamespace::Channel, id)?,
+            saved_messages: false,
+            forum: false,
+            link_username: None,
+            is_self: false,
+        })
+    }
 }
 
 impl std::fmt::Debug for ResolvedRecipient {

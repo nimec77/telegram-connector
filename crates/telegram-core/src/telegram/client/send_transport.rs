@@ -42,6 +42,7 @@ pub(super) fn random_id() -> Result<i64, SendFailure> {
 #[derive(Clone, Copy)]
 pub(super) enum ReadContext {
     Recipient,
+    PersonalGroup,
     ReplyTarget,
     TopicTarget,
 }
@@ -62,7 +63,7 @@ pub(super) fn classify_read_error(error: InvocationError, context: ReadContext) 
         return SendFailure::not_sent(SendFailureKind::Unavailable, None);
     };
     let missing = match context {
-        ReadContext::Recipient => SendFailureKind::RecipientNotFound,
+        ReadContext::Recipient | ReadContext::PersonalGroup => SendFailureKind::RecipientNotFound,
         ReadContext::ReplyTarget | ReadContext::TopicTarget => SendFailureKind::InvalidReplyTarget,
     };
     let kind = match (rpc.code, rpc.name.as_str()) {
@@ -73,6 +74,15 @@ pub(super) fn classify_read_error(error: InvocationError, context: ReadContext) 
             401,
             "AUTH_KEY_UNREGISTERED" | "SESSION_REVOKED" | "SESSION_EXPIRED" | "USER_DEACTIVATED",
         ) => SendFailureKind::Unauthenticated,
+        (
+            400..=499,
+            "USER_NOT_PARTICIPANT"
+            | "CHAT_ADMIN_REQUIRED"
+            | "CHAT_WRITE_FORBIDDEN"
+            | "CHANNEL_PRIVATE"
+            | "USER_BANNED_IN_CHANNEL"
+            | "CHAT_SEND_PLAIN_FORBIDDEN",
+        ) if matches!(context, ReadContext::PersonalGroup) => SendFailureKind::SendForbidden,
         (
             400..=499,
             "PEER_ID_INVALID"
@@ -124,6 +134,17 @@ where
             map_ack(updates, &prepared.expected)
         })
         .await
+}
+
+pub(super) fn classify_gated_error(error: InvocationError, expected: &ExpectedSend) -> SendFailure {
+    if expected.personal_sender.is_some()
+        && let InvocationError::Rpc(rpc) = &error
+        && rpc.code == 400
+        && rpc.name == "SEND_AS_PEER_INVALID"
+    {
+        return SendFailure::not_sent(SendFailureKind::SendForbidden, None);
+    }
+    classify_final_error(error)
 }
 
 pub(super) fn classify_final_error(error: InvocationError) -> SendFailure {
@@ -249,7 +270,7 @@ where
                 std::task::Poll::Ready(result) => result,
                 std::task::Poll::Pending => request.await,
             };
-            response.map_err(classify_final_error)
+            response.map_err(|error| classify_gated_error(error, &prepared.expected))
         })
         .await?;
     deadline

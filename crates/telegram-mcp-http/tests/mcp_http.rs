@@ -1236,3 +1236,27 @@ async fn direct_and_gateway_requests_share_hosted_account_budget() {
         );
     }
 }
+
+#[tokio::test]
+async fn group_send_bearer_cannot_list_or_invoke_gateway_tools() {
+    let fixture = Fixture::start().await;
+    for audience in [API, MCP] {
+        let mut claim = claims(&fixture.issuer, "writer", audience);
+        claim["scope"] = json!("telegram.group_send");
+        let token = signed(claim);
+        for (method, params) in [
+            ("tools/list", json!({})),
+            (
+                "tools/call",
+                json!({"name":"send_message","arguments":{"text":"private"}}),
+            ),
+        ] {
+            let response = fixture.rpc(&token, method, params).send().await.unwrap();
+            assert!(matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ));
+        }
+    }
+    assert_eq!(fixture.api.capabilities.load(Ordering::SeqCst), 0);
+}

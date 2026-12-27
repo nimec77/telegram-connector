@@ -2,6 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+mod group_sends;
+pub use group_sends::{
+    GroupSendContext, GroupSendError, GroupSendFailure, GroupSendGrant, GroupSendReceipt,
+    GroupSendRequest, ReplaceGroupSendGrant,
+};
 pub mod groups;
 
 /// Maximum original attachment size accepted by hosted file handles and MCP resource reads.
@@ -68,6 +73,9 @@ pub enum Scope {
     /// Send under an enabled account grant.
     #[serde(rename = "telegram.send")]
     Send,
+    /// Direct API personal text, limited to explicitly granted supergroups.
+    #[serde(rename = "telegram.group_send")]
+    GroupSend,
     /// Manage linking and grants using a first-party browser session.
     #[serde(rename = "telegram.link")]
     Link,

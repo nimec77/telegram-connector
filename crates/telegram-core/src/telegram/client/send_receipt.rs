@@ -3,11 +3,12 @@
 use crate::telegram::types::sending::{
     ContentKind, QualifiedRecipient, SendFailure, SentMessage, SubmittedMedia,
 };
-use crate::telegram::types::{MessageId, PeerNamespace};
+use crate::telegram::types::{MessageId, PeerNamespace, UserId};
 use grammers_client::tl;
 
 pub(super) struct ExpectedSend {
     pub random_id: i64,
+    pub personal_sender: Option<UserId>,
     pub recipient: QualifiedRecipient,
     pub saved_messages: bool,
     pub content_kind: ContentKind,
@@ -22,7 +23,13 @@ pub(super) fn map_ack(
     expected: &ExpectedSend,
 ) -> Result<SentMessage, SendFailure> {
     let (id, date) = match updates {
-        tl::enums::Updates::UpdateShortSentMessage(short) => (short.id, short.date),
+        // A short acknowledgement has no author field. Only the observer can
+        // establish who appeared in the conversation.
+        tl::enums::Updates::UpdateShortSentMessage(short)
+            if expected.personal_sender.is_none() || short.out =>
+        {
+            (short.id, short.date)
+        }
         tl::enums::Updates::Updates(full) => matched_message(&full.updates, expected)?,
         tl::enums::Updates::Combined(full) => matched_message(&full.updates, expected)?,
         _ => return Err(SendFailure::unknown()),
@@ -75,6 +82,14 @@ fn matched_message(
             continue;
         }
         if message.date <= 0 || date.is_some_and(|date| date != message.date) {
+            return Err(SendFailure::unknown());
+        }
+        if let Some(sender) = expected.personal_sender
+            && (!message.out
+                || message.post
+                || message.post_author.is_some()
+                || !matches!(&message.from_id, Some(tl::enums::Peer::User(user)) if user.user_id == sender.get()))
+        {
             return Err(SendFailure::unknown());
         }
         if !matches_options(message, expected) {

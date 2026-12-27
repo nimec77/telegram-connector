@@ -185,7 +185,7 @@ impl TelegramClient {
         .await
     }
 
-    async fn group_input_channel(
+    pub(super) async fn group_input_channel(
         &self,
         peer: PeerId,
     ) -> Result<Option<tl::enums::InputChannel>, Error> {

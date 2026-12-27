@@ -5,12 +5,41 @@ use crate::error::Error;
 use crate::rate_limiter::RateLimiterTrait;
 use crate::telegram::sending::{DispatchGate, SendDeadline, SendStage};
 use crate::telegram::types::sending::{
-    PreparedMediaSend, SendFailure, SendFailureKind, SendText, SentMessage,
+    PersonalGroupText, PreparedMediaSend, SendFailure, SendFailureKind, SendText, SentMessage,
 };
 use crate::telegram::{TelegramClient, TelegramClientTrait};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 impl<R: RateLimiterTrait> AccountOperations<TelegramClient, R> {
+    /// Charge the linked account once, then verify the current personal
+    /// sender, group and reply under the original operation deadline. The
+    /// caller reserves capacity before entry and authorizes final submission.
+    ///
+    /// # Errors
+    /// Returns a safe refusal or unknown delivery after ambiguous submission.
+    /// Never automatically repeat an uncertain send.
+    pub async fn send_personal_group_text(
+        &self,
+        request: &PersonalGroupText,
+        context: &OperationContext,
+        gate: &dyn DispatchGate,
+        cost: u32,
+    ) -> Result<SentMessage, SendFailure> {
+        request.message().validate()?;
+        let deadline = SendDeadline::at(context.deadline());
+        let gate = TrackingGate {
+            gate,
+            submitted: AtomicBool::new(false),
+        };
+        let operation = async {
+            self.charge_send(cost, deadline).await?;
+            self.client
+                .send_personal_gated(request, deadline, &gate)
+                .await
+        };
+        until_cancelled(context, &gate, operation).await
+    }
+
     /// Validate and charge one outgoing message, then apply the final gate.
     ///
     /// # Errors

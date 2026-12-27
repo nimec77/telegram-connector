@@ -206,7 +206,7 @@ or at credential expiry. Opening it checks the current grant and channel access.
 MCP clients call `download_message_file` with the same arguments, then read the
 returned `data.resource_uri` using `resources/read` and base64-decode the blob.
 
-Sending requires `hosted.sending_enabled`, the originating client's account-generation `send_enabled` grant and an API or MCP credential with `telegram.send`. A send-only client can target any supported peer writable by that linked account, including a peer outside its read grant. Choose the recipient per call. Send plain text with `POST /v1/messages/send` or the MCP `send_message` tool.
+General-purpose sending requires `hosted.sending_enabled`, the originating client's account-generation `send_enabled` grant and an API or MCP credential with `telegram.send`. A send-only client can target any supported peer writable by that linked account, including a peer outside its read grant. Choose the recipient per call. Send plain text with `POST /v1/messages/send` or the MCP `send_message` tool.
 
 ```json
 {"recipient":{"kind":"peer","namespace":"channel","id":"42"},"text":"Build complete."}
@@ -219,6 +219,149 @@ For media, stage raw bytes with `POST /v1/uploads` and a matching Content-Type. 
 ```
 
 A successful send returns the chosen recipient, UTC date and message ID. Read failures can be retried according to their code and `Retry-After`. For a send failure, inspect `error.delivery` in REST or `error.delivery_state` in MCP. `not_sent` confirms no delivery. `unknown` is nonretryable. After an interrupted response, confirm delivery in Telegram before deciding whether to send again.
+
+## Personal supergroup writer
+
+This optional API is for a confidential backend that confirms **one exact draft,
+one destination and one personal account** with the person before each action.
+Leave the monitoring deployment read-only. Use a separate API process, private
+encrypted data root and session per linked person. Never copy an observer session
+or its peer access data. The [OpenAPI contract](../crates/telegram-api/openapi/v1.yaml)
+and [offline TaxMax examples](fixtures/group-sends/README.md) cover the five routes.
+There is no corresponding gateway or stdio tool.
+
+### Register and isolate the writer
+
+1. Register the owner browser for linking and a **different** confidential direct
+   client for the backend. Require the API resource, authorization code flow,
+   S256 PKCE, one-time state and exact redirects. Issue only `telegram.group_send`
+   among connector scopes to this client. Do not exchange these tokens. Verify
+   the stable issuer and subject match the browser login, including any configured
+   `subject_claim`. Protect each user's credentials separately on the backend.
+   Keep them out of the browser, bot and Mini App.
+2. Use an operator-controlled writer configuration. The following fictional
+   fragment belongs inside `hosted`. Keep the existing Telegram, identity and
+   data-root settings private. Omission of the map disables the capability.
+   An empty group set suspends one registration while preserving its restriction.
+
+   ```json
+   {
+     "registered_clients": ["telegram-account", "taxmax-group-writer"],
+     "sending_enabled": true,
+     "eligible_groups": ["supergroup:42"],
+     "group_text_clients": {"taxmax-group-writer": ["supergroup:42"]},
+     "group_send_generation_limit": 500,
+     "group_send_instance_limit": 50000
+   }
+   ```
+
+3. Supply `TELEGRAM_API_GROUP_SEND_KEY` through secret management. Generate at
+   least 32 independent random bytes and encode them as hex. Keep the same value
+   across restarts and protect its backup separately. The service checks a minimum
+   length of 32 bytes and binds the key to the ledger. A missing or changed key
+   blocks an enabled writer. Embedders call `HostedConfig::set_group_send_key`.
+4. Check that the browser cannot obtain a send token and no broad clients or
+   historic broad grants can write on this instance. A listed writer cannot use
+   ordinary grants, reads, uploads, linking or delegated tools, even with an older
+   token. The master switch also controls ordinary sending for other clients.
+   Revoke old credentials and grants before removing or repurposing a client ID.
+   Exclude request bodies, headers, addresses, path identifiers and OAuth data
+   from access logs and traces. Disable automatic mutation retries at every hop.
+
+### Obtain consent and send
+
+Use the HTTPS owner page to link the account and select **Personal group messages**.
+The owner sees that the server holds a broader Telegram session and that the app
+can see the numeric Telegram ID and post as that user. Nothing starts selected.
+The owner can review `GET /v1/account/group-send-grants/{client}` and PUT a full
+replacement with generation and expected revision using the owner cookie, Origin
+and CSRF header. The initial revision is zero. An empty replacement revokes access
+and advances the revision, including when Telegram's directory is unavailable.
+Each client can select up to 20 distinct canonical supergroups within the operator
+map and any `eligible_groups` ceiling. Recording and reading remain separate.
+
+Use one direct bearer in the Authorization header for the next three routes.
+Omit cookies and query strings. Use JSON within the 16 KiB request cap.
+
+| Call | Backend obligation |
+| --- | --- |
+| `GET /v1/group-sends/context` | Compare the consented `telegram_user_id` with the independently verified login ID. Invalidate a mismatched pairing. The snapshot provides the current generation, revision and permitted groups. |
+| `POST /v1/group-sends` | Supply the confirmed operation ID, expected generation, revision, verified personal ID, one group and exact plain text. Omit the reply field for a root. A reply requires a positive integer message ID in this supergroup. |
+| `GET /v1/group-sends/{operation_id}` | Recover an outcome under the same principal, client and generation with continued access to the original group. After any missing, malformed or timed-out response, query this endpoint even if no acknowledgement arrived. |
+
+Before submission, persist one ID per confirmed intent across double clicks.
+Use current Unix seconds, a hyphen and 32 lowercase hex digits from 16 random
+bytes. New IDs must be at most 120 seconds old and at most 30 seconds ahead.
+Check the verified ride, author and parent in the backend. Never trust a sender,
+destination or reply supplied directly by an untrusted frontend. Use CSRF and
+Origin checks, verify Mini App credentials and disable writes in preview.
+
+The connector verifies the live session's own user ID, joined non-forum supergroup,
+posting identity and reply target under a single deadline. It explicitly selects
+self. Unsupported, ambiguous, paid or anonymous posting stays unavailable. No
+media, formatting, previews, splitting or scheduled posting is available here.
+Text must be nonblank and at most 4,096 UTF-16 units. The application is responsible
+for asking the user to confirm each send.
+
+### Recover an outcome
+
+| HTTP result | Action |
+| --- | --- |
+| 200, `sent` | Save the group, message ID, parent and UTC date. Wait for the independent observer before recognizing any ride action. |
+| 202, `pending` | Keep the action disabled. Poll status using `Retry-After`. |
+| Stored `not_sent` | Respect any wait hint. Only a new, explicit user action can start another operation. |
+| 503, `delivery_unknown` | Stop. Reconcile with independent evidence. Never retry, generate a replacement ID or post through another path automatically. |
+| 409 | The preconditions are stale or this ID was used for different input. Refresh context and check the original status. |
+| 401, 403 or 404 | Check credentials, consent and generation. Denial, expiry or absence of evidence cannot establish non-delivery. |
+
+A stored refusal might look like this.
+
+```json
+{"operation_id":"1798329600-6b8238aa3af34bbf9b04a1fa5851343c","error":{"code":"rate_limited","delivery":"not_sent","retryable":true,"retry_after_seconds":11}}
+```
+
+An interrupted dispatch can instead yield the following result.
+
+```json
+{"operation_id":"1798329600-6b8238aa3af34bbf9b04a1fa5851343c","error":{"code":"delivery_unknown","delivery":"unknown","retryable":false}}
+```
+
+Correlate receipt integers as decimal strings with the observer's group and message
+ID. Verify personal author, local parent and the ride projection in either arrival
+order. Keep a capture gap distinct from a parser rejection or an ambiguous send.
+Text and time alone cannot establish delivery or selection.
+
+### Migrate, suspend and recover the writer
+
+Stop admissions and verify an encrypted consistent backup of the writer root and
+key. Rehearse startup on a disposable copy. A nonempty restricted client map
+migrates the hosted **accounts.db** from schema 3 to 4 under the exclusive root
+lock. Existing links, broad grants and recording revisions survive. New restricted
+consent starts empty. Readers without this map stay on their existing account
+schema. The group journal has a separate schema 4 and unchanged migration policy.
+Keep v3 binaries away from migrated roots.
+
+The ledger binds each owner, client and operation to a keyed fingerprint of the
+request. It stores minimal context and outcome evidence without drafts or tokens.
+At most one application dispatch is allowed under a stable clock, private key and
+single authoritative ledger. Never move the clock backward. A rollback behind
+the recorded clock floor blocks writes. A forward jump can expire evidence early.
+Terminal records expire after 24 hours. Each maintenance pass prunes at most 500.
+Pending operations are never evicted for space. Full quotas return 429. Defaults
+are 500 records per generation and 50,000 per instance. In-flight workers use
+the configured admission bound, the original request deadline and up to 30 more
+seconds for storage. Shutdown retains the shared ten-second drain limit. On
+restart an abandoned reservation becomes `not_sent` and an orphaned dispatch
+becomes `unknown`. There is no resend queue.
+
+For a disconnect, revoke the app's grant and its OAuth credentials. Full unlink
+retires the Telegram generation for all clients. Check Telegram Settings → Devices
+for remaining sessions. To suspend the writer, stop admission, revoke grants and
+tokens, drain, disable sending and retain restricted registrations with empty
+lists. Preserve the ledger and key for reconciliation. Stop on any incorrect
+sender or destination, suspected duplicate or data exposure. Fix forward with
+writes disabled. Never restore an earlier ledger over later operations, revive
+revoked sessions or roll back the reader journal to recover a writer.
 
 ## Consume live posts and recover a gap
 

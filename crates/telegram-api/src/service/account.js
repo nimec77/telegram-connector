@@ -15,6 +15,8 @@
   const known = { channels: new Map(), groups: new Map() };
   const channelPage = { kind: 'channels' }, groupPage = { kind: 'groups' }, recordPage = { kind: 'groups' };
   let directorySequence = 0, recording, recordRequest;
+  const writerPage = { kind: 'groups' };
+  let writers = [], writer;
   let activeSection = 'settings';
 
   function message(error) {
@@ -78,7 +80,7 @@
   }
 
   function clearDirectory() {
-    for (const page of [channelPage, groupPage, recordPage]) resetPage(page);
+    for (const page of [channelPage, groupPage, recordPage, writerPage]) resetPage(page);
     known.channels.clear();
     known.groups.clear();
   }
@@ -109,6 +111,7 @@
     el('link-next').disabled = el('restart').disabled = el('unlink').disabled = false;
     clearGrant();
     clearRecording();
+    setWriters([]);
     clearDirectory();
     reader.reset();
     activeSection = 'settings';
@@ -198,6 +201,7 @@
       show('retire', true);
     }
     if (linked) {
+      setWriters(data.group_send_clients ?? []);
       header('Connected', 'Read conversation messages and manage client access.', true);
       el('client').value = session.client_id;
       show('manage', true);
@@ -385,6 +389,7 @@
       if (request !== grantRequest) return;
       if (accountGeneration && accountGeneration !== snapshot.generation) {
         clearRecording();
+        setWriters([]);
         clearDirectory();
         reader.reset();
       }
@@ -539,9 +544,9 @@
     }
   };
 
-  function renderPage(page, listId, pagerId, statusId, values, change, limit = Infinity) {
+  function renderPage(page, listId, pagerId, statusId, values, change, limit = Infinity, allowed) {
     const { kind, offset, rows, total, request, error } = page;
-    const items = rows.map(ref => {
+    const items = rows.filter(ref => !allowed || allowed.includes(ref)).map(ref => {
       const peer = known[kind].get(ref);
       const details = node('span', '', '');
       details.append(node('span', '', peer.name || ref),
@@ -580,8 +585,104 @@
     const count = total + ' joined ' + (total === 1 ? kind.slice(0, -1) : kind);
     const range = rows.length ? (rows.length === total ? count : (offset + 1) + '–' + (offset + rows.length) + ' of ' + count)
       : total ? 'This page is empty. Refresh to start again.' : 'No joined ' + kind + '.';
-    write(statusId, request ? 'Loading ' + kind + '…' : error || (total === undefined ? '' : range));
+    const note = allowed && !items.length ? ' No permitted groups on this page.' : '';
+    write(statusId, request ? 'Loading ' + kind + '…' : error || (total === undefined ? '' : range + note));
   }
+
+  function clearWriter() {
+    writer = undefined;
+    resetPage(writerPage);
+    el('writer').disabled = el('writer-form').inert = false;
+    el('writer-save').disabled = true;
+    show('writer-form', false);
+    for (const id of ['writer-chips', 'writer-pick', 'writer-pager']) el(id).replaceChildren();
+    for (const id of ['writer-status', 'writer-error', 'writer-page-status']) write(id, '');
+  }
+
+  function setWriters(clients) {
+    clearWriter();
+    writers = clients;
+    const options = writers.map(client => {
+      const option = node('option', '', client.name ? client.name + ' (' + client.id + ')' : client.id);
+      option.value = client.id;
+      return option;
+    });
+    if (options.length) {
+      const prompt = node('option', '', 'Choose an app');
+      prompt.value = '';
+      options.unshift(prompt);
+    }
+    el('writer').replaceChildren(...options);
+    el('writer').value = '';
+    show('group-send-panel', options.length > 0);
+  }
+
+  function renderWriter() {
+    if (!writer?.snapshot) return;
+    const { groups, snapshot, client, saving } = writer;
+    chips('writer-chips', 'groups', groups, renderWriter, 'writer');
+    if (client.group_refs.length) {
+      renderPage(writerPage, 'writer-pick', 'writer-pager', 'writer-page-status', groups,
+        renderWriter, 20, client.group_refs);
+    } else write('writer-page-status', 'Sending is paused. You can still remove permissions.');
+    el('writer-save').disabled = saving || (groups.size === snapshot.group_refs.length
+      && snapshot.group_refs.every(ref => groups.has(ref)));
+  }
+
+  function writerFailure(error) {
+    clearWriter();
+    el('writer').value = '';
+    write('writer-error', message(error) + ' Choose the app again to reload permissions.');
+    return reconcileWriteError(error);
+  }
+
+  el('writer').onchange = async () => {
+    if (!linked || writer?.saving || activeSection !== 'settings') return;
+    clearWriter();
+    const client = writers.find(item => item.id === el('writer').value);
+    if (!client) return;
+    const path = '/v1/account/group-send-grants/' + encodeURIComponent(client.id);
+    const current = writer = { client, path, saving: false };
+    write('writer-status', 'Loading sending permissions…');
+    try {
+      const snapshot = await api(path);
+      if (writer !== current) return;
+      if (snapshot.generation !== accountGeneration) return recheckAccount();
+      if (!Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0 || !Array.isArray(snapshot.group_refs)) {
+        throw new Error('Invalid sending permissions');
+      }
+      Object.assign(current, { snapshot, groups: new Set(snapshot.group_refs) });
+      write('writer-status', '');
+      show('writer-form', true);
+      renderWriter();
+      if (client.group_refs.length) await loadPage(writerPage, 0, 'writer-pager');
+    } catch (error) {
+      if (writer === current) await writerFailure(error);
+    }
+  };
+
+  el('writer-form').onsubmit = async event => {
+    event.preventDefault();
+    if (!writer?.snapshot || writer.saving || el('writer-save').disabled || activeSection !== 'settings') return;
+    const current = writer;
+    const { snapshot, groups, path } = current;
+    if (snapshot.generation !== accountGeneration) return recheckAccount();
+    current.saving = el('writer').disabled = el('writer-form').inert = el('writer-save').disabled = true;
+    write('writer-status', 'Saving sending permissions…');
+    try {
+      const updated = await api(path, 'PUT', { generation: snapshot.generation,
+        expected_revision: snapshot.revision, group_refs: [...groups] });
+      if (writer !== current) return;
+      if (updated.generation !== accountGeneration) return recheckAccount();
+      current.snapshot = updated;
+      current.groups = new Set(updated.group_refs);
+      current.saving = el('writer').disabled = el('writer-form').inert = false;
+      renderWriter();
+      write('writer-status', 'Sending permissions saved.');
+    } catch (error) {
+      if (writer === current) await writerFailure(error);
+    }
+  };
 
   function renderRecording() {
     if (!recording) return;
@@ -597,6 +698,7 @@
     if (draft) renderSelection();
     else if (loadedGrant) renderSummary();
     renderRecording();
+    renderWriter();
   }
 
   async function recheckAccount(keepEdits = false) {
@@ -654,7 +756,15 @@
       Object.assign(page, { rows: refs, offset, total: data.total });
     } catch (error) {
       if (request !== page.request) return;
-      if ([403, 404, 409].includes(error.status)) { await recheckAccount(); return; }
+      if ([403, 404, 409].includes(error.status)) {
+        // A missing directory must not prevent removing grants on the same link.
+        const current = writer;
+        await recheckAccount(page === writerPage);
+        if (page === writerPage && current && current === writer) {
+          write('writer-error', 'Groups unavailable. You can still remove permissions.');
+        }
+        return;
+      }
       page.error = message(error);
     } finally {
       if (request === page.request) {

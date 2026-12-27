@@ -3321,6 +3321,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "grammers-client",
+ "hmac",
  "jsonwebtoken",
  "libsql",
  "reqwest",
