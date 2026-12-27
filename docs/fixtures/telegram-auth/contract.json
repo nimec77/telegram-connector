@@ -1,0 +1,41 @@
+{
+  "origin": "https://connect.example.org",
+  "client_id": "taxmax-web",
+  "app": "TaxMax",
+  "redirect_uri": "https://taxmax.example.org/api/writer/callback",
+  "sign_in": {
+    "purpose": "sign_in",
+    "scope": "identity"
+  },
+  "connect": {
+    "purpose": "connect",
+    "scope": "identity",
+    "expected_telegram_user_id": "101"
+  },
+  "writer": {
+    "purpose": "connect",
+    "scope": "identity telegram.group_send",
+    "expected_telegram_user_id": "101"
+  },
+  "identity_result": {
+    "telegram_user_id": "101",
+    "scope": "identity",
+    "group_refs": [],
+    "sending_enabled": false
+  },
+  "grant": {
+    "generation": "0123456789abcdef0123456789abcdef",
+    "expected_revision": 0,
+    "group_refs": ["supergroup:42"]
+  },
+  "writer_result": {
+    "telegram_user_id": "101",
+    "scope": "telegram.group_send",
+    "sending_enabled": true,
+    "generation": "0123456789abcdef0123456789abcdef",
+    "revision": 1,
+    "group_refs": ["supergroup:42"],
+    "token_type": "Bearer",
+    "expires_in": 300
+  }
+}
