@@ -1,8 +1,8 @@
-//! Opt-in, bounded diagnostics. Only data from committed additions enters the queue.
+//! Opt-in, bounded diagnostics. Only committed additions emit timing samples.
 
 use super::{StorageError, Stream, unavailable};
 use crate::contracts::groups::Change;
-use crate::service::diagnostics::{Record, STDERR};
+use crate::service::diagnostics::{HttpTotals, Record, STDERR};
 use libsql::{Connection, params};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -36,7 +36,8 @@ pub(in crate::service) struct Sample {
 }
 
 pub(in crate::service) struct Reporter {
-    tx: SyncSender<Record>,
+    pub(in crate::service) tx: SyncSender<Record>,
+    pub(in crate::service) http: HttpTotals,
     dropped: Mutex<u64>,
 }
 
@@ -44,6 +45,7 @@ impl Reporter {
     pub(in crate::service) fn new(tx: SyncSender<Record>) -> Self {
         Self {
             tx,
+            http: HttpTotals::default(),
             dropped: Mutex::new(0),
         }
     }

@@ -71,3 +71,77 @@ async fn assert_stalled_body_times_out(path: &str, request_seconds: u64, downloa
     shutdown.cancel();
     server.abort();
 }
+
+#[tokio::test]
+async fn admission_429_reports_http_wait_without_telegram_or_request_data() {
+    use super::group_changes::GroupMonitoring;
+    use super::group_journal::GroupJournal;
+    use super::group_journal::timing::Reporter;
+    let issuer = Issuer::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let config: HostedConfig = serde_json::from_value(json!({
+        "data_root":root.path(),"telegram":{"api_id":1,"api_hash":"fixture"},
+        "registered_clients":["reader"],"eligible_groups":[]
+    }))
+    .unwrap();
+    let mut journal = GroupJournal::open(root.path(), config.group_changes.retention())
+        .await
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    journal.timing = Some(Reporter::new(tx));
+    let hosted = accounts::Hosted::open_config(config, false)
+        .await
+        .unwrap_or_else(|_| panic!("fixture"));
+    let mut hosted = Arc::try_unwrap(hosted).unwrap_or_else(|_| panic!("exclusive fixture"));
+    hosted.groups = GroupMonitoring::new(Some(journal), None);
+    let verifier = issuer.read_verifier();
+    let state = Arc::new(ServiceState {
+        browser: BrowserAuth::new(crate::identity_http::browser_config(), &verifier).unwrap(),
+        verifier,
+        admission: Semaphore::new(0),
+        bearer_challenge: HeaderValue::from_static("Bearer"),
+        hosted: Some(Arc::new(hosted)),
+    });
+    let app = Router::new()
+        .route(
+            "/v1/groups/{group}/changes",
+            get(|| async { StatusCode::NO_CONTENT }),
+        )
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), admit))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            private_response,
+        ));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/groups/private-group/changes?after=secret",
+        socket.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let denied = http
+        .get(&url)
+        .bearer_auth("sensitive-credential")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(denied.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(
+        rx.try_recv().expect("HTTP wait sample").timing_json(),
+        json!({
+            "event":"hosted_http_429","http_429":1,"retry_after_seconds":1,"dropped_telemetry":0
+        })
+    );
+    state.admission.add_permits(1);
+    assert_eq!(
+        http.get(&url).send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(rx.try_recv().is_err());
+    server.abort();
+}

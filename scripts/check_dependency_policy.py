@@ -6,6 +6,7 @@ Only reviewed local workspace members are exempt from license checks.
 """
 import argparse
 import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -51,6 +52,35 @@ def allowed_source(source, policy):
         )
     except ValueError:
         return False
+
+
+SENDER_ROOT = PROJECT_ROOT / "vendor/grammers-mtsender"
+SENDER_REVISION = "e61cf8585e1e9969ab81eda9fb4725a1500e2d86"
+
+
+def sender_digest(root):
+    """Bind every relative path and file in the reviewed source distribution."""
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise PolicyError("sender distribution must not contain symlinks")
+        if path.is_file():
+            digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def dependency_source(package, policy):
+    """Apply normal Git revision and license checks to one exact patched distribution."""
+    source = package.get("source")
+    if source is not None or (package["name"], package["version"]) != ("grammers-mtsender", "0.12.0"):
+        return source
+    manifest = package.get("manifest_path")
+    if (not isinstance(manifest, str) or not Path(manifest).is_absolute()
+            or Path(manifest).resolve() != SENDER_ROOT / "Cargo.toml"
+            or sender_digest(SENDER_ROOT) != policy.get("grammers_mtsender_sha256")):
+        return None
+    return f"git+https://codeberg.org/Lonami/grammers?rev={SENDER_REVISION}#{SENDER_REVISION}"
 
 
 def reviewed_workspace_members(metadata, by_id):
@@ -155,10 +185,11 @@ def validate_metadata(metadata, policy, today=None):
         if package_id in first_party:
             continue
         label = package["name"] + "@" + package["version"]
-        if not allowed_source(package.get("source"), policy):
+        source = dependency_source(package, policy)
+        if not allowed_source(source, policy):
             issues.append({"code": "source_not_allowed", "package": label})
-        elif package.get("source", "").startswith("git+"):
-            parsed = urlsplit(package["source"][4:])
+        elif source.startswith("git+"):
+            parsed = urlsplit(source[4:])
             base = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
             revision = parsed.fragment.lower()
             previous = git_revisions.setdefault(base, revision)

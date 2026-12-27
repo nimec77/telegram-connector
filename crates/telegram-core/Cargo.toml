@@ -1,9 +1,11 @@
 [package]
 name = "telegram-core"
-version = "0.36.0"
+version = "0.37.0"
 edition = "2024"
 
 [features]
+# Only hosted recording needs the workspace's patched grammers API.
+recording-keepalive = []
 image-preview = ["dep:image"]
 test-support = ["dep:mockall", "dep:tempfile", "dep:image"]
 
@@ -30,6 +32,8 @@ serde_json = "1.0.157"
 thiserror.workspace = true
 
 [dev-dependencies]
+# Loopback sender tests use the same pinned transport as the SDK.
+grammers-mtproto = { git = "https://codeberg.org/Lonami/grammers", rev = "e61cf8585e1e9969ab81eda9fb4725a1500e2d86" }
 toml = "1.2.1"
 tracing-subscriber = "0.3"
 # Recreate the previous SQLite session schema offline; same storage line/features as grammers.

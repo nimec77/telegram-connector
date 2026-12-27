@@ -369,6 +369,18 @@ async fn private_response(
 ) -> Response {
     let stream_setup = request.method() == Method::GET && request.uri().path() == "/v1/events";
     let mut response = next.run(request).await;
+    // Count the actual HTTP response, including admission failures and stored
+    // outcomes. A Telegram wait may produce zero, one or multiple HTTP 429s.
+    if response.status() == StatusCode::TOO_MANY_REQUESTS
+        && let Some(hosted) = &state.hosted
+        && let Ok(journal) = hosted.groups.journal()
+    {
+        let retry = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()?.parse().ok());
+        diagnostics::http_rate_limited(journal, retry);
+    }
     if stream_setup
         && !response.status().is_success()
         && let Ok(hosted) = state.hosted()

@@ -650,6 +650,109 @@ async fn resumed_supergroup_rejects_delayed_differences_from_before_consent() {
 }
 
 #[tokio::test]
+async fn keepalive_tracks_confirmed_recording_per_account_across_restore_and_warm_changes() {
+    let (_root, journal, _) = fixture().await;
+    let account = |generation: &str, selected, joined, control: &HomeKeepalive| {
+        Capture::new(
+            Arc::clone(&journal),
+            generation.to_owned(),
+            selected,
+            joined,
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .with_keepalive(control.clone(), 5)
+    };
+
+    let restored = HomeKeepalive::new(None);
+    let first = account(
+        GENERATION,
+        [(CHAT, FIRST), (SUPERGROUP, FIRST)].into(),
+        [CHAT, SUPERGROUP].into(),
+        &restored,
+    );
+    let warm = HomeKeepalive::new(None);
+    let second = account("other", HashMap::new(), HashSet::new(), &warm);
+    let unconfirmed = HomeKeepalive::new(None);
+    let pending = account(
+        "pending",
+        [(CHAT, FIRST)].into(),
+        HashSet::new(),
+        &unconfirmed,
+    );
+    pending
+        .started()
+        .await
+        .expect("await membership confirmation");
+    assert_eq!(unconfirmed.interval_seconds(), 60);
+    first.started().await.expect("restore recordings");
+    assert_eq!(restored.interval_seconds(), 5);
+    assert_eq!(warm.interval_seconds(), 60);
+    first.membership_lost(42).await.expect("chat still active");
+    assert_eq!(restored.interval_seconds(), 5);
+
+    let select = |persist| {
+        second.replace_selection(
+            [(SUPERGROUP, FIRST)].into(),
+            [SUPERGROUP].into(),
+            None,
+            std::future::ready(persist),
+        )
+    };
+    assert!(select(Err(StorageError::Conflict)).await.is_err());
+    assert_eq!(warm.interval_seconds(), 60);
+    select(Ok(())).await.expect("commit consent");
+    second.started().await.expect("start on warm account");
+    assert_eq!(warm.interval_seconds(), 5);
+    first
+        .replace_selection(HashMap::new(), HashSet::new(), None, async { Ok(()) })
+        .await
+        .expect("remove last recording");
+    assert_eq!(restored.interval_seconds(), 60);
+    assert_eq!(warm.interval_seconds(), 5);
+    second
+        .membership_lost(42)
+        .await
+        .expect("suspend last recording");
+    assert_eq!(warm.interval_seconds(), 60);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    second
+        .refresh_memberships(async { [SUPERGROUP].into() })
+        .await
+        .expect("confirmed rejoin");
+    assert_eq!(warm.interval_seconds(), 5);
+}
+
+#[tokio::test]
+async fn last_membership_loss_before_reader_start_releases_account() {
+    let (_root, _journal, capture) = fixture().await;
+    let control = HomeKeepalive::new(None);
+    let capture = capture.with_keepalive(control.clone(), 5);
+    capture
+        .replace_selection(HashMap::new(), HashSet::new(), None, async { Ok(()) })
+        .await
+        .expect("stop all recording");
+    capture
+        .replace_selection(
+            [(SUPERGROUP, RESUMED)].into(),
+            [SUPERGROUP].into(),
+            None,
+            async { Ok(()) },
+        )
+        .await
+        .expect("select a joined group on a warm account");
+    assert!(capture.is_monitoring());
+    assert_eq!(control.interval_seconds(), 5);
+    capture
+        .membership_lost(42)
+        .await
+        .expect("loss before activation");
+    assert!(!capture.is_monitoring());
+    assert_eq!(control.interval_seconds(), 60);
+}
+
+#[tokio::test]
 async fn membership_loss_before_reader_reconfiguration_cancels_a_queued_activation() {
     let (_root, journal, capture) = fixture().await;
     capture

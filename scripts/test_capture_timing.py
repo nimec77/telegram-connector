@@ -52,6 +52,13 @@ class TimingBuildTest(unittest.TestCase):
             builder.main()
         return output.getvalue().strip()
 
+    def test_read_timestamp_overlay_applies_to_the_distributed_sender(self):
+        subprocess.run(
+            ["git", "apply", "--check", "--whitespace=error", "--directory=vendor",
+             builder.PROBES / "grammers-socket-timing.patch"],
+            cwd=builder.ROOT, check=True,
+        )
+
     def test_reports_cargo_executable_under_explicit_target(self):
         built = self.target / "aarch64-apple-darwin" / "release" / "telegram-api"
         built.parent.mkdir(parents=True)

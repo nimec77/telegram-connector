@@ -27,7 +27,7 @@ use telegram_core::rate_limiter::{RateLimiter, RateLimiterTrait as _};
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 
-/// Limits for the private per-group replay journal.
+/// Hosted recording and private per-group replay journal settings.
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GroupChangesConfig {
@@ -35,6 +35,9 @@ pub struct GroupChangesConfig {
     pub retention_seconds: u64,
     /// Maximum serialized change bytes retained per group.
     pub retention_bytes: usize,
+    /// Interval for the account's home connection during recording, in whole seconds (5–60).
+    #[serde(deserialize_with = "keepalive_interval")]
+    pub keepalive_interval_seconds: u32,
 }
 
 impl Default for GroupChangesConfig {
@@ -42,14 +45,31 @@ impl Default for GroupChangesConfig {
         Self {
             retention_seconds: 86_400,
             retention_bytes: 64 * 1024 * 1024,
+            keepalive_interval_seconds: 60,
         }
     }
 }
 
+const KEEPALIVE_SECONDS: std::ops::RangeInclusive<u32> = 5..=60;
+
+fn keepalive_interval<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u32, D::Error> {
+    match u32::deserialize(input) {
+        Ok(seconds) if KEEPALIVE_SECONDS.contains(&seconds) => Ok(seconds),
+        _ => Err(serde::de::Error::custom(
+            GroupChangesConfig::KEEPALIVE_ERROR,
+        )),
+    }
+}
+
 impl GroupChangesConfig {
+    /// Safe startup diagnostic for a malformed or out-of-range recording interval.
+    pub const KEEPALIVE_ERROR: &str =
+        "hosted.group_changes.keepalive_interval_seconds must be an integer from 5 to 60";
+
     pub(super) fn valid(&self) -> bool {
         (1..=31_536_000).contains(&self.retention_seconds)
             && (256 * 1024..=1024 * 1024 * 1024).contains(&self.retention_bytes)
+            && KEEPALIVE_SECONDS.contains(&self.keepalive_interval_seconds)
     }
 
     pub(super) fn retention(&self) -> Retention {
@@ -61,6 +81,7 @@ impl GroupChangesConfig {
 }
 
 pub(super) struct GroupMonitoring {
+    pub(super) reconnects: super::diagnostics::Reconnects,
     journal: Option<Arc<GroupJournal>>,
     ceiling: Option<HashSet<GroupRef>>,
     captures: Mutex<HashMap<String, Weak<Capture>>>,
@@ -72,6 +93,7 @@ pub(super) struct GroupMonitoring {
 impl GroupMonitoring {
     pub(super) fn new(journal: Option<GroupJournal>, ceiling: Option<HashSet<GroupRef>>) -> Self {
         Self {
+            reconnects: Default::default(),
             journal: journal.map(Arc::new),
             ceiling,
             captures: Mutex::default(),
@@ -128,11 +150,12 @@ impl GroupMonitoring {
 
     pub(super) async fn retire(&self, generation: &str) -> Result<(), StorageError> {
         self.journal()?.retire(generation).await?;
-        self.forget_gap(generation);
+        self.forget_generation(generation);
         Ok(())
     }
 
-    pub(super) fn forget_gap(&self, generation: &str) {
+    pub(super) fn forget_generation(&self, generation: &str) {
+        self.reconnects.retire(generation);
         if let Ok(mut pending) = self.pending.lock() {
             pending.remove(generation);
         }

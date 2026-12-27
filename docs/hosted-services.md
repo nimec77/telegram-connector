@@ -415,6 +415,68 @@ Capture runs while the service is active and the linked account is a member of a
 
 Stopping a recording also removes replay access to that group's journal, including pending long polls. The client's grant and already retained journal entries remain. If the owner enables recording again, a fresh Telegram update position excludes changes from the stopped period. Older retained entries become readable again subject to authorization and the normal retention limits. An unlink retires the recording choices with the old generation.
 
+### Recording connection keepalive
+
+The standard `telegram-api` binary accepts
+`hosted.group_changes.keepalive_interval_seconds`. Omission and an explicit
+`60` both use the existing one-minute interval. Supply a JSON integer from
+**5 through 60 seconds**. Startup rejects invalid values with the field name
+and range, without printing the configuration.
+
+For a five-second interval, merge this fragment into the existing recording
+service configuration. Preserve the other `group_changes` fields and grants.
+
+```json
+{
+  "hosted": {
+    "group_changes": {
+      "keepalive_interval_seconds": 5
+    }
+  }
+}
+```
+
+Each hosted account uses one timer on its main Telegram connection. The
+configured cadence starts when the account has a selected, eligible group
+with confirmed membership. All recordings on that account share it.
+Starting or stopping recording on an open account updates the timer. Losing
+the last qualifying group restores 60 seconds. New main connections use the
+current setting. Login, cleanup, local stdio, upload pools and other data
+centers keep their normal cadence.
+
+Telegram's disconnect delay stays at 75 seconds. The sender can receive
+updates between pings. The interval is measured from the previous ping or
+connection setup. A shorter interval can make one ping immediately due.
+Only one timer ping can be waiting to go out. After a stall the sender
+schedules the next ping from the completed frame write.
+More frequent pings increase socket traffic and do not guarantee delivery
+within five seconds. Keep the journal's 15-second long poll and the existing
+membership and rate limits.
+
+#### Verify and roll back
+
+1. During an approved maintenance window, record service readiness, the two
+   recording streams' saved cursors and current coverage. Install a compatible
+   binary **before** adding the key. The published v0.36.0 binary predates
+   this setting and rejects it. Keep one service instance on the original
+   data root. No special build or database migration is needed for this setting.
+2. Set the interval and restart the service. For a short verification window,
+   set `TELEGRAM_API_CAPTURE_TIMING=1` on this API process before the restart.
+   Confirm `GET /readyz` returns 204. In the
+   [connection diagnostics](group-capture-timing.md#connection-and-http-counters),
+   look for `recording: true`, `interval_seconds: 5` and successive
+   `last_ping_spacing_ms` values near 5,000 for the same connection.
+   The first ping on each socket has no spacing sample.
+3. Resume each authorized reader from its own saved cursor. Check both
+   streams for normal live additions and cursor progress as traffic arrives.
+   Check recovery, gaps, reconnects, bytes, dropped reports and Telegram
+   waits separately from HTTP 429 responses. An idle group can legitimately
+   have an unchanged cursor. Remove the diagnostics flag after observation.
+4. To revert, remove the interval key or set it to `60`, restart and check
+   readiness, both streams and spacing near 60,000 ms. **Remove the key
+   before downgrading** to a binary that rejects unknown fields. Keep the
+   same journal and session data throughout.
+
 ### Discover readable recordings as a direct API client
 
 An archive worker can discover recordings with its own registered direct API bearer

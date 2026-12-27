@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::ExitCode;
 use telegram_api::identity::{AuthorityConfig, CredentialVerifier};
-use telegram_api::service::{BrowserConfig, HostedConfig, serve_hosted};
+use telegram_api::service::{BrowserConfig, GroupChangesConfig, HostedConfig, serve_hosted};
 use tokio::net::TcpListener;
 use url::Url;
 
@@ -38,7 +38,17 @@ fn load_config(path: &Path) -> Result<Config, &'static str> {
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
         return Err("Hosted API configuration exceeds its size limit");
     }
-    serde_json::from_slice(&bytes).map_err(|_| "Invalid hosted API configuration")
+    serde_json::from_slice(&bytes).map_err(|error| {
+        // Serde may append a source position. Only print fixed diagnostics.
+        if error
+            .to_string()
+            .starts_with(GroupChangesConfig::KEEPALIVE_ERROR)
+        {
+            GroupChangesConfig::KEEPALIVE_ERROR
+        } else {
+            "Invalid hosted API configuration"
+        }
+    })
 }
 
 #[tokio::main]

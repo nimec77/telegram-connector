@@ -205,7 +205,9 @@ true. (The full historical journal lives in git history, pre-2026-08-15.)
   stale mirror (upstream left Feb 2026); tracking `branch = "master"` would re-create "fresh
   resolve breaks". Never delete `Cargo.lock` casually; prefer targeted `cargo update -p` —
   the lockfile once masked a dead dependency graph (yanked `core2`/`glass_pumpkin` chain)
-  for months.
+  for months. The [sender patch](../vendor/grammers-mtsender/README.md) uses that
+  same revision. Preserve its external source digest, release notices and the separate
+  socket-timing overlay. Only confirmed recording controls the home keepalive.
 - **Stdio protocol/runtime:** rmcp serves the tested 2026-07-28
   and legacy 2025-11-25 revisions. A bounded raw-frame adapter preserves readable IDs, while per-request
   context controls identity/caching/version fields. Default input cap 1MiB and 16

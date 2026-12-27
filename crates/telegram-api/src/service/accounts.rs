@@ -50,7 +50,7 @@ pub struct HostedConfig {
     /// Optional operator ceiling for owner-selected group recordings.
     #[serde(default, deserialize_with = "configured_allowlist")]
     pub eligible_groups: Option<HashSet<String>>,
-    /// Retention for the replayable group journal.
+    /// Recording keepalive and retention for the replayable group journal.
     #[serde(default)]
     pub group_changes: GroupChangesConfig,
     /// Registered direct clients explicitly permitted to request recorded author thumbnails.
@@ -435,12 +435,31 @@ impl Hosted {
         let stream_limits = self.config.events.stream_limits();
         self.registry
             .open(reservation, context, async |limiter| {
-                let client = Arc::new(
-                    TelegramClient::new_with_streams(&settings, &defaults::default_search_config())
+                // An open account can start recording later. Attach one inactive
+                // control now, then let confirmed membership drive it through Capture.
+                let recording = self.groups.journal().ok().map(|journal| {
+                    (
+                        journal,
+                        self.groups
+                            .reconnects
+                            .home_keepalive(journal, generation.id()),
+                    )
+                });
+                let search = defaults::default_search_config();
+                let client = match &recording {
+                    Some((_, control)) => {
+                        TelegramClient::new_with_recording_control(
+                            &settings,
+                            &search,
+                            control.clone(),
+                        )
                         .await
-                        .map_err(|_| super::storage::StorageError::Unavailable)?,
-                );
-                let capture = if let Ok(journal) = self.groups.journal() {
+                    }
+                    None => TelegramClient::new_with_streams(&settings, &search).await,
+                }
+                .map_err(|_| super::storage::StorageError::Unavailable)?;
+                let client = Arc::new(client);
+                let capture = if let Some((journal, control)) = recording {
                     let before = self
                         .store
                         .recordings(generation)
@@ -470,6 +489,10 @@ impl Hosted {
                             joined,
                             Arc::clone(&self.groups.changed),
                             self.groups.pending_gap(generation.id())?,
+                        )
+                        .with_keepalive(
+                            control,
+                            self.config.group_changes.keepalive_interval_seconds,
                         )
                         .with_peer_cache(&client)
                         .with_author_avatars(!self.config.author_avatar_clients.is_empty()),
@@ -974,7 +997,7 @@ pub(super) async fn unlink(
                 .await?;
         }
         hosted.groups.consent_changes.send_replace(());
-        hosted.groups.forget_gap(generation.id());
+        hosted.groups.forget_generation(generation.id());
         hosted.maintenance.notify_one();
     }
     let status = hosted
