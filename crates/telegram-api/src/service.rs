@@ -14,6 +14,8 @@ mod group_discovery;
 mod group_journal;
 mod group_reader;
 mod group_send_grants;
+mod group_send_store;
+mod group_sends;
 mod http_error;
 mod linking;
 mod media;
@@ -227,6 +229,8 @@ fn build_router(
                 get(group_send_grants::grant).put(group_send_grants::update_grant),
             )
             .route("/v1/group-sends/context", get(group_send_grants::context))
+            .route("/v1/group-sends", post(group_sends::post))
+            .route("/v1/group-sends/{operation_id}", get(group_sends::lookup))
             .route("/v1/capabilities", get(authorization::capabilities))
             .route("/v1/events", get(events::subscribe))
             .route("/v1/groups/recordings", get(group_discovery::list))

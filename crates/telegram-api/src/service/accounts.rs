@@ -4,6 +4,7 @@ use super::diagnostics::{Record, STDERR};
 use super::group_capture::Capture;
 use super::group_changes::{GroupChangesConfig, GroupMonitoring};
 use super::group_journal::GroupJournal;
+use super::group_send_store::GroupSendStore;
 use super::linking::{self, LinkReply, Linking};
 use super::registry::{AccountLease, AccountRegistry};
 use super::storage::{AccountStore, LinkState, RetirementOutcome};
@@ -184,6 +185,8 @@ fn request_seconds() -> u64 {
 
 pub(super) struct Hosted {
     pub(super) store: Arc<AccountStore>,
+    pub(super) group_sends: Option<GroupSendStore>,
+    pub(super) group_workers: Arc<tokio::sync::Semaphore>,
     pub(super) uploads: Option<super::uploads::Uploads>,
     pub(super) media: super::media::MediaStore,
     pub(super) avatars: super::author_avatars::AvatarStore,
@@ -234,7 +237,7 @@ impl Hosted {
     }
 
     pub(super) async fn open_config(
-        config: HostedConfig,
+        mut config: HostedConfig,
         supervise_capture: bool,
     ) -> Result<Arc<Self>, ApiError> {
         if config.telegram.api_id <= 0
@@ -307,6 +310,25 @@ impl Hosted {
             AccountStore::open_config(&config.data_root, !config.group_text_clients.is_empty())
                 .await?,
         );
+        let group_sends = if config.group_sending() {
+            let ledger = GroupSendStore::try_new(
+                Arc::clone(&store),
+                config
+                    .group_send_key
+                    .take()
+                    .ok_or(ApiError::new(ErrorCode::InvalidRequest))?,
+                config.group_send_generation_limit,
+                config.group_send_instance_limit,
+            )
+            .map_err(|_| ApiError::new(ErrorCode::InvalidRequest))?;
+            ledger
+                .recover_and_prune(true)
+                .await
+                .map_err(|_| ApiError::new(ErrorCode::Unavailable))?;
+            Some(ledger)
+        } else {
+            None
+        };
         let journal = if recording_possible {
             Some(GroupJournal::open(store.root(), config.group_changes.retention()).await?)
         } else if GroupJournal::exists(store.root()) {
@@ -329,6 +351,8 @@ impl Hosted {
         let uploads = super::uploads::Uploads::open(store.root(), config.sending_enabled).await?;
         let hosted = Arc::new(Self {
             store,
+            group_sends,
+            group_workers: Arc::new(tokio::sync::Semaphore::new(config.max_in_flight)),
             groups,
             uploads,
             media: super::media::MediaStore::default(),
@@ -542,6 +566,11 @@ async fn maintain(hosted: Weak<Hosted>) {
             if let Some(uploads) = &service.uploads {
                 uploads.reap();
             }
+            if let Some(ledger) = &service.group_sends {
+                // A failed pass leaves evidence intact. Each admission independently
+                // verifies the clock, key and quotas before it can dispatch.
+                let _ = ledger.recover_and_prune(false).await;
+            }
             service.media.purge_expired();
             service.avatars.purge_expired();
             prune_group_journal(&service, &mut journal_purge_after).await;
@@ -553,6 +582,7 @@ async fn maintain(hosted: Weak<Hosted>) {
             _ = service.cancellation.cancelled() => {
                 let deadline = service.begin_draining();
                 let _ = tokio::time::timeout_at(deadline, service.registry.join_stopped(ActiveAccount::close)).await;
+                let _ = tokio::time::timeout_at(deadline,service.group_workers.acquire_many(service.config.max_in_flight as u32)).await;
                 service.registry.release_stopped();
                 report_streams(&service, &mut reported);
                 service.drained.cancel();
