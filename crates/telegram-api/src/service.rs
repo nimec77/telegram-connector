@@ -110,6 +110,9 @@ async fn open_hosted_router(
     browser: BrowserConfig,
     config: HostedConfig,
 ) -> Result<(Router, Arc<accounts::Hosted>), ErrorCode> {
+    if reserved_writer(&config, &verifier, &browser) {
+        return Err(ErrorCode::InvalidRequest);
+    }
     let hosted = accounts::Hosted::open(config)
         .await
         .map_err(|error| error.0)?;
@@ -148,11 +151,28 @@ pub async fn serve_hosted(
         .map_err(|_| "Hosted API listener failed")
 }
 
+fn reserved_writer(
+    config: &HostedConfig,
+    verifier: &CredentialVerifier,
+    browser: &BrowserConfig,
+) -> bool {
+    config.group_text_clients.contains_key(&browser.client_id)
+        || config
+            .group_text_clients
+            .contains_key(verifier.gateway_actor())
+}
+
 fn build_router(
     verifier: CredentialVerifier,
     browser: BrowserConfig,
     hosted: Option<Arc<accounts::Hosted>>,
 ) -> Result<Router, AuthError> {
+    if hosted
+        .as_ref()
+        .is_some_and(|h| reserved_writer(&h.config, &verifier, &browser))
+    {
+        return Err(AuthError::Configuration);
+    }
     let mut metadata_url =
         url::Url::parse(verifier.audience(Audience::Api)).map_err(|_| AuthError::Configuration)?;
     let suffix = if metadata_url.path() == "/" {
@@ -274,6 +294,15 @@ async fn admit(State(state): State<Arc<ServiceState>>, request: Request, next: N
     let Ok(_permit) = state.admission.try_acquire() else {
         return ApiError::new(ErrorCode::RateLimited).into_response();
     };
+    let group_send_path = request.uri().path() == "/v1/group-sends"
+        || request.uri().path().starts_with("/v1/group-sends/")
+        || request
+            .uri()
+            .path()
+            .starts_with("/v1/account/group-send-grants/");
+    if group_send_path && request.uri().query().is_some() {
+        return ApiError::new(ErrorCode::InvalidRequest).into_response();
+    }
     let original_file =
         request.method() == Method::POST && request.uri().path() == ORIGINAL_FILE_PATH;
     let seconds = state.hosted.as_ref().map_or(30, |hosted| {
@@ -307,7 +336,7 @@ async fn admit(State(state): State<Arc<ServiceState>>, request: Request, next: N
                 request
             };
             let handler = next.run(request);
-            if original_file {
+            if original_file || group_send_path {
                 tokio::time::timeout_at(deadline, handler)
                     .await
                     .unwrap_or_else(|_| ApiError::new(ErrorCode::Timeout).into_response())
@@ -371,16 +400,24 @@ fn json_error(error: JsonRejection) -> ApiError {
 struct ProtectedResource<'a> {
     resource: &'a str,
     authorization_servers: [&'a str; 1],
-    scopes_supported: [&'a str; 3],
+    scopes_supported: Vec<&'a str>,
 }
 
 async fn resource(
     State(state): State<Arc<ServiceState>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut scopes_supported = vec!["telegram.read", "telegram.send", "telegram.link"];
+    if state
+        .hosted
+        .as_ref()
+        .is_some_and(|h| h.config.group_sending())
+    {
+        scopes_supported.push("telegram.group_send");
+    }
     let metadata = ProtectedResource {
         resource: state.verifier.audience(Audience::Api),
         authorization_servers: [state.verifier.issuer()],
-        scopes_supported: ["telegram.read", "telegram.send", "telegram.link"],
+        scopes_supported,
     };
     serde_json::to_value(metadata)
         .map(Json)
@@ -411,6 +448,25 @@ async fn session(
 }
 
 async fn bearer_identity(
+    state: &ServiceState,
+    headers: &HeaderMap,
+) -> Result<crate::identity::VerifiedIdentity, ApiError> {
+    let identity = verified_bearer(state, headers).await?;
+    if identity
+        .scopes()
+        .contains(&crate::contracts::Scope::GroupSend)
+        || state.hosted.as_ref().is_some_and(|h| {
+            h.config
+                .group_text_clients
+                .contains_key(identity.client_id())
+        })
+    {
+        return Err(ApiError::new(ErrorCode::Forbidden));
+    }
+    Ok(identity)
+}
+
+async fn verified_bearer(
     state: &ServiceState,
     headers: &HeaderMap,
 ) -> Result<crate::identity::VerifiedIdentity, ApiError> {

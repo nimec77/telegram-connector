@@ -6,8 +6,13 @@ info:
     Authenticate against the registered HTTPS API resource. Hosted channel reads, previews and event
     subscriptions require telegram.read, deployment eligibility and an active account/client grant.
     An owner cookie used to read Telegram content requires the registered browser client grant and
-    same-origin browser context. Owner administration requires telegram.link. Uploads and sends
+    same-origin browser context. Owner administration requires telegram.link. Uploads and general sends
     require a bearer with telegram.send and enabled deployment and account-generation grants.
+    Personal supergroup text is a separate opt-in capability. A restricted client may use only
+    /v1/group-sends and its subpaths, with a direct API bearer and telegram.group_send as its only
+    connector scope. Browser cookies, delegation, query strings and mixed connector scopes are
+    rejected on these direct routes. Existing grants confer no personal group send permission.
+    All personal group send and consent responses use Cache-Control no-store.
     Message IDs are scoped to a channel or group within the caller's account.
 servers:
   - url: https://service.example
@@ -44,6 +49,7 @@ paths:
                       type: string
                       format: uri
                   scopes_supported:
+                    description: telegram.group_send is advertised only by the direct API with an enabled, effective deployment policy.
                     type: array
                     items:
                       $ref: "#/components/schemas/Scope"
@@ -197,6 +203,7 @@ paths:
                         history_eligible: {type: boolean}
                         recording_eligible: {type: boolean}
                   clients:
+                    description: Clients available for read grants. Restricted sending apps appear separately in the browser owner's account status.
                     type: array
                     items:
                       type: object
@@ -767,6 +774,7 @@ paths:
     get:
       operationId: readGrant
       summary: Inspect a registered client's current grant
+      description: Restricted group sending clients use the separate group-send-grants endpoint.
       security:
       - BrowserSession: []
       parameters:
@@ -795,7 +803,7 @@ paths:
       summary: Replace a grant for the expected link generation and revision
       security:
       - BrowserSession: []
-      description: Echo the opaque generation and revision from the current grant. A relink or concurrent grant update returns 409.
+      description: Echo the opaque generation and revision from the current grant. A relink or concurrent grant update returns 409. Restricted group sending clients cannot receive general grants.
       parameters:
       - name: client
         in: path
@@ -838,6 +846,117 @@ paths:
           "$ref": "#/components/responses/Throttled"
         default:
           "$ref": "#/components/responses/Error"
+  /v1/account/group-send-grants/{client}:
+    description: Authenticate with the browser owner cookie only. Query strings are rejected.
+    parameters:
+      - name: client
+        in: path
+        required: true
+        description: Dedicated client ID from the owner's group_send_clients list.
+        schema: {type: string, minLength: 1, maxLength: 512}
+        example: taxmax-group-writer
+    get:
+      operationId: readGroupSendGrant
+      summary: Inspect one restricted app's permissions on the current link
+      description: |
+        Requires a first-party owner session with telegram.link. Returns the stored selection,
+        including formerly eligible groups so the owner can remove them. Revision zero means
+        no selection has ever been saved for this link and client.
+      security:
+        - BrowserSession: []
+      responses:
+        '200':
+          $ref: '#/components/responses/GroupSendConsent'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Throttled'
+        default:
+          $ref: '#/components/responses/Error'
+    put:
+      operationId: replaceGroupSendGrant
+      summary: Allow or revoke personal text sends independently of recording and reading
+      description: |
+        Requires the telegram.link owner session, configured browser Origin and session CSRF token.
+        Echo the current generation and revision. Each replacement increments the revision.
+        Stale forms return 409. Additions require an enabled deployment, operator permission and
+        current membership. Removing entries remains possible when sending is disabled or a
+        destination is excluded. An empty selection revokes all destinations for this app.
+        Revocation cannot retract a message already submitted.
+      security:
+        - BrowserSession: []
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          schema: {type: string, format: uri}
+        - name: X-CSRF-Token
+          in: header
+          required: true
+          schema: {type: string, maxLength: 43}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReplaceGroupSendGrant'}
+            examples:
+              allow:
+                value: {generation: example-generation, expected_revision: 2, group_refs: ['supergroup:42']}
+              revoke:
+                value: {generation: example-generation, expected_revision: 3, group_refs: []}
+      responses:
+        '200':
+          $ref: '#/components/responses/GroupSendConsent'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Throttled'
+        default:
+          $ref: '#/components/responses/Error'
+  /v1/group-sends/context:
+    get:
+      operationId: groupSendContext
+      summary: Verify the linked personal sender and effective consent
+      description: |
+        Requires a direct telegram.group_send bearer. The server discloses the linked Telegram
+        user ID only with active consent for at least one operator-permitted group. Match this
+        ID against the independently verified login before enabling Send. This policy snapshot
+        does not prove current membership or posting rights. The server checks them at send time.
+      security:
+        - AccessToken: []
+      responses:
+        '200':
+          description: Linked account and effective destinations for this client
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GroupSendContext'}
+              example: {telegram_user_id: '101', generation: example-generation, revision: 3, group_refs: ['supergroup:42']}
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Throttled'
+        default:
+          $ref: '#/components/responses/Error'
   "/v1/capabilities":
     get:
       operationId: gatewayCapabilities
@@ -846,7 +965,7 @@ paths:
       - AccessToken: []
       description: >-
         Requires a verified delegated API token. The list depends on token scopes, account generation, client grants
-        and deployment settings.
+        and deployment settings. Personal group sending is unavailable through MCP.
       responses:
         '200':
           description: Current names for the originating client
@@ -1790,6 +1909,99 @@ paths:
           "$ref": "#/components/responses/Throttled"
         default:
           "$ref": "#/components/responses/Error"
+  /v1/group-sends:
+    post:
+      operationId: sendGroupText
+      summary: Submit one confirmed plain-text message or reply as the linked user
+      description: |
+        Requires a direct telegram.group_send bearer. Accepts one JSON object up to 16 KiB.
+        The bearer selects the account. The expected fields protect against stale consent,
+        relinking and sender mismatch. Use a single permitted, joined, non-forum supergroup.
+        Omit reply_to_message_id for a root. An invalid parent never becomes a root.
+        No media, formatting, automatic splitting, link previews or custom sender are supported.
+        An identical operation returns its existing result while authorized. Reusing the ID
+        with changed input or a stale precondition can return 409. Never automatically retry
+        a POST. After a lost response, look up the same operation ID.
+      security:
+        - AccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GroupSendRequest'}
+            example:
+              operation_id: 1798329600-6b8238aa3af34bbf9b04a1fa5851343c
+              expected_generation: example-generation
+              expected_revision: 3
+              expected_telegram_user_id: '101'
+              group_ref: supergroup:42
+              reply_to_message_id: 812
+              text: Через 5 минут
+      responses:
+        '200':
+          $ref: '#/components/responses/GroupSendSuccess'
+        '202':
+          $ref: '#/components/responses/GroupSendPending'
+        '400':
+          $ref: '#/components/responses/GroupSendFailure'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GroupSendFailure'
+        '404':
+          $ref: '#/components/responses/GroupSendFailure'
+        '409':
+          $ref: '#/components/responses/GroupSendFailure'
+        '413':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/GroupSendLimited'
+        '503':
+          $ref: '#/components/responses/GroupSendUnavailable'
+        '504':
+          $ref: '#/components/responses/GroupSendFailure'
+        default:
+          $ref: '#/components/responses/Error'
+  /v1/group-sends/{operation_id}:
+    get:
+      operationId: getGroupSend
+      summary: Recover the current or stored outcome without sending
+      description: |
+        Requires the same direct telegram.group_send principal, client and active link, with
+        continued permission for the original group. Successful lookup reproduces the original
+        status and body for a terminal outcome. Terminal outcomes are retained for 24 hours.
+        Missing, expired or foreign operations return 404. Neither absence nor denial proves
+        that a previous submission failed. Never issue a new send to resolve uncertainty.
+      security:
+        - AccessToken: []
+      parameters:
+        - name: operation_id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/GroupSendOperationId'}
+      responses:
+        '200':
+          $ref: '#/components/responses/GroupSendSuccess'
+        '202':
+          $ref: '#/components/responses/GroupSendPending'
+        '400':
+          $ref: '#/components/responses/GroupSendFailure'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GroupSendFailure'
+        '404':
+          $ref: '#/components/responses/GroupSendFailure'
+        '409':
+          $ref: '#/components/responses/GroupSendFailure'
+        '429':
+          $ref: '#/components/responses/GroupSendLimited'
+        '503':
+          $ref: '#/components/responses/GroupSendUnavailable'
+        '504':
+          $ref: '#/components/responses/GroupSendFailure'
+        default:
+          $ref: '#/components/responses/Error'
   "/v1/messages/send":
     post:
       operationId: sendMessage
@@ -1962,6 +2174,68 @@ components:
       in: cookie
       name: __Host-tg_session
   responses:
+    GroupSendConsent:
+      description: Stored selection for this active link and restricted app
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/GroupSendGrant'}
+          example: {generation: example-generation, revision: 3, group_refs: ['supergroup:42']}
+    GroupSendSuccess:
+      description: Telegram acknowledged the message. Recording and downstream recognition are independent.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/GroupSendReceipt'}
+          example:
+            operation_id: 1798329600-6b8238aa3af34bbf9b04a1fa5851343c
+            delivery: sent
+            group_ref: supergroup:42
+            message_id: 813
+            reply_to_message_id: 812
+            date: '2026-12-27T00:00:01Z'
+    GroupSendPending:
+      description: Outcome pending. Wait for Retry-After seconds and poll the status endpoint only.
+      headers:
+        Retry-After:
+          required: true
+          schema: {type: integer, const: 1}
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [operation_id, delivery]
+            properties:
+              operation_id: {$ref: '#/components/schemas/GroupSendOperationId'}
+              delivery: {const: pending}
+          example: {operation_id: 1798329600-6b8238aa3af34bbf9b04a1fa5851343c, delivery: pending}
+    GroupSendFailure:
+      description: |
+        Invalid request, access error, stale precondition, unavailable resource, timeout or stored refusal.
+        Only a stored operation error carries an operation ID and delivery classification.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/GroupSendFailureResponse'}
+    GroupSendLimited:
+      description: Capacity, rate limit or Telegram wait. Respect any wait hint before a newly confirmed action.
+      headers:
+        Retry-After:
+          schema: {type: integer, minimum: 0}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/GroupSendFailureResponse'}
+          example:
+            operation_id: 1798329600-6b8238aa3af34bbf9b04a1fa5851343c
+            error: {code: rate_limited, delivery: not_sent, retryable: true, retry_after_seconds: 30}
+    GroupSendUnavailable:
+      description: |
+        Service unavailable, stored refusal or uncertain dispatch. For unknown delivery, never
+        retry or create another operation. Verify independently before taking any further action.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/GroupSendFailureResponse'}
+          example:
+            operation_id: 1798329600-6b8238aa3af34bbf9b04a1fa5851343c
+            error: {code: delivery_unknown, delivery: unknown, retryable: false}
     SendFailure:
       description: Inspect error.delivery for send results. Unknown delivery is nonretryable.
       content:
@@ -2008,7 +2282,7 @@ components:
   schemas:
     Scope:
       type: string
-      enum: [telegram.read, telegram.send, telegram.link]
+      enum: [telegram.read, telegram.send, telegram.link, telegram.group_send]
     SessionInfo:
       type: object
       additionalProperties: false
@@ -2045,6 +2319,109 @@ components:
             retry_after_seconds:
               type: integer
               minimum: 0
+    GroupSendOperationId:
+      type: string
+      pattern: '^[1-9][0-9]{0,18}-[0-9a-f]{32}$'
+      description: |
+        Unix seconds followed by a hyphen and 16 secure random bytes in lowercase hexadecimal.
+        Generate one ID per confirmed action. New IDs may be at most 120 seconds old or
+        30 seconds in the future. Keep the original ID for status queries.
+      examples: ['1798329600-6b8238aa3af34bbf9b04a1fa5851343c']
+    GroupSendRef:
+      type: string
+      pattern: '^supergroup:[1-9][0-9]{0,11}$'
+      description: Canonical supergroup reference with a positive numeric ID up to 997852516352.
+      examples: ['supergroup:42']
+    GroupSendRefs:
+      type: array
+      uniqueItems: true
+      maxItems: 20
+      items: {$ref: '#/components/schemas/GroupSendRef'}
+    GroupSendGrant:
+      type: object
+      additionalProperties: false
+      required: [generation, revision, group_refs]
+      properties:
+        generation: {type: string, minLength: 1}
+        revision: {type: integer, minimum: 0}
+        group_refs: {$ref: '#/components/schemas/GroupSendRefs'}
+    ReplaceGroupSendGrant:
+      type: object
+      additionalProperties: false
+      required: [generation, expected_revision, group_refs]
+      properties:
+        generation: {type: string, minLength: 1}
+        expected_revision: {type: integer, minimum: 0}
+        group_refs: {$ref: '#/components/schemas/GroupSendRefs'}
+    GroupSendContext:
+      type: object
+      additionalProperties: false
+      required: [telegram_user_id, generation, revision, group_refs]
+      properties:
+        telegram_user_id: {$ref: '#/components/schemas/GroupTelegramId'}
+        generation: {type: string, minLength: 1}
+        revision: {type: integer, minimum: 1}
+        group_refs:
+          $ref: '#/components/schemas/GroupSendRefs'
+          minItems: 1
+    GroupSendRequest:
+      type: object
+      additionalProperties: false
+      required: [operation_id, expected_generation, expected_revision, expected_telegram_user_id, group_ref, text]
+      properties:
+        operation_id: {$ref: '#/components/schemas/GroupSendOperationId'}
+        expected_generation: {type: string, minLength: 1}
+        expected_revision: {type: integer, minimum: 1}
+        expected_telegram_user_id:
+          $ref: '#/components/schemas/GroupTelegramId'
+          description: User ID from the caller's independently verified Telegram login.
+        group_ref: {$ref: '#/components/schemas/GroupSendRef'}
+        reply_to_message_id: {$ref: '#/components/schemas/ReadMessageId'}
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          pattern: '\S'
+          description: Nonblank plain text preserved verbatim, limited to 4096 UTF-16 code units.
+    GroupSendReceipt:
+      type: object
+      additionalProperties: false
+      required: [operation_id, delivery, group_ref, message_id, date]
+      properties:
+        operation_id: {$ref: '#/components/schemas/GroupSendOperationId'}
+        delivery: {const: sent}
+        group_ref: {$ref: '#/components/schemas/GroupSendRef'}
+        message_id: {$ref: '#/components/schemas/ReadMessageId'}
+        reply_to_message_id: {$ref: '#/components/schemas/ReadMessageId'}
+        date: {type: string, format: date-time, description: UTC acknowledgement timestamp.}
+    GroupSendFailureResponse:
+      oneOf:
+        - $ref: '#/components/schemas/ErrorResponse'
+        - $ref: '#/components/schemas/GroupSendError'
+    GroupSendError:
+      type: object
+      additionalProperties: false
+      required: [operation_id, error]
+      properties:
+        operation_id: {$ref: '#/components/schemas/GroupSendOperationId'}
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, delivery, retryable]
+          properties:
+            code: {type: string}
+            delivery: {type: string, enum: [not_sent, unknown]}
+            retryable:
+              type: boolean
+              description: A definitive refusal may permit a new explicit action. Never retry automatically.
+            retry_after_seconds: {type: integer, minimum: 0}
+          if:
+            properties:
+              delivery: {const: unknown}
+          then:
+            properties:
+              code: {const: delivery_unknown}
+              retryable: {const: false}
     RecordedGroups:
       type: array
       maxItems: 20
@@ -2473,6 +2850,22 @@ components:
       required:
       - state
       properties:
+        group_send_clients:
+          type: array
+          description: |
+            Only the browser owner sees configured apps here. The list is omitted when none are
+            configured. Each group_refs list is an operator ceiling, independent of consent or
+            membership. A paused app has an empty list and may still have permissions to revoke.
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, group_refs]
+            properties:
+              id: {type: string}
+              name: {type: string}
+              group_refs: {$ref: '#/components/schemas/GroupSendRefs'}
+          examples:
+            - [{id: taxmax-group-writer, name: TaxMax, group_refs: ['supergroup:42']}]
         generation:
           type: string
           description: Browser owner status includes the active link's opaque generation so the page can discard settings from a replaced account.

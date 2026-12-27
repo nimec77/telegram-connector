@@ -931,3 +931,55 @@ async fn browser_grant_update_rejects_prior_generation_at_the_same_revision() {
     )
     .await;
 }
+
+impl Fixture {
+    pub(crate) fn group_token(&self, client: &str, scope: &str, extra: Value) -> String {
+        let mut claims = self.claims(API, client, scope);
+        for (name, value) in extra.as_object().expect("claim overrides") {
+            claims[name] = value.clone();
+        }
+        token(1, "1", "at+jwt", &claims)
+    }
+}
+
+#[tokio::test]
+async fn group_send_scope_is_direct_only() {
+    let issuer = Fixture::start().await;
+    let verifier = issuer.read_verifier();
+    let scope = "telegram.group_send";
+    let verify = |extra: Value, scope: &str, audience| {
+        let verifier = verifier.clone();
+        let token = SecretString::from(issuer.group_token("writer", scope, extra));
+        async move { verifier.verify(&token, &audience).await }
+    };
+    let identity = verify(json!({}), scope, Audience::Api)
+        .await
+        .expect("direct API token");
+    assert_eq!(
+        serde_json::to_value(identity.scopes()).unwrap(),
+        json!([scope])
+    );
+    for (extra, scopes, audience) in [
+        (json!({"aud":MCP}), scope, Audience::Api),
+        (json!({"aud":MCP}), scope, Audience::Mcp),
+        (json!({"exp":1}), scope, Audience::Api),
+        (json!({"act":{"sub":GATEWAY}}), scope, Audience::Api),
+        (
+            json!({}),
+            "telegram.read telegram.group_send",
+            Audience::Api,
+        ),
+        (
+            json!({}),
+            "telegram.group_send telegram.link",
+            Audience::Api,
+        ),
+        (
+            json!({}),
+            "telegram.send telegram.group_send",
+            Audience::Api,
+        ),
+    ] {
+        assert!(verify(extra, scopes, audience).await.is_err());
+    }
+}

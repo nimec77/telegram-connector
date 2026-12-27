@@ -146,7 +146,7 @@ impl Gateway {
             (false, true) => "telegram.send",
             (false, false) => return Err(Failure::DENIED),
         };
-        if scopes.contains(&Scope::Link) {
+        if scopes.contains(&Scope::Link) || scopes.contains(&Scope::GroupSend) {
             return Err(Failure::DENIED);
         }
         let client = form_component(self.verifier.gateway_actor());

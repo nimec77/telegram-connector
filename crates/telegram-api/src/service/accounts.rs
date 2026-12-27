@@ -61,6 +61,17 @@ pub struct HostedConfig {
     /// Enable grant-gated hosted writes.
     #[serde(default)]
     pub sending_enabled: bool,
+    /// Each listed client is permanently restricted while listed, even if suspended.
+    #[serde(default, deserialize_with = "group_text_clients")]
+    pub group_text_clients: HashMap<String, HashSet<String>>,
+    /// Retained operation limit for one account generation.
+    #[serde(default = "generation_quota")]
+    pub group_send_generation_limit: usize,
+    /// Retained operation limit across all owners.
+    #[serde(default = "instance_quota")]
+    pub group_send_instance_limit: usize,
+    #[serde(skip)]
+    group_send_key: Option<SecretString>,
     /// Shared rate policy for hosted account generations.
     #[serde(default)]
     pub rate_limiting: RateLimitConfig,
@@ -89,7 +100,68 @@ where
     HashSet::deserialize(deserializer).map(Some)
 }
 
+fn generation_quota() -> usize {
+    500
+}
+fn instance_quota() -> usize {
+    50_000
+}
+
+fn group_text_clients<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<HashMap<String, HashSet<String>>, D::Error> {
+    use serde::de::{Error as _, MapAccess, Visitor};
+    struct Clients;
+    impl<'de> Visitor<'de> for Clients {
+        type Value = HashMap<String, HashSet<String>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("distinct client and supergroup grants")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut result = HashMap::new();
+            while let Some((id, groups)) = map.next_entry::<String, Vec<String>>()? {
+                let count = groups.len();
+                let groups: HashSet<_> = groups.into_iter().collect();
+                if count != groups.len() || result.insert(id, groups).is_some() {
+                    return Err(A::Error::custom("invalid group text policy"));
+                }
+            }
+            Ok(result)
+        }
+    }
+    d.deserialize_map(Clients)
+}
+
 impl HostedConfig {
+    /// Supply a stable, high-entropy fingerprint key separately from configuration files.
+    pub fn set_group_send_key(&mut self, key: SecretString) {
+        self.group_send_key = Some(key);
+    }
+
+    pub(super) fn group_send_allowed(&self, client: &str, group: &str) -> bool {
+        self.group_text_clients
+            .get(client)
+            .is_some_and(|groups| groups.contains(group))
+            && self
+                .eligible_groups
+                .as_ref()
+                .is_none_or(|groups| groups.contains(group))
+    }
+
+    pub(super) fn writer_enabled(&self, client: &str) -> bool {
+        self.sending_enabled
+            && self
+                .group_text_clients
+                .get(client)
+                .is_some_and(|groups| groups.iter().any(|g| self.group_send_allowed(client, g)))
+    }
+
+    pub(super) fn group_sending(&self) -> bool {
+        self.group_text_clients
+            .keys()
+            .any(|id| self.writer_enabled(id))
+    }
+
     pub(super) fn channel_eligible(&self, id: &str) -> bool {
         self.eligible_channels
             .as_ref()
@@ -121,6 +193,8 @@ pub(super) struct Hosted {
     drain_deadline: DrainDeadline,
     drained: CancellationToken,
     registry: AccountRegistry<ActiveAccount>,
+    #[cfg(test)]
+    pub(super) lease_attempts: std::sync::atomic::AtomicUsize,
     pub(super) streams: Arc<telegram_core::streams::StreamBudget>,
     pub(super) subscribers: Arc<tokio::sync::Semaphore>,
     pub(super) writers: super::event_writer::ActiveWriters,
@@ -166,6 +240,20 @@ impl Hosted {
         if config.telegram.api_id <= 0
             || config.telegram.api_hash.is_none()
             || !config.events.valid()
+            || config.group_text_clients.iter().any(|(id, groups)| {
+                !config.registered_clients.contains(id)
+                    || groups.len() > 20
+                    || groups
+                        .iter()
+                        .any(|g| !matches!(g.parse(), Ok(GroupRef::Supergroup(_))))
+                    || id.contains(['/', '?', '#', '\\'])
+                    || matches!(id.as_str(), "." | "..")
+                    || config.discovery_clients.contains(id)
+                    || config.author_avatar_clients.contains(id)
+            })
+            || config.group_send_generation_limit == 0
+            || config.group_send_instance_limit == 0
+            || (config.group_sending() && config.group_send_key.is_none())
             || config.registered_clients.is_empty()
             || config.registered_clients.len() > 1024
             || !config.registered_clients.iter().all(|id| valid_label(id))
@@ -242,6 +330,8 @@ impl Hosted {
             uploads,
             media: super::media::MediaStore::default(),
             avatars: super::author_avatars::AvatarStore::default(),
+            #[cfg(test)]
+            lease_attempts: Default::default(),
             registry: AccountRegistry::new(
                 config.max_accounts,
                 Duration::from_secs(config.idle_seconds),
@@ -288,6 +378,9 @@ impl Hosted {
         context: &OperationContext,
     ) -> Result<AccountLease<ActiveAccount>, ApiError> {
         let principal = identity.principal();
+        #[cfg(test)]
+        self.lease_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.open_account(principal.issuer(), principal.subject(), generation, context)
             .await
     }
@@ -426,6 +519,7 @@ impl Hosted {
 
     pub(super) fn authorized_client(&self, id: &str) -> bool {
         self.config.registered_clients.contains(id)
+            && !self.config.group_text_clients.contains_key(id)
     }
 }
 
