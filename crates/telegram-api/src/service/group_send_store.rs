@@ -17,8 +17,8 @@ pub(super) struct Owner<'a> {
     pub(super) client: &'a str,
 }
 
-pub(super) enum Reservation {
-    New,
+pub(super) enum Reservation<T> {
+    New(T),
     Existing(Outcome),
 }
 
@@ -231,11 +231,14 @@ impl GroupSendStore {
         Ok((tx, now))
     }
 
-    pub(super) async fn reserve(
+    /// Check the immutable binding before admitting new work. The synchronous
+    /// callback runs only for a fresh ID, with the reservation transaction open.
+    pub(super) async fn reserve<T>(
         &self,
         owner: Owner<'_>,
         req: &GroupSendRequest,
-    ) -> Result<Reservation, StoreError> {
+        admit: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<Reservation<T>, StoreError> {
         let timestamp = operation_timestamp(&req.operation_id).ok_or(StoreError::Invalid)?;
         let fingerprint = self.fingerprint(owner, req);
         let db = self.accounts.db.lock().await;
@@ -249,6 +252,7 @@ impl GroupSendStore {
         if !(now - 120..=now + 30).contains(&timestamp) {
             return Err(StoreError::Invalid);
         }
+        let permit = admit()?;
         let inserted = tx.execute(
             "INSERT INTO group_send_operations
              (issuer, subject, client, operation_id, generation, group_ref, fingerprint, reserved_at, state)
@@ -263,7 +267,7 @@ impl GroupSendStore {
             return Err(StoreError::Full);
         }
         tx.commit().await?;
-        Ok(Reservation::New)
+        Ok(Reservation::New(permit))
     }
 
     /// The caller checks continued permission for the returned group before

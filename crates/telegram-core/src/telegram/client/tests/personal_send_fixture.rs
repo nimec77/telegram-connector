@@ -20,7 +20,7 @@ pub trait PersonalSendFixture: Send + Sync {
     /// executes before authorization releases the lock.
     ///
     /// # Errors
-    /// Simulate a rate limit, posting denial, invalid reply or lost acknowledgement.
+    /// Simulate a rate limit, revoked session, posting denial, invalid reply or lost acknowledgement.
     async fn submit(&self) -> Result<(), SendFailure>;
 }
 
@@ -85,6 +85,7 @@ async fn submit(fixture: &dyn PersonalSendFixture) -> Result<Vec<u8>, Invocation
     if let Err(error) = fixture.submit().await {
         let (code, name) = match error.kind() {
             SendFailureKind::RateLimited => (420, "SLOWMODE_WAIT"),
+            SendFailureKind::Unauthenticated => (401, "SESSION_REVOKED"),
             SendFailureKind::SendForbidden => (403, "CHAT_WRITE_FORBIDDEN"),
             SendFailureKind::InvalidReplyTarget => (400, "REPLY_TO_INVALID"),
             _ => return Ok(Vec::new()),

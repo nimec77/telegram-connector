@@ -587,6 +587,7 @@ async fn group_send_refusals_and_unknown_are_replayed_verbatim() {
     for (n, (kind, status, code)) in [
         (SendFailureKind::DeliveryUnknown, 503, "delivery_unknown"),
         (SendFailureKind::RateLimited, 429, "rate_limited"),
+        (SendFailureKind::Unauthenticated, 401, "unauthenticated"),
         (SendFailureKind::SendForbidden, 403, "send_forbidden"),
         (
             SendFailureKind::InvalidReplyTarget,
@@ -612,6 +613,9 @@ async fn group_send_refusals_and_unknown_are_replayed_verbatim() {
             assert_eq!(response.status(), status, "{code}");
             if status == 429 {
                 assert_eq!(response.headers()["retry-after"], "11");
+            }
+            if status == 401 {
+                assert!(response.headers().contains_key("www-authenticate"));
             }
             assert_eq!(response.json::<Value>().await.unwrap(), expected);
         }
@@ -925,4 +929,174 @@ async fn group_send_denies_receipt_to_a_revoked_caller_after_enqueue() {
         .unwrap();
     assert_eq!(receipt["delivery"], "sent");
     assert_eq!(transport.calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn group_send_replay_only_requires_continued_access_to_the_original_group() {
+    let issuer = Issuer::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(root.path());
+    cfg["group_text_clients"]["writer"] = json!(["supergroup:42", "supergroup:43"]);
+    let server = Server::start(&issuer, cfg).await;
+    let transport = Arc::new(Transport::default());
+    let _session = server.seed(Arc::clone(&transport)).await;
+    server.grant(0, &["supergroup:42", "supergroup:43"]).await;
+    let token = issuer.direct_token(Audience::Api, "writer", SCOPE);
+    let body = server.body(7);
+    let sent = server
+        .post(&token, &body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    server.grant(1, &["supergroup:42"]).await;
+    let replay = server.post(&token, &body).send().await.unwrap();
+    assert_eq!(replay.status(), 200);
+    assert_eq!(replay.json::<Value>().await.unwrap(), sent);
+    assert_eq!(
+        server
+            .post(&token, &server.body(8))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    let mut changed = body.clone();
+    changed["expected_revision"] = json!(2);
+    assert_eq!(
+        server.post(&token, &changed).send().await.unwrap().status(),
+        409
+    );
+    assert_eq!(server.hosted.lease_attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(transport.calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn group_send_pending_replay_needs_no_worker_capacity() {
+    let issuer = Issuer::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(&issuer, config(root.path())).await;
+    let transport = Arc::new(Transport::default());
+    let _session = server.seed(Arc::clone(&transport)).await;
+    server.grant(0, &["supergroup:42"]).await;
+    let token = issuer.direct_token(Audience::Api, "writer", SCOPE);
+    let body = server.body(7);
+    let _permits = server
+        .hosted
+        .group_workers
+        .acquire_many(server.hosted.config.max_in_flight as u32 - 1)
+        .await
+        .unwrap();
+    transport.pause_after.store(true, Ordering::Release);
+    let sending = tokio::spawn(server.post(&token, &body).send());
+    barrier(&transport.enqueued).await;
+    assert_eq!(
+        server.post(&token, &body).send().await.unwrap().status(),
+        202
+    );
+    assert_eq!(
+        server
+            .post(&token, &server.body(8))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+    transport.ack.notify_one();
+    assert_eq!(sending.await.unwrap().unwrap().status(), 200);
+    assert_eq!(transport.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(server.hosted.lease_attempts.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn group_send_cold_lease_capacity_refusal_is_durable_and_warm_owner_can_send() {
+    let issuer = Issuer::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(root.path());
+    cfg["max_accounts"] = json!(1);
+    let server = Server::start(&issuer, cfg).await;
+    let transport = Arc::new(Transport::default());
+    let _session = server.seed(Arc::clone(&transport)).await;
+    server.grant(0, &["supergroup:42"]).await;
+    let verifier = issuer.read_verifier();
+    let other = server
+        .hosted
+        .store
+        .start(verifier.issuer(), "cold-owner")
+        .await
+        .unwrap();
+    server.hosted.store.activate(&other, 102).await.unwrap();
+    server
+        .hosted
+        .store
+        .replace_group_send_grant(
+            &other,
+            "writer",
+            crate::contracts::ReplaceGroupSendGrant {
+                generation: other.id().into(),
+                expected_revision: 0,
+                group_refs: vec!["supergroup:42".into()],
+            },
+        )
+        .await
+        .unwrap();
+    let cold = issuer.group_token("writer", SCOPE, json!({"stable_sub":"cold-owner"}));
+    let warm = issuer.direct_token(Audience::Api, "writer", SCOPE);
+    let body = server.body(12);
+    let mut first = body.clone();
+    first["expected_telegram_user_id"] = json!("102");
+    first["expected_generation"] = json!(other.id());
+    for req in [
+        server.post(&cold, &first),
+        server.post(&cold, &first),
+        server.status(&cold, &first),
+    ] {
+        let refusal = req.send().await.unwrap();
+        assert_eq!(refusal.status(), 429);
+        let failure = refusal.json::<Value>().await.unwrap();
+        assert_eq!(failure["error"]["code"], "send_capacity_reached");
+        assert_eq!(failure["error"]["delivery"], "not_sent");
+    }
+    assert_eq!(server.hosted.lease_attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        server.status(&warm, &body).send().await.unwrap().status(),
+        404
+    );
+    assert_eq!(
+        server.post(&warm, &body).send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(server.hosted.lease_attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(transport.calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn group_send_mutations_require_named_json_fields() {
+    let issuer = Issuer::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::start(&issuer, config(root.path())).await;
+    let transport = Arc::new(Transport::default());
+    let _session = server.seed(Arc::clone(&transport)).await;
+    server.grant(0, &["supergroup:42"]).await;
+    let token = issuer.direct_token(Audience::Api, "writer", SCOPE);
+    let request = server.body(10);
+    let positional = json!([
+        request["operation_id"],
+        server.generation.id(),
+        1,
+        "101",
+        "supergroup:42",
+        812,
+        "sentinel-private-draft"
+    ]);
+    let response = server.post(&token, &positional).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(transport.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(server.hosted.lease_attempts.load(Ordering::Relaxed), 0);
 }

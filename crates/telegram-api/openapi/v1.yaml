@@ -1919,8 +1919,9 @@ paths:
         relinking and sender mismatch. Use a single permitted, joined, non-forum supergroup.
         Omit reply_to_message_id for a root. An invalid parent never becomes a root.
         No media, formatting, automatic splitting, link previews or custom sender are supported.
-        An identical operation returns its existing result while authorized. Reusing the ID
-        with changed input or a stale precondition can return 409. Never automatically retry
+        An identical operation returns its existing result while the original group, sender
+        and generation remain authorized, even if other groups changed. Changed input under
+        the same ID or stale preconditions on a new action return 409. Never automatically retry
         a POST. After a lost response, look up the same operation ID.
       security:
         - AccessToken: []
@@ -1945,7 +1946,7 @@ paths:
         '400':
           $ref: '#/components/responses/GroupSendFailure'
         '401':
-          $ref: '#/components/responses/Unauthenticated'
+          $ref: '#/components/responses/GroupSendUnauthenticated'
         '403':
           $ref: '#/components/responses/GroupSendFailure'
         '404':
@@ -1987,7 +1988,7 @@ paths:
         '400':
           $ref: '#/components/responses/GroupSendFailure'
         '401':
-          $ref: '#/components/responses/Unauthenticated'
+          $ref: '#/components/responses/GroupSendUnauthenticated'
         '403':
           $ref: '#/components/responses/GroupSendFailure'
         '404':
@@ -2212,6 +2213,16 @@ components:
       description: |
         Invalid request, access error, stale precondition, unavailable resource, timeout or stored refusal.
         Only a stored operation error carries an operation ID and delivery classification.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/GroupSendFailureResponse'}
+    GroupSendUnauthenticated:
+      description: |
+        Invalid API credential or a stored Telegram session refusal. A stored refusal includes
+        the operation ID and error.delivery. Renew the affected authorization before any new action.
+      headers:
+        WWW-Authenticate:
+          schema: {type: string}
       content:
         application/json:
           schema: {$ref: '#/components/schemas/GroupSendFailureResponse'}

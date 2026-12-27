@@ -62,15 +62,18 @@ async fn group_send_duplicate_reserves_once() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path(), NOW).await;
     let req = request(NOW);
-    let (left, right) = tokio::join!(store.reserve(OWNER, &req), store.reserve(OWNER, &req));
+    let (left, right) = tokio::join!(
+        store.reserve(OWNER, &req, || Ok(())),
+        store.reserve(OWNER, &req, || Ok(()))
+    );
     assert!(matches!(
         (left, right),
         (
-            Ok(Reservation::New),
+            Ok(Reservation::New(())),
             Ok(Reservation::Existing(Outcome::Pending))
         ) | (
             Ok(Reservation::Existing(Outcome::Pending)),
-            Ok(Reservation::New)
+            Ok(Reservation::New(()))
         )
     ));
     assert_eq!(lookup(&store, &req).await.unwrap(), Outcome::Pending);
@@ -126,7 +129,7 @@ async fn group_send_duplicate_reserves_once() {
         },
     ] {
         assert!(matches!(
-            store.reserve(OWNER, &changed).await,
+            store.reserve(OWNER, &changed, || Ok(())).await,
             Err(StoreError::Conflict)
         ));
         assert_eq!(
@@ -170,8 +173,8 @@ async fn group_send_restart_never_redispatches() {
         let store = open(root.path(), NOW).await;
         let req = request(NOW);
         assert!(matches!(
-            store.reserve(OWNER, &req).await,
-            Ok(Reservation::New)
+            store.reserve(OWNER, &req, || Ok(())).await,
+            Ok(Reservation::New(()))
         ));
         if marked {
             store.mark_dispatching(OWNER, &req).await.unwrap();
@@ -190,7 +193,7 @@ async fn group_send_restart_never_redispatches() {
             assert!(matches!(recovered, Outcome::NotSent { .. }));
         }
         assert!(
-            matches!(store.reserve(OWNER, &req).await, Ok(Reservation::Existing(outcome)) if outcome == recovered)
+            matches!(store.reserve(OWNER, &req, ||Ok(())).await, Ok(Reservation::Existing(outcome)) if outcome == recovered)
         );
         assert_eq!(
             store.mark_dispatching(OWNER, &req).await,
@@ -206,7 +209,7 @@ async fn group_send_freshness_retention_and_clock_regression() {
     let req = request(NOW - 120);
     for timestamp in [NOW - 121, NOW + 31] {
         assert!(matches!(
-            store.reserve(OWNER, &request(timestamp)).await,
+            store.reserve(OWNER, &request(timestamp), || Ok(())).await,
             Err(StoreError::Invalid)
         ));
     }
@@ -219,8 +222,11 @@ async fn group_send_freshness_retention_and_clock_regression() {
     ] {
         assert!(!valid_operation_id(&invalid));
     }
-    store.reserve(OWNER, &req).await.unwrap();
-    store.reserve(OWNER, &request(NOW + 30)).await.unwrap();
+    store.reserve(OWNER, &req, || Ok(())).await.unwrap();
+    store
+        .reserve(OWNER, &request(NOW + 30), || Ok(()))
+        .await
+        .unwrap();
     store.mark_dispatching(OWNER, &req).await.unwrap();
     store.finish(OWNER, &req, &sent(&req)).await.unwrap();
     set_now(&store, NOW + 86_399);
@@ -230,14 +236,14 @@ async fn group_send_freshness_retention_and_clock_regression() {
     assert_eq!(lookup(&store, &req).await, Err(StoreError::Missing));
     store.recover_and_prune(false).await.unwrap();
     assert!(matches!(
-        store.reserve(OWNER, &req).await,
+        store.reserve(OWNER, &req, || Ok(())).await,
         Err(StoreError::Invalid)
     ));
     drop(store);
     let store = open(root.path(), NOW + 86_400).await;
     set_now(&store, NOW);
     assert!(matches!(
-        store.reserve(OWNER, &req).await,
+        store.reserve(OWNER, &req, || Ok(())).await,
         Err(StoreError::Unavailable)
     ));
     assert_eq!(
@@ -252,19 +258,19 @@ async fn group_send_capacity_and_maintenance_do_not_displace_live_evidence() {
     let store = open(root.path(), NOW).await;
     let req = request(NOW);
     let second = request(NOW + 1);
-    store.reserve(OWNER, &req).await.unwrap();
+    store.reserve(OWNER, &req, || Ok(())).await.unwrap();
     store.mark_dispatching(OWNER, &req).await.unwrap();
-    store.reserve(OWNER, &second).await.unwrap();
+    store.reserve(OWNER, &second, || Ok(())).await.unwrap();
     let mut other = request(NOW + 2);
     assert!(matches!(
-        store.reserve(OWNER, &other).await,
+        store.reserve(OWNER, &other, || Ok(())).await,
         Err(StoreError::Full)
     ));
     other.expected_generation = "other".into();
-    store.reserve(OWNER, &other).await.unwrap();
+    store.reserve(OWNER, &other, || Ok(())).await.unwrap();
     other.operation_id = request(NOW + 3).operation_id;
     assert!(matches!(
-        store.reserve(OWNER, &other).await,
+        store.reserve(OWNER, &other, || Ok(())).await,
         Err(StoreError::Full)
     ));
     set_now(&store, NOW + 150);
@@ -272,7 +278,7 @@ async fn group_send_capacity_and_maintenance_do_not_displace_live_evidence() {
     assert_eq!(lookup(&store, &req).await.unwrap(), Outcome::Pending);
     assert_eq!(lookup(&store, &second).await.unwrap(), Outcome::Pending);
     assert!(matches!(
-        store.reserve(OWNER, &req).await,
+        store.reserve(OWNER, &req, || Ok(())).await,
         Ok(Reservation::Existing(Outcome::Pending))
     ));
     set_now(&store, NOW + 151);
@@ -294,7 +300,7 @@ async fn group_send_rejects_missing_or_changed_key_and_failed_commit() {
     let store = open(root.path(), NOW).await;
     assert!(GroupSendStore::try_new(Arc::clone(&store.accounts), "".into(), 1, 2).is_err());
     let req = request(NOW);
-    store.reserve(OWNER, &req).await.unwrap();
+    store.reserve(OWNER, &req, || Ok(())).await.unwrap();
     store
         .accounts
         .db
@@ -333,7 +339,7 @@ async fn group_send_failed_finalization_recovers_as_unknown() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path(), NOW).await;
     let req = request(NOW);
-    store.reserve(OWNER, &req).await.unwrap();
+    store.reserve(OWNER, &req, || Ok(())).await.unwrap();
     store.mark_dispatching(OWNER, &req).await.unwrap();
     store
         .accounts
@@ -354,7 +360,7 @@ async fn group_send_failed_finalization_recovers_as_unknown() {
     let store = open(root.path(), NOW + 1).await;
     assert_eq!(lookup(&store, &req).await.unwrap(), Outcome::Unknown);
     assert!(matches!(
-        store.reserve(OWNER, &req).await,
+        store.reserve(OWNER, &req, || Ok(())).await,
         Ok(Reservation::Existing(Outcome::Unknown))
     ));
 }
@@ -364,7 +370,7 @@ async fn group_send_prunes_at_most_five_hundred_per_pass() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path(), NOW).await;
     let req = request(NOW);
-    store.reserve(OWNER, &req).await.unwrap();
+    store.reserve(OWNER, &req, || Ok(())).await.unwrap();
     store.accounts.db.lock().await.execute(
         "WITH RECURSIVE expired(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM expired WHERE n<501)
          INSERT INTO group_send_operations

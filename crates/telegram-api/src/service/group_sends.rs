@@ -85,10 +85,12 @@ fn validate(request: &GroupSendRequest) -> Result<PersonalGroupText, ApiError> {
 }
 
 // Called under the same transition lock at reservation and first poll.
-async fn authorize(access: &ReadAccess, request: &GroupSendRequest) -> Result<(), ApiError> {
+async fn current_revision(
+    access: &ReadAccess,
+    request: &GroupSendRequest,
+) -> Result<u64, ApiError> {
     let snapshot = effective_context(access).await?;
     if snapshot.generation != request.expected_generation
-        || snapshot.revision != request.expected_revision
         || snapshot.telegram_user_id != request.expected_telegram_user_id
     {
         return Err(ApiError::new(ErrorCode::Conflict));
@@ -96,7 +98,7 @@ async fn authorize(access: &ReadAccess, request: &GroupSendRequest) -> Result<()
     if !snapshot.group_refs.contains(&request.group_ref) {
         return Err(ApiError::new(ErrorCode::Forbidden));
     }
-    Ok(())
+    Ok(snapshot.revision)
 }
 
 pub(super) async fn lookup(
@@ -128,19 +130,28 @@ pub(super) async fn post(
     let access = ReadAccess::direct_group_send(&state, &headers).await?;
     let Json(request) = body.map_err(super::json_error)?;
     let personal = validate(&request)?;
-    let permit = Arc::clone(&access.hosted.group_workers)
-        .try_acquire_owned()
-        .map_err(|_| ApiError::new(ErrorCode::RateLimited))?;
-    {
+    let permit = {
         let _transition = access.current().await?;
-        authorize(&access, &request).await?;
-        if let Reservation::Existing(outcome) =
-            ledger(&access)?.reserve(owner(&access), &request).await?
+        let revision = current_revision(&access, &request).await?;
+        let admit = || {
+            if request.expected_revision != revision {
+                return Err(StoreError::Conflict);
+            }
+            Arc::clone(&access.hosted.group_workers)
+                .try_acquire_owned()
+                .map_err(|_| StoreError::Full)
+        };
+        match ledger(&access)?
+            .reserve(owner(&access), &request, admit)
+            .await?
         {
-            access.revalidate().await?;
-            return Ok(response(request.operation_id, outcome));
+            Reservation::New(permit) => permit,
+            Reservation::Existing(outcome) => {
+                access.revalidate().await?;
+                return Ok(response(request.operation_id, outcome));
+            }
         }
-    }
+    };
     // Transfer the reservation synchronously. A dropped response cancels preparation.
     // Once enqueued the worker owns the acknowledgement, even after a disconnect.
     let abandoned = CancellationToken::new();
@@ -180,10 +191,10 @@ impl DispatchGate for GroupSendGate<'_> {
         let denied = || SendFailure::not_sent(SendFailureKind::SendForbidden, None);
         let unavailable = || SendFailure::not_sent(SendFailureKind::Unavailable, None);
         let _transition = self.access.current().await.map_err(|_| denied())?;
-        authorize(self.access, self.request)
+        let revision = current_revision(self.access, self.request)
             .await
             .map_err(|_| denied())?;
-        if self.cancelled() {
+        if revision != self.request.expected_revision || self.cancelled() {
             return Err(denied());
         }
         let ledger = ledger(self.access).map_err(|_| unavailable())?;

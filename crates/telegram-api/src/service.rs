@@ -341,6 +341,11 @@ async fn admit(State(state): State<Arc<ServiceState>>, request: Request, next: N
                     Ok(Err(_)) => return ApiError::new(ErrorCode::PayloadTooLarge).into_response(),
                     Err(_) => return ApiError::new(ErrorCode::Timeout).into_response(),
                 };
+                // Serde also accepts structs as positional sequences. Mutations
+                // of consent and personal messages require named JSON fields.
+                if group_send_path && !bytes.trim_ascii_start().starts_with(b"{") {
+                    return ApiError::new(ErrorCode::InvalidRequest).into_response();
+                }
                 Request::from_parts(parts, Body::from(bytes))
             } else {
                 request

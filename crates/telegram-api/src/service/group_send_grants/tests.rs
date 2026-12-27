@@ -172,6 +172,16 @@ async fn group_send_cross_owner_denied() {
         get(path).await.unwrap().json::<Value>().await.unwrap(),
         json!({"generation":own.id(),"revision":0,"group_refs":[]})
     );
+    let positional = http
+        .put(format!("{base}/v1/{path}"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, "https://service.example")
+        .header("x-csrf-token", session["csrf_token"].as_str().unwrap())
+        .json(&json!([own.id(), 0, []]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(positional.status(), StatusCode::BAD_REQUEST);
     assert_eq!(context().await.unwrap().status(), StatusCode::FORBIDDEN);
     assert_eq!(
         put(&foreign, 0, &[]).await.unwrap().status(),
