@@ -47,6 +47,16 @@ impl ReadAccess {
         Self::verify(state, headers, Scope::Read, true).await
     }
 
+    pub(super) async fn direct_group_send(
+        state: &Arc<ServiceState>,
+        headers: &HeaderMap,
+    ) -> Result<Self, ApiError> {
+        if headers.contains_key(header::COOKIE) {
+            return Err(ApiError::new(ErrorCode::Unauthenticated));
+        }
+        Self::verify(state, headers, Scope::GroupSend, true).await
+    }
+
     async fn verify(
         state: &Arc<ServiceState>,
         headers: &HeaderMap,

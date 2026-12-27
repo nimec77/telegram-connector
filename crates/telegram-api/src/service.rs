@@ -13,6 +13,7 @@ mod group_changes;
 mod group_discovery;
 mod group_journal;
 mod group_reader;
+mod group_send_grants;
 mod http_error;
 mod linking;
 mod media;
@@ -221,6 +222,11 @@ fn build_router(
                 "/v1/account/recordings",
                 get(recordings::get).put(recordings::put),
             )
+            .route(
+                "/v1/account/group-send-grants/{client}",
+                get(group_send_grants::grant).put(group_send_grants::update_grant),
+            )
+            .route("/v1/group-sends/context", get(group_send_grants::context))
             .route("/v1/capabilities", get(authorization::capabilities))
             .route("/v1/events", get(events::subscribe))
             .route("/v1/groups/recordings", get(group_discovery::list))

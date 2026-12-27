@@ -41,6 +41,43 @@ PRAGMA user_version = 1;
 COMMIT;
 ";
 
+// Logout deletes the generation and its consent. Operation IDs must remain
+// reserved across relinks until the delivery evidence expires.
+const GROUP_SEND_SCHEMA: &str = "
+CREATE TABLE group_send_grants (
+    generation TEXT NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    client TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    group_refs TEXT NOT NULL,
+    PRIMARY KEY (generation, client)
+) STRICT;
+CREATE TABLE group_send_meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    key_check BLOB NOT NULL CHECK (length(key_check) = 32),
+    clock_floor INTEGER NOT NULL
+) STRICT;
+CREATE TABLE group_send_operations (
+    issuer TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    client TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    generation TEXT NOT NULL,
+    group_ref TEXT NOT NULL,
+    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
+    reserved_at INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('reserved', 'dispatching', 'terminal')),
+    outcome TEXT,
+    expires_at INTEGER,
+    PRIMARY KEY (issuer, subject, client, operation_id),
+    CHECK ((state = 'terminal') = (outcome IS NOT NULL)),
+    CHECK ((state = 'terminal') = (expires_at IS NOT NULL))
+) STRICT;
+CREATE INDEX group_send_generation ON group_send_operations(generation);
+CREATE INDEX group_send_expiry ON group_send_operations(expires_at);
+CREATE INDEX group_send_pending ON group_send_operations(reserved_at) WHERE expires_at IS NULL;
+PRAGMA user_version = 4;
+";
+
 /// Account metadata or lifecycle failure with no secret-bearing source payload.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -135,7 +172,7 @@ pub(super) struct RecordingSettings {
 
 /// Private service metadata database and its exclusive data-root lock.
 pub struct AccountStore {
-    db: Mutex<Connection>,
+    pub(super) db: Mutex<Connection>,
     root: PathBuf,
     _lock: File,
 }
@@ -145,11 +182,18 @@ impl AccountStore {
         &self.root
     }
 
-    /// Acquire the data-root lock, then open and migrate its metadata database.
+    /// Acquire the data-root lock and migrate the account database to schema 4,
+    /// including the restricted writer ledger. Older binaries reject this root.
     ///
     /// # Errors
     /// Returns a conflict for an occupied root or fails if storage is insecure or unavailable.
     pub async fn open(root: &Path) -> Result<Self, StorageError> {
+        Self::open_config(root, true).await
+    }
+
+    // A reader-only deployment can stay on schema 3. Never downgrade an
+    // existing writer root when disabling the restricted client policy.
+    pub(super) async fn open_config(root: &Path, writer: bool) -> Result<Self, StorageError> {
         let lock_path = prepare_private_database(&root.join("service.lock"))
             .await
             .map_err(|_| StorageError::Unavailable)?;
@@ -187,7 +231,7 @@ impl AccountStore {
             .get::<i64>(0)
             .map_err(db_failure)?;
         drop(rows);
-        if version > 3 {
+        if version > 4 {
             return Err(StorageError::Unavailable);
         }
         db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")
@@ -216,6 +260,11 @@ impl AccountStore {
             )
             .await
             .map_err(db_failure)?;
+        }
+        if writer && version < 4 {
+            db.execute_transactional_batch(GROUP_SEND_SCHEMA)
+                .await
+                .map_err(db_failure)?;
         }
         let store = Self {
             db: Mutex::new(db),
@@ -830,15 +879,15 @@ fn remove_generation(generation: &AccountGeneration) -> Result<(), StorageError>
     }
 }
 
-fn db_failure(_: libsql::Error) -> StorageError {
+pub(super) fn db_failure(_: libsql::Error) -> StorageError {
     StorageError::Unavailable
 }
 
-fn integer(value: u64) -> Result<i64, StorageError> {
+pub(super) fn integer(value: u64) -> Result<i64, StorageError> {
     i64::try_from(value).map_err(|_| StorageError::InvalidGrant)
 }
 
-fn changed(count: u64) -> Result<(), StorageError> {
+pub(super) fn changed(count: u64) -> Result<(), StorageError> {
     if count == 1 {
         Ok(())
     } else {
@@ -849,6 +898,86 @@ fn changed(count: u64) -> Result<(), StorageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn group_send_migration_preserves_v3_without_inheriting_broad_send() {
+        let root = tempfile::tempdir().expect("private root");
+        let store = AccountStore::open_config(root.path(), false)
+            .await
+            .expect("reader");
+        let db = store.db.lock().await;
+        let mut rows = db.query("PRAGMA user_version", ()).await.expect("version");
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            3
+        );
+        drop(rows);
+        drop(db);
+        let account = store.start("issuer", "owner").await.expect("start");
+        store.activate(&account, 101).await.expect("activate");
+        let grant = store
+            .update_grant_with_groups(
+                &account,
+                "client",
+                GrantUpdate {
+                    expected_revision: 0,
+                    read: ReadGrant::Channels(vec!["42".into()]),
+                    send_enabled: true,
+                },
+                Some(vec!["supergroup:42".into()]),
+            )
+            .await
+            .expect("broad grant");
+        store
+            .db
+            .lock()
+            .await
+            .execute_batch(
+                r#"UPDATE generations SET recording_revision=3,
+                   recording_groups='{"supergroup:42":{"epoch":2,"pts":321}}';"#,
+            )
+            .await
+            .expect("prepare v3 database");
+        drop(store);
+
+        let store = AccountStore::open_config(root.path(), true)
+            .await
+            .expect("migrate");
+        assert_eq!(
+            store.grant(&account, "client").await.expect("preserved"),
+            grant
+        );
+        let settings = store.recordings(&account).await.expect("recordings");
+        assert_eq!(settings.revision, 3);
+        assert_eq!(settings.groups["supergroup:42"].pts, 321);
+        let db = store.db.lock().await;
+        let mut rows = db.query("PRAGMA user_version", ()).await.expect("version");
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            4
+        );
+        drop(rows);
+        let mut rows = db.query(
+            "SELECT count(*) FROM group_send_grants UNION ALL SELECT count(*) FROM group_send_operations",
+            (),
+        ).await.expect("new tables");
+        for _ in 0..2 {
+            assert_eq!(
+                rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+                0
+            );
+        }
+        drop(rows);
+        db.execute_batch("PRAGMA user_version=5;")
+            .await
+            .expect("future schema");
+        drop(db);
+        drop(store);
+        assert!(matches!(
+            AccountStore::open(root.path()).await,
+            Err(StorageError::Unavailable)
+        ));
+    }
 
     #[tokio::test]
     async fn interrupted_verification_is_quarantined_on_restart() {

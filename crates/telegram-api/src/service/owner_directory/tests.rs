@@ -34,6 +34,16 @@ async fn owner_group_directory_is_origin_bound_charged_and_generation_scoped() {
         .build()
         .expect("HTTP client");
     let endpoint = format!("{base}/v1/account/groups");
+    let write = http
+        .put(format!(
+            "{base}/v1/account/group-send-grants/browser-client"
+        ))
+        .header(header::COOKIE, &session)
+        .json(&json!({"generation":"foreign","expected_revision":0,"group_refs":[]}))
+        .send()
+        .await
+        .expect("owner mutation without CSRF");
+    assert_eq!(write.status(), StatusCode::FORBIDDEN);
     let owner_get = |query: &str| {
         http.get(format!("{endpoint}{query}"))
             .header(header::COOKIE, &session)

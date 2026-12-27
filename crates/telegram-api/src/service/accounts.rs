@@ -303,7 +303,10 @@ impl Hosted {
         let recording_possible = eligible_groups
             .as_ref()
             .is_none_or(|groups| !groups.is_empty());
-        let store = Arc::new(AccountStore::open(&config.data_root).await?);
+        let store = Arc::new(
+            AccountStore::open_config(&config.data_root, !config.group_text_clients.is_empty())
+                .await?,
+        );
         let journal = if recording_possible {
             Some(GroupJournal::open(store.root(), config.group_changes.retention()).await?)
         } else if GroupJournal::exists(store.root()) {
@@ -746,6 +749,8 @@ pub(super) struct AccountInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     generation: Option<String>,
     cached_status: Option<CachedStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    group_send_clients: Vec<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -799,6 +804,11 @@ pub(super) async fn status(
             .filter(|_| browser_owner)
             .map(|active| active.id().to_owned()),
         cached_status,
+        group_send_clients: if browser_owner {
+            super::owner_directory::group_send_clients(hosted)
+        } else {
+            vec![]
+        },
     }))
 }
 
@@ -945,6 +955,7 @@ pub(super) async fn unlink(
         state: status,
         generation: None,
         cached_status: None,
+        group_send_clients: vec![],
     }))
 }
 

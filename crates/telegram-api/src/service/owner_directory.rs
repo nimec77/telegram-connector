@@ -19,6 +19,29 @@ use tokio::time::Instant;
 
 type PageQuery = Result<Query<ListChannels>, QueryRejection>;
 
+// Keep revocation available even if Telegram cannot open the live directory.
+pub(super) fn group_send_clients(hosted: &Hosted) -> Vec<Value> {
+    let mut clients: Vec<_> = hosted.config.group_text_clients.iter().collect();
+    clients.sort_unstable_by_key(|(id, _)| *id);
+    clients
+        .into_iter()
+        .map(|(id, refs)| {
+            let mut groups: Vec<_> = refs
+                .iter()
+                .filter(|group| {
+                    hosted.config.sending_enabled && hosted.config.group_send_allowed(id, group)
+                })
+                .collect();
+            groups.sort_unstable();
+            let mut client = json!({"id":id,"group_refs":groups});
+            if let Some(name) = hosted.config.client_names.get(id) {
+                client["name"] = json!(name);
+            }
+            client
+        })
+        .collect()
+}
+
 enum Directory {
     Channels,
     Groups,
@@ -165,6 +188,7 @@ impl Directory {
                 ids.sort_unstable();
                 let clients: Vec<_> = ids
                     .into_iter()
+                    .filter(|id| hosted.authorized_client(id))
                     .map(|id| {
                         let mut client = json!({"id":id});
                         if let Some(name) = hosted.config.client_names.get(id) {
