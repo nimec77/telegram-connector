@@ -6,6 +6,7 @@ use super::TelegramClient;
 use super::reader_session::{self, Mode};
 use crate::config::{SearchConfig, TelegramConfig};
 use crate::error::Error;
+use crate::telegram::session_storage;
 use crate::telegram::timeout::with_timeout;
 use crate::telegram::types::AccountStatus;
 use grammers_client::{Client, tl};
@@ -63,6 +64,32 @@ impl TelegramClient {
         Self::open(config, search, Mode::Recording(control)).await
     }
 
+    /// Reopen a retired generation without SDK retries or automatic sign-in.
+    /// The caller owns the exclusive generation lease, logout RPC deadline and retry schedule.
+    ///
+    /// # Errors
+    /// Rejects a missing session and returns the usual [Self::new] storage or configuration errors.
+    pub async fn new_for_logout(config: &TelegramConfig) -> Result<Self, Error> {
+        if !config.session_file.is_file() {
+            return Err(Error::Auth("Missing retirement session".into()));
+        }
+        Self::open(
+            config,
+            &crate::config::defaults::default_search_config(),
+            Mode::Logout,
+        )
+        .await
+    }
+
+    pub(super) async fn new_for_login(config: &TelegramConfig) -> Result<Self, Error> {
+        Self::open(
+            config,
+            &crate::config::defaults::default_search_config(),
+            Mode::Login,
+        )
+        .await
+    }
+
     async fn open(
         config: &TelegramConfig,
         search: &SearchConfig,
@@ -74,8 +101,11 @@ impl TelegramClient {
             )
         })?;
         tracing::debug!("Opening private session storage");
-        let session =
-            crate::telegram::session_storage::open_private_session(&config.session_file).await?;
+        let session = if matches!(mode, Mode::Login) {
+            session_storage::open_login_session(&config.session_file).await?
+        } else {
+            session_storage::open_private_session(&config.session_file).await?
+        };
 
         // Create sender pool
         tracing::info!("Creating sender pool...");

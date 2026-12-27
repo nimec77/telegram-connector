@@ -39,6 +39,7 @@ mod ops_search;
 mod ops_send;
 mod ops_stats;
 mod ops_transcribe;
+mod qr_login;
 mod raw_fetch;
 mod raw_page;
 mod raw_pager;
@@ -99,6 +100,7 @@ mod session_upgrade_tests;
 #[cfg(feature = "image-preview")]
 pub use ops_avatars::AuthorPhoto;
 pub use ops_groups::GroupMembership;
+pub use qr_login::{DirectLogin, LoginStep};
 pub(crate) use resolve::username_to_resolve;
 
 /// Telegram client wrapping grammers-client

@@ -8,12 +8,24 @@ use std::sync::Arc;
 
 pub(super) enum Mode {
     Standard,
+    Login,
+    Logout,
     Streams,
     #[cfg(feature = "recording-keepalive")]
     Recording(super::HomeKeepalive),
 }
 
 pub(super) fn sender_pool(session: Arc<SqliteSession>, api_id: i32, mode: Mode) -> SenderPool {
+    if matches!(mode, Mode::Login | Mode::Logout) {
+        return SenderPool::with_configuration(
+            session,
+            api_id,
+            grammers_mtsender::ConnectionParams {
+                retry_policy: Box::new(grammers_mtsender::NoRetries),
+                ..Default::default()
+            },
+        );
+    }
     if matches!(mode, Mode::Standard) {
         return SenderPool::new(session, api_id);
     }
