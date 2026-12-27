@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.1] - 2026-12-27
+
+### Fixed
+
+- Release and source builds now use a bundled copy of the pinned Telegram dependencies, so they can build while Codeberg is unavailable. This release includes the [direct Telegram sign-in and restricted writer](https://github.com/nimec77/telegram-connector/blob/v0.38.1/docs/hosted-services.md#direct-telegram-authentication) introduced in 0.38.0. OIDC remains the default and sending stays disabled by default.
+
 ## [0.38.0] - 2026-12-27
 
 ### Added
