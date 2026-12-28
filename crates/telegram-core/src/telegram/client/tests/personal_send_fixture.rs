@@ -1,6 +1,6 @@
 //! Offline Telegram observations for exercising the hosted first-poll boundary.
 use crate::telegram::client::TelegramClient;
-use crate::telegram::client::send_personal::{PersonalReads, send_personal_with};
+use crate::telegram::client::send_personal::{PersonalReads, SenderLookup, send_personal_with};
 use crate::telegram::sending::{DispatchGate, SendDeadline};
 use crate::telegram::types::sending::{
     PersonalGroupText, SendFailure, SendFailureKind, SentMessage,
@@ -54,8 +54,8 @@ impl PersonalReads for Script<'_> {
         Ok(vec![group.into()])
     }
 
-    async fn identities(&self, _: PeerRef) -> Result<Vec<tl::enums::SendAsPeer>, SendFailure> {
-        Ok(vec![
+    async fn identities(&self, _: PeerRef) -> Result<SenderLookup, SendFailure> {
+        Ok(SenderLookup::Listed(vec![
             tl::types::SendAsPeer {
                 premium_required: false,
                 peer: tl::types::PeerUser {
@@ -64,7 +64,7 @@ impl PersonalReads for Script<'_> {
                 .into(),
             }
             .into(),
-        ])
+        ]))
     }
 
     async fn parents(

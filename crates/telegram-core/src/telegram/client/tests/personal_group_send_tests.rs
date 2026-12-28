@@ -1,6 +1,9 @@
 //! Real preflight, wire request and first poll, with offline Telegram replies.
 use crate::config::TimeoutConfig;
-use crate::telegram::client::send_personal::{PersonalReads, send_personal_with};
+use crate::telegram::client::send_personal::{
+    PersonalReads, SenderLookup, lookup_senders, send_personal_with,
+};
+use crate::telegram::client::send_transport::{ReadContext, read_with};
 use crate::telegram::client::send_transport_tests::{message, short};
 use crate::telegram::sending::{DispatchGate, SendDeadline};
 use crate::telegram::types::sending::{
@@ -9,12 +12,36 @@ use crate::telegram::types::sending::{
 use crate::telegram::types::{ChannelId, MessageId, PeerNamespace, UserId};
 use crate::test_helpers::{raw_tl_channel, raw_tl_user};
 use grammers_client::tl::{self, Deserializable as _, Serializable as _};
-use grammers_mtsender::InvocationError;
+use grammers_mtsender::{InvocationError, RpcError};
 use grammers_session::types::{PeerId, PeerRef};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Read {
+    Users,
+    Group,
+    Identities,
+    Parents,
+}
+
+fn rpc(code: i32, name: &str) -> InvocationError {
+    InvocationError::Rpc(RpcError {
+        code,
+        name: name.into(),
+        value: (code == 420).then_some(17),
+        caused_by: None,
+    })
+}
+
+fn peer_invalid() -> InvocationError {
+    rpc(400, "PEER_ID_INVALID")
+}
+
+type Fault = fn() -> InvocationError;
+
 struct Fixture {
+    fault: Option<(Read, Fault)>,
     me: tl::types::User,
     group: tl::types::Channel,
     replacement: Option<Vec<tl::enums::Chat>>,
@@ -35,6 +62,7 @@ impl Fixture {
         group.broadcast = false;
         group.access_hash = Some(123);
         Self {
+            fault: None,
             me,
             group,
             replacement: None,
@@ -55,6 +83,16 @@ impl Fixture {
             gates: AtomicUsize::new(0),
             submissions: AtomicUsize::new(0),
         }
+    }
+
+    async fn read(&self, stage: Read) -> Result<(), InvocationError> {
+        tokio::time::sleep(self.delay).await;
+        if let Some((failed, error)) = self.fault
+            && stage == failed
+        {
+            return Err(error());
+        }
+        Ok(())
     }
 
     async fn send(&self, reply: bool) -> Result<SentMessage, SendFailure> {
@@ -104,11 +142,12 @@ impl Fixture {
         .await
     }
 
-    async fn rejected(&self, kind: SendFailureKind) {
+    async fn rejected(&self, kind: SendFailureKind) -> SendFailure {
         let error = self.send(true).await.expect_err("refuse before gate");
         assert_eq!(error.kind(), kind);
         assert_eq!(self.gates.load(Ordering::Relaxed), 0);
         assert_eq!(self.submissions.load(Ordering::Relaxed), 0);
+        error
     }
 }
 
@@ -132,21 +171,31 @@ impl DispatchGate for Fixture {
 
 impl PersonalReads for Fixture {
     async fn users(&self) -> Result<Vec<tl::enums::User>, SendFailure> {
-        tokio::time::sleep(self.delay).await;
+        read_with(ReadContext::PersonalGroup, self.read(Read::Users)).await?;
         Ok(vec![self.me.clone().into()])
     }
     async fn group(&self, peer: PeerId) -> Result<Vec<tl::enums::Chat>, SendFailure> {
         assert_eq!(Some(peer), PeerId::channel(91));
-        tokio::time::sleep(self.delay).await;
+        read_with(ReadContext::PersonalGroup, self.read(Read::Group)).await?;
         Ok(self
             .replacement
             .clone()
             .unwrap_or_else(|| vec![self.group.clone().into()]))
     }
-    async fn identities(&self, peer: PeerRef) -> Result<Vec<tl::enums::SendAsPeer>, SendFailure> {
-        assert_eq!(Some(peer.id), PeerId::channel(91));
-        tokio::time::sleep(self.delay).await;
-        Ok(self.identities.clone())
+    async fn identities(&self, peer: PeerRef) -> Result<SenderLookup, SendFailure> {
+        lookup_senders(peer, async |request| {
+            let wire = request.to_bytes();
+            let lookup = tl::functions::channels::GetSendAs::from_bytes(&wire[4..]).expect("getSendAs");
+            assert!(!lookup.for_paid_reactions && !lookup.for_live_stories);
+            assert!(matches!(lookup.peer, tl::enums::InputPeer::Channel(c)
+                if c.channel_id == 91 && c.access_hash != 0 && Some(c.access_hash) == self.group.access_hash));
+            self.read(Read::Identities).await?;
+            Ok(tl::types::channels::SendAsPeers {
+                peers: self.identities.clone(),
+                chats: vec![],
+                users: vec![],
+            }.into())
+        }).await
     }
     async fn parents(
         &self,
@@ -155,8 +204,50 @@ impl PersonalReads for Fixture {
     ) -> Result<Vec<tl::enums::Message>, InvocationError> {
         assert_eq!(Some(peer.id), PeerId::channel(91));
         assert_eq!(id, 812);
-        tokio::time::sleep(self.delay).await;
+        self.read(Read::Parents).await?;
         Ok(self.parents.clone())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_get_send_as_peer_invalid_is_distinct() {
+    let mut f = Fixture::new();
+    f.group.access_hash = Some(456);
+    f.fault = Some((Read::Identities, peer_invalid));
+    f.rejected(SendFailureKind::SendForbidden).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_preserves_read_errors_outside_exact_lookup_failure() {
+    use SendFailureKind::{
+        InvalidReplyTarget, RateLimited, RecipientNotFound, SendForbidden, Unauthenticated,
+        Unavailable,
+    };
+    for (stage, kind) in [
+        (Read::Users, RecipientNotFound),
+        (Read::Group, RecipientNotFound),
+        (Read::Parents, InvalidReplyTarget),
+    ] {
+        let mut f = Fixture::new();
+        f.fault = Some((stage, peer_invalid));
+        f.rejected(kind).await;
+    }
+    let cases: &[(Fault, SendFailureKind)] = &[
+        (|| rpc(403, "PEER_ID_INVALID"), RecipientNotFound),
+        (|| rpc(400, "CHANNEL_INVALID"), RecipientNotFound),
+        (|| rpc(400, "CHANNEL_PRIVATE"), SendForbidden),
+        (|| rpc(401, "SESSION_REVOKED"), Unauthenticated),
+        (|| InvocationError::Dropped("offline"), Unavailable),
+        (|| rpc(420, "FLOOD_WAIT"), RateLimited),
+    ];
+    for &(fault, kind) in cases {
+        let mut f = Fixture::new();
+        f.fault = Some((Read::Identities, fault));
+        let error = f.rejected(kind).await;
+        assert_eq!(
+            error.retry_after_seconds(),
+            (kind == RateLimited).then_some(17)
+        );
     }
 }
 

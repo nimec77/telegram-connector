@@ -7,7 +7,7 @@ use super::send_diagnostics::{private_rpc, stage_result};
 use super::send_receipt::ExpectedSend;
 use super::send_targets::{personal_reply, validate_targets_with};
 use super::send_transport::{
-    PreparedFinalSend, ReadContext, random_id, read_with, submit_maybe_gated,
+    PreparedFinalSend, ReadContext, classify_read_error, random_id, read_with, submit_maybe_gated,
 };
 use crate::config::TimeoutConfig;
 use crate::telegram::sending::{DispatchGate, SendDeadline, SendStage};
@@ -23,11 +23,38 @@ fn forbidden() -> SendFailure {
     SendFailure::not_sent(SendFailureKind::SendForbidden, None)
 }
 
+pub(super) enum SenderLookup {
+    Listed(Vec<tl::enums::SendAsPeer>),
+    PeerInvalid,
+}
+
+pub(super) async fn lookup_senders(
+    peer: PeerRef,
+    invoke: impl AsyncFnOnce(
+        tl::functions::channels::GetSendAs,
+    ) -> Result<tl::enums::channels::SendAsPeers, InvocationError>,
+) -> Result<SenderLookup, SendFailure> {
+    let request = tl::functions::channels::GetSendAs {
+        for_paid_reactions: false,
+        for_live_stories: false,
+        peer: peer.into(),
+    };
+    match invoke(request).await {
+        Ok(tl::enums::channels::SendAsPeers::Peers(result)) => {
+            Ok(SenderLookup::Listed(result.peers))
+        }
+        Err(InvocationError::Rpc(rpc)) if rpc.code == 400 && rpc.name == "PEER_ID_INVALID" => {
+            Ok(SenderLookup::PeerInvalid)
+        }
+        Err(error) => Err(classify_read_error(error, ReadContext::PersonalGroup)),
+    }
+}
+
 // Retain raw evidence, including duplicate rows, through the policy checks.
 pub(super) trait PersonalReads {
     async fn users(&self) -> Result<Vec<tl::enums::User>, SendFailure>;
     async fn group(&self, peer: PeerId) -> Result<Vec<tl::enums::Chat>, SendFailure>;
-    async fn identities(&self, peer: PeerRef) -> Result<Vec<tl::enums::SendAsPeer>, SendFailure>;
+    async fn identities(&self, peer: PeerRef) -> Result<SenderLookup, SendFailure>;
     async fn parents(
         &self,
         peer: PeerRef,
@@ -65,17 +92,8 @@ impl PersonalReads for TelegramClient {
         }
     }
 
-    async fn identities(&self, peer: PeerRef) -> Result<Vec<tl::enums::SendAsPeer>, SendFailure> {
-        let tl::enums::channels::SendAsPeers::Peers(result) = read_with(
-            ReadContext::PersonalGroup,
-            self.client.invoke(&tl::functions::channels::GetSendAs {
-                for_paid_reactions: false,
-                for_live_stories: false,
-                peer: peer.into(),
-            }),
-        )
-        .await?;
-        Ok(result.peers)
+    async fn identities(&self, peer: PeerRef) -> Result<SenderLookup, SendFailure> {
+        lookup_senders(peer, async |request| self.client.invoke(&request).await).await
     }
 
     async fn parents(
@@ -110,9 +128,12 @@ async fn verify_sender_and_group(
     let peer = PeerId::channel(id).ok_or_else(forbidden)?;
     let rows = deadline.run(SendStage::Resolve, reads.group(peer)).await?;
     let recipient = ResolvedRecipient::personal_group(id, &rows)?;
-    let peers = deadline
+    let SenderLookup::Listed(peers) = deadline
         .run(SendStage::Resolve, reads.identities(recipient.reference))
-        .await?;
+        .await?
+    else {
+        return Err(forbidden());
+    };
     let mut personal = peers
         .iter()
         .filter_map(|tl::enums::SendAsPeer::Peer(identity)| {
