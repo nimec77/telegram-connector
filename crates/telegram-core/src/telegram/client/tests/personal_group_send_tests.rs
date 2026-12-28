@@ -4,13 +4,15 @@ use crate::telegram::client::send_personal::{
     PersonalReads, SenderLookup, lookup_senders, send_personal_with,
 };
 use crate::telegram::client::send_transport::{ReadContext, read_with};
-use crate::telegram::client::send_transport_tests::{message, short};
+use crate::telegram::client::send_transport_tests::{message, personal_ack, short};
 use crate::telegram::sending::{DispatchGate, SendDeadline};
 use crate::telegram::types::sending::{
     PersonalGroupText, SendFailure, SendFailureKind, SentMessage,
 };
 use crate::telegram::types::{ChannelId, MessageId, PeerNamespace, UserId};
-use crate::test_helpers::{raw_tl_channel, raw_tl_user};
+use crate::test_helpers::{
+    raw_tl_channel, raw_tl_channel_full, raw_tl_self_participant, raw_tl_user,
+};
 use grammers_client::tl::{self, Deserializable as _, Serializable as _};
 use grammers_mtsender::{InvocationError, RpcError};
 use grammers_session::types::{PeerId, PeerRef};
@@ -22,6 +24,8 @@ enum Read {
     Users,
     Group,
     Identities,
+    Full,
+    Participant,
     Parents,
 }
 
@@ -40,7 +44,20 @@ fn peer_invalid() -> InvocationError {
 
 type Fault = fn() -> InvocationError;
 
+enum Ack {
+    Short,
+    Full(Option<tl::enums::Peer>),
+}
+
 struct Fixture {
+    ack: Ack,
+    private_lookup: bool,
+    full: Box<tl::types::ChannelFull>,
+    full_chats: Option<Vec<tl::enums::Chat>>,
+    membership: tl::types::channels::ChannelParticipant,
+    resolve_secs: u64,
+    full_reads: AtomicUsize,
+    participant_reads: AtomicUsize,
     fault: Option<(Read, Fault)>,
     me: tl::types::User,
     group: tl::types::Channel,
@@ -62,6 +79,18 @@ impl Fixture {
         group.broadcast = false;
         group.access_hash = Some(123);
         Self {
+            ack: Ack::Short,
+            private_lookup: false,
+            full: Box::new(raw_tl_channel_full(91)),
+            full_chats: None,
+            membership: tl::types::channels::ChannelParticipant {
+                participant: raw_tl_self_participant(101).into(),
+                users: vec![me.clone().into()],
+                chats: vec![],
+            },
+            resolve_secs: 5,
+            full_reads: AtomicUsize::new(0),
+            participant_reads: AtomicUsize::new(0),
             fault: None,
             me,
             group,
@@ -85,8 +114,18 @@ impl Fixture {
         }
     }
 
+    fn private() -> Self {
+        Self {
+            private_lookup: true,
+            ..Self::new()
+        }
+    }
+
     async fn read(&self, stage: Read) -> Result<(), InvocationError> {
         tokio::time::sleep(self.delay).await;
+        if stage == Read::Identities && self.private_lookup {
+            return Err(peer_invalid());
+        }
         if let Some((failed, error)) = self.fault
             && stage == failed
         {
@@ -100,7 +139,7 @@ impl Fixture {
         let timeouts = TimeoutConfig {
             send_secs: 30,
             upload_send_secs: 120,
-            resolve_secs: 5,
+            resolve_secs: self.resolve_secs,
             history_secs: 5,
             search_secs: 5,
             download_secs: 5,
@@ -129,7 +168,11 @@ impl Fixture {
             } else {
                 assert!(sent.reply_to.is_none());
             }
-            Ok(short(813, 1700000001).to_bytes())
+            let ack = match &self.ack {
+                Ack::Short => short(813, 1_700_000_001),
+                Ack::Full(author) => personal_ack(sent.random_id, author.clone()),
+            };
+            Ok(ack.to_bytes())
         };
         send_personal_with(
             self,
@@ -197,6 +240,36 @@ impl PersonalReads for Fixture {
             }.into())
         }).await
     }
+    async fn full_group(
+        &self,
+        request: tl::functions::channels::GetFullChannel,
+    ) -> Result<tl::enums::messages::ChatFull, InvocationError> {
+        self.full_reads.fetch_add(1, Ordering::Relaxed);
+        self.check_channel(request.channel);
+        self.read(Read::Full).await?;
+        Ok(tl::types::messages::ChatFull {
+            full_chat: (*self.full).clone().into(),
+            chats: self
+                .full_chats
+                .clone()
+                .unwrap_or_else(|| vec![self.group.clone().into()]),
+            users: vec![],
+        }
+        .into())
+    }
+    async fn participant(
+        &self,
+        request: tl::functions::channels::GetParticipant,
+    ) -> Result<tl::enums::channels::ChannelParticipant, InvocationError> {
+        self.participant_reads.fetch_add(1, Ordering::Relaxed);
+        self.check_channel(request.channel);
+        assert!(matches!(
+            request.participant,
+            tl::enums::InputPeer::PeerSelf
+        ));
+        self.read(Read::Participant).await?;
+        Ok(self.membership.clone().into())
+    }
     async fn parents(
         &self,
         peer: PeerRef,
@@ -214,7 +287,10 @@ async fn personal_group_send_get_send_as_peer_invalid_is_distinct() {
     let mut f = Fixture::new();
     f.group.access_hash = Some(456);
     f.fault = Some((Read::Identities, peer_invalid));
+    f.full_chats = Some(vec![]);
     f.rejected(SendFailureKind::SendForbidden).await;
+    assert_eq!(f.full_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(f.participant_reads.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -244,10 +320,365 @@ async fn personal_group_send_preserves_read_errors_outside_exact_lookup_failure(
         let mut f = Fixture::new();
         f.fault = Some((Read::Identities, fault));
         let error = f.rejected(kind).await;
+        assert_eq!(f.full_reads.load(Ordering::Relaxed), 0);
         assert_eq!(
             error.retry_after_seconds(),
             (kind == RateLimited).then_some(17)
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_peer_invalid_requires_verified_self() {
+    for reply in [false, true] {
+        let mut f = Fixture::private();
+        if !reply {
+            f.ack = Ack::Full(Some(tl::types::PeerUser { user_id: 101 }.into()));
+        }
+        let receipt = f.send(reply).await.expect("verified personal sender");
+        assert_eq!(receipt.message_id.get(), 813);
+        assert_eq!(
+            receipt.reply_to_message_id.map(|id| id.get()),
+            reply.then_some(812)
+        );
+        assert_eq!(f.full_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(f.participant_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(f.gates.load(Ordering::Relaxed), 1);
+        assert_eq!(f.submissions.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_uncertain_author_never_resubmits() {
+    for author in [
+        None,
+        Some(tl::types::PeerUser { user_id: 102 }.into()),
+        Some(tl::types::PeerChannel { channel_id: 101 }.into()),
+    ] {
+        let mut f = Fixture::private();
+        f.ack = Ack::Full(author);
+        let error = f.send(false).await.expect_err("unverified author");
+        assert_eq!(error.kind(), SendFailureKind::DeliveryUnknown);
+        assert_eq!(f.gates.load(Ordering::Relaxed), 1);
+        assert_eq!(f.submissions.load(Ordering::Relaxed), 1);
+    }
+}
+
+fn admin_rights(flags: u32) -> tl::enums::ChatAdminRights {
+    tl::types::ChatAdminRights::from_bytes(&flags.to_le_bytes())
+        .expect("admin rights")
+        .into()
+}
+
+fn banned_rights(flags: u32) -> tl::enums::ChatBannedRights {
+    tl::types::ChatBannedRights::from_bytes(&u64::from(flags).to_le_bytes())
+        .expect("ban")
+        .into()
+}
+
+fn admin() -> tl::types::ChannelParticipantAdmin {
+    tl::types::ChannelParticipantAdmin {
+        is_self: true,
+        can_edit: false,
+        user_id: 101,
+        inviter_id: Some(103),
+        promoted_by: 103,
+        date: 1_700_000_000,
+        admin_rights: admin_rights(1),
+        rank: None,
+    }
+}
+
+impl Fixture {
+    fn check_channel(&self, channel: tl::enums::InputChannel) {
+        assert!(matches!(channel, tl::enums::InputChannel::Channel(c)
+            if c.channel_id == 91 && Some(c.access_hash) == self.group.access_hash));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_allows_consistent_member_admin_and_creator() {
+    let roles: &[fn(&mut Fixture)] = &[
+        |f| {
+            f.membership.participant = tl::types::ChannelParticipant {
+                user_id: 101,
+                date: 1_700_000_000,
+                subscription_until_date: None,
+                rank: None,
+            }
+            .into()
+        },
+        |f| {
+            f.group.admin_rights = Some(admin_rights(1));
+            f.membership.participant = admin().into();
+        },
+        |f| {
+            f.group.creator = true;
+            f.group.admin_rights = Some(admin_rights(1));
+            f.membership.participant = tl::types::ChannelParticipantCreator {
+                user_id: 101,
+                admin_rights: admin_rights(1),
+                rank: None,
+            }
+            .into();
+        },
+    ];
+    for role in roles {
+        let mut f = Fixture::private();
+        role(&mut f);
+        f.full.default_send_as = Some(tl::types::PeerUser { user_id: 101 }.into());
+        f.send(false).await.expect("explicit self");
+        assert_eq!(f.submissions.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_rejects_public_linked_incomplete_or_changed_group() {
+    let cases: &[fn(&mut tl::types::Channel)] = &[
+        |g| g.id = 92,
+        |g| g.username = Some("public".into()),
+        |g| {
+            g.usernames = Some(vec![
+                tl::types::Username {
+                    active: true,
+                    editable: false,
+                    deletable: false,
+                    expired: false,
+                    username: "alias".into(),
+                }
+                .into(),
+            ])
+        },
+        |g| g.has_link = true,
+        |g| g.has_geo = true,
+        |g| g.linked_monoforum_id = Some(92),
+        |g| g.linked_community_id = Some(92),
+        |g| g.broadcast = true,
+        |g| g.megagroup = false,
+        |g| g.forum = true,
+        |g| g.monoforum = true,
+        |g| g.gigagroup = true,
+        |g| g.min = true,
+        |g| g.left = true,
+        |g| g.date = 0,
+        |g| g.access_hash = Some(0),
+        |g| g.access_hash = None,
+        |g| g.creator = true,
+        |g| g.restricted = true,
+        |g| g.send_paid_messages_stars = Some(1),
+        |g| g.subscription_until_date = Some(1234),
+        |g| g.admin_rights = Some(admin_rights(1 << 10)),
+        |g| g.banned_rights = Some(banned_rights(1)),
+        |g| g.banned_rights = Some(banned_rights(2)),
+        |g| g.banned_rights = Some(banned_rights(1 << 25)),
+        |g| g.default_banned_rights = Some(banned_rights(1)),
+        |g| g.default_banned_rights = Some(banned_rights(2)),
+        |g| g.default_banned_rights = Some(banned_rights(1 << 25)),
+    ];
+    for change in cases {
+        let mut f = Fixture::private();
+        let mut refreshed = f.group.clone();
+        change(&mut refreshed);
+        f.full_chats = Some(vec![refreshed.into()]);
+        f.rejected(SendFailureKind::SendForbidden).await;
+        assert_eq!(f.participant_reads.load(Ordering::Relaxed), 0);
+        let mut f = Fixture::private();
+        change(&mut f.group);
+        f.rejected(SendFailureKind::SendForbidden).await;
+        assert_eq!(f.full_reads.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_requires_matching_full_record_and_personal_default() {
+    let cases: &[fn(&mut Fixture)] = &[
+        |f| f.full.id = 92,
+        |f| f.full.blocked = true,
+        |f| f.full.linked_chat_id = Some(92),
+        |f| f.full.send_paid_messages_stars = Some(1),
+        |f| f.full.default_send_as = Some(tl::types::PeerUser { user_id: 102 }.into()),
+        |f| f.full.default_send_as = Some(tl::types::PeerChannel { channel_id: 101 }.into()),
+        |f| f.full.default_send_as = Some(tl::types::PeerChat { chat_id: 101 }.into()),
+        |f| f.full_chats = Some(vec![f.group.clone().into(); 2]),
+        |f| {
+            f.full_chats = Some(vec![
+                tl::types::Channel {
+                    access_hash: Some(456),
+                    ..f.group.clone()
+                }
+                .into(),
+            ])
+        },
+        |f| {
+            f.full_chats = Some(vec![
+                tl::types::Channel {
+                    admin_rights: Some(admin_rights(1)),
+                    ..f.group.clone()
+                }
+                .into(),
+            ])
+        },
+    ];
+    for change in cases {
+        let mut f = Fixture::private();
+        change(&mut f);
+        f.rejected(SendFailureKind::SendForbidden).await;
+        assert_eq!(f.participant_reads.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_rejects_contradictory_or_inactive_participants() {
+    let cases: &[fn(&mut Fixture)] = &[
+        |f| f.membership.users.clear(),
+        |f| f.membership.users.push(f.me.clone().into()),
+        |f| {
+            f.membership.users = vec![
+                tl::types::User {
+                    deleted: true,
+                    ..f.me.clone()
+                }
+                .into(),
+            ]
+        },
+        |f| {
+            f.membership.users = vec![
+                tl::types::User {
+                    id: 102,
+                    ..f.me.clone()
+                }
+                .into(),
+            ]
+        },
+        |f| {
+            f.membership.chats = vec![
+                tl::types::Channel {
+                    left: true,
+                    ..f.group.clone()
+                }
+                .into(),
+            ]
+        },
+        |f| f.membership.participant = raw_tl_self_participant(102).into(),
+        |f| {
+            f.membership.participant = tl::types::ChannelParticipantSelf {
+                date: 0,
+                ..raw_tl_self_participant(101)
+            }
+            .into()
+        },
+        |f| {
+            f.membership.participant = tl::types::ChannelParticipantSelf {
+                subscription_until_date: Some(1234),
+                ..raw_tl_self_participant(101)
+            }
+            .into()
+        },
+        |f| {
+            f.membership.participant = tl::types::ChannelParticipantLeft {
+                peer: tl::types::PeerUser { user_id: 101 }.into(),
+            }
+            .into()
+        },
+        |f| {
+            f.membership.participant = tl::types::ChannelParticipantBanned {
+                left: false,
+                peer: tl::types::PeerUser { user_id: 101 }.into(),
+                kicked_by: 103,
+                date: 1234,
+                banned_rights: banned_rights(1 << 25),
+                rank: None,
+            }
+            .into()
+        },
+        |f| f.group.admin_rights = Some(admin_rights(1)),
+        |f| f.membership.participant = admin().into(),
+        |f| {
+            f.group.admin_rights = Some(admin_rights(1));
+            f.membership.participant = tl::types::ChannelParticipantAdmin {
+                is_self: false,
+                ..admin()
+            }
+            .into();
+        },
+        |f| {
+            f.group.admin_rights = Some(admin_rights(1));
+            f.membership.participant = tl::types::ChannelParticipantAdmin {
+                admin_rights: admin_rights(1 << 10),
+                ..admin()
+            }
+            .into();
+        },
+        |f| {
+            f.group.admin_rights = Some(admin_rights(2));
+            f.membership.participant = admin().into();
+        },
+        |f| {
+            f.group.creator = true;
+            f.group.admin_rights = Some(admin_rights(1));
+            f.membership.participant = admin().into();
+        },
+        |f| {
+            f.group.admin_rights = Some(admin_rights(1));
+            f.membership.participant = tl::types::ChannelParticipantCreator {
+                user_id: 101,
+                admin_rights: admin_rights(1),
+                rank: None,
+            }
+            .into();
+        },
+    ];
+    for change in cases {
+        let mut f = Fixture::private();
+        change(&mut f);
+        f.rejected(SendFailureKind::SendForbidden).await;
+        assert_eq!(f.participant_reads.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_preserves_errors_deadlines_and_reply_checks() {
+    use SendFailureKind::{RateLimited, SendForbidden, Unauthenticated, Unavailable};
+    let cases: &[(Fault, SendFailureKind)] = &[
+        (|| rpc(400, "USER_NOT_PARTICIPANT"), SendForbidden),
+        (|| rpc(401, "SESSION_REVOKED"), Unauthenticated),
+        (|| InvocationError::Dropped("offline"), Unavailable),
+        (|| rpc(420, "FLOOD_WAIT"), RateLimited),
+    ];
+    for stage in [Read::Full, Read::Participant] {
+        for &(fault, kind) in cases {
+            let mut f = Fixture::private();
+            f.fault = Some((stage, fault));
+            let error = f.rejected(kind).await;
+            assert_eq!(
+                error.retry_after_seconds(),
+                (kind == RateLimited).then_some(17)
+            );
+        }
+    }
+    for (cap, delay, seconds) in [(2, 450, 2), (5, 650, 3)] {
+        let mut f = Fixture::private();
+        f.resolve_secs = cap;
+        f.delay = Duration::from_millis(delay);
+        let start = tokio::time::Instant::now();
+        f.rejected(SendFailureKind::Timeout).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+        assert_eq!(f.participant_reads.load(Ordering::Relaxed), 1);
+    }
+    for parents in [
+        vec![],
+        vec![
+            tl::types::MessageEmpty {
+                id: 812,
+                peer_id: None,
+            }
+            .into(),
+        ],
+    ] {
+        let mut f = Fixture::private();
+        f.parents = parents;
+        f.rejected(SendFailureKind::InvalidReplyTarget).await;
+        assert_eq!(f.participant_reads.load(Ordering::Relaxed), 1);
     }
 }
 
@@ -278,6 +709,8 @@ async fn personal_group_send_overrides_default_channel_persona() {
             reply.then_some(812)
         );
         assert_eq!(fixture.submissions.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.full_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture.participant_reads.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -331,6 +764,8 @@ async fn personal_group_send_requires_self_and_joined_megagroup() {
         let mut f = Fixture::new();
         change(&mut f);
         f.rejected(rejected).await;
+        assert_eq!(f.full_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(f.participant_reads.load(Ordering::Relaxed), 0);
     }
     for migrated in [false, true] {
         let mut f = Fixture::new();

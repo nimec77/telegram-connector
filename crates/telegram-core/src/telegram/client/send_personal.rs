@@ -55,6 +55,14 @@ pub(super) trait PersonalReads {
     async fn users(&self) -> Result<Vec<tl::enums::User>, SendFailure>;
     async fn group(&self, peer: PeerId) -> Result<Vec<tl::enums::Chat>, SendFailure>;
     async fn identities(&self, peer: PeerRef) -> Result<SenderLookup, SendFailure>;
+    async fn full_group(
+        &self,
+        request: tl::functions::channels::GetFullChannel,
+    ) -> Result<tl::enums::messages::ChatFull, InvocationError>;
+    async fn participant(
+        &self,
+        request: tl::functions::channels::GetParticipant,
+    ) -> Result<tl::enums::channels::ChannelParticipant, InvocationError>;
     async fn parents(
         &self,
         peer: PeerRef,
@@ -96,6 +104,20 @@ impl PersonalReads for TelegramClient {
         lookup_senders(peer, async |request| self.client.invoke(&request).await).await
     }
 
+    async fn full_group(
+        &self,
+        request: tl::functions::channels::GetFullChannel,
+    ) -> Result<tl::enums::messages::ChatFull, InvocationError> {
+        self.client.invoke(&request).await
+    }
+
+    async fn participant(
+        &self,
+        request: tl::functions::channels::GetParticipant,
+    ) -> Result<tl::enums::channels::ChannelParticipant, InvocationError> {
+        self.client.invoke(&request).await
+    }
+
     async fn parents(
         &self,
         peer: PeerRef,
@@ -121,19 +143,33 @@ async fn verify_sender_and_group(
     let [tl::enums::User::User(me)] = users.as_slice() else {
         return Err(forbidden());
     };
-    if !me.is_self || me.bot || me.min || me.deleted || me.id != request.sender().get() {
+    if !personal_user(me, request.sender().get()) {
         return Err(forbidden());
     }
     let id = request.supergroup().get();
     let peer = PeerId::channel(id).ok_or_else(forbidden)?;
     let rows = deadline.run(SendStage::Resolve, reads.group(peer)).await?;
-    let recipient = ResolvedRecipient::personal_group(id, &rows)?;
-    let SenderLookup::Listed(peers) = deadline
+    let (recipient, group) = ResolvedRecipient::personal_group(id, &rows)?;
+    match deadline
         .run(SendStage::Resolve, reads.identities(recipient.reference))
         .await?
-    else {
-        return Err(forbidden());
-    };
+    {
+        SenderLookup::Listed(peers) => verify_listed_self(&peers, me)?,
+        SenderLookup::PeerInvalid => {
+            verify_private_self(reads, group, recipient.reference, me, deadline).await?;
+        }
+    }
+    Ok(recipient)
+}
+
+fn personal_user(user: &tl::types::User, id: i64) -> bool {
+    user.is_self && !user.bot && !user.min && !user.deleted && user.id == id
+}
+
+fn verify_listed_self(
+    peers: &[tl::enums::SendAsPeer],
+    me: &tl::types::User,
+) -> Result<(), SendFailure> {
     let mut personal = peers
         .iter()
         .filter_map(|tl::enums::SendAsPeer::Peer(identity)| {
@@ -144,7 +180,157 @@ async fn verify_sender_and_group(
     if personal.next().is_some() || (identity.premium_required && !me.premium) {
         return Err(forbidden());
     }
-    Ok(recipient)
+    Ok(())
+}
+
+// Apply these narrower requirements only when Telegram could not list the senders.
+fn require_private(group: &tl::types::Channel) -> Result<(), SendFailure> {
+    if group.username.is_some()
+        || group
+            .usernames
+            .iter()
+            .flatten()
+            .any(|tl::enums::Username::Username(alias)| alias.active)
+        || group.has_link
+        || group.has_geo
+        || group.linked_monoforum_id.is_some()
+        || group.linked_community_id.is_some()
+        || group.restricted
+        || group.restriction_reason.is_some()
+        || group.banned_rights.is_some()
+        || group.subscription_until_date.is_some()
+        || group
+            .send_paid_messages_stars
+            .is_some_and(|stars| stars != 0)
+    {
+        return Err(forbidden());
+    }
+    Ok(())
+}
+
+fn verify_group_snapshot(
+    group: &tl::types::Channel,
+    rows: &[tl::enums::Chat],
+) -> Result<(), SendFailure> {
+    let (_, current) = ResolvedRecipient::personal_group(group.id, rows)?;
+    require_private(current)?;
+    if current.access_hash != group.access_hash
+        || current.date != group.date
+        || current.creator != group.creator
+        || current.admin_rights != group.admin_rights
+        || current.default_banned_rights != group.default_banned_rights
+    {
+        return Err(forbidden());
+    }
+    Ok(())
+}
+
+// Other rows can describe an inviter or promoter. Reject even one conflicting
+// observation of the account, including a second row claiming to be self.
+fn contains_verified_self(users: &[tl::enums::User], id: i64) -> Result<bool, SendFailure> {
+    let mut found = false;
+    for user in users {
+        match user {
+            tl::enums::User::User(row) if row.id == id || row.is_self => {
+                if found || !personal_user(row, id) {
+                    return Err(forbidden());
+                }
+                found = true;
+            }
+            tl::enums::User::Empty(row) if row.id == id => return Err(forbidden()),
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
+fn active_participant(
+    member: &tl::enums::ChannelParticipant,
+    group: &tl::types::Channel,
+    id: i64,
+) -> bool {
+    use tl::enums::ChannelParticipant;
+
+    // The channel row already excluded anonymous rights. Require the same
+    // role and identical rights on the current participant.
+    let ordinary = !group.creator && group.admin_rights.is_none();
+    match member {
+        ChannelParticipant::Participant(p) => {
+            ordinary && p.user_id == id && p.date > 0 && p.subscription_until_date.is_none()
+        }
+        ChannelParticipant::ParticipantSelf(p) => {
+            ordinary && p.user_id == id && p.date > 0 && p.subscription_until_date.is_none()
+        }
+        ChannelParticipant::Admin(p) => {
+            !group.creator
+                && p.is_self
+                && p.user_id == id
+                && p.date > 0
+                && group.admin_rights.as_ref() == Some(&p.admin_rights)
+        }
+        ChannelParticipant::Creator(p) => {
+            group.creator && p.user_id == id && group.admin_rights.as_ref() == Some(&p.admin_rights)
+        }
+        ChannelParticipant::Banned(_) | ChannelParticipant::Left(_) => false,
+    }
+}
+
+async fn verify_private_self(
+    reads: &impl PersonalReads,
+    group: &tl::types::Channel,
+    peer: PeerRef,
+    me: &tl::types::User,
+    deadline: SendDeadline,
+) -> Result<(), SendFailure> {
+    require_private(group)?;
+    let full = reads.full_group(tl::functions::channels::GetFullChannel {
+        channel: peer.into(),
+    });
+    let tl::enums::messages::ChatFull::Full(result) = deadline
+        .run(
+            SendStage::Resolve,
+            read_with(ReadContext::PersonalGroup, full),
+        )
+        .await?;
+    let tl::enums::ChatFull::ChannelFull(info) = result.full_chat else {
+        return Err(forbidden());
+    };
+    if info.id != group.id
+        || info.linked_chat_id.is_some()
+        || info.blocked
+        || info.location.is_some()
+        || info
+            .send_paid_messages_stars
+            .is_some_and(|stars| stars != 0)
+        || info.default_send_as.is_some_and(
+            |default| !matches!(default, tl::enums::Peer::User(user) if user.user_id == me.id),
+        )
+    {
+        return Err(forbidden());
+    }
+    verify_group_snapshot(group, &result.chats)?;
+    // Full channel information need not include a user row for the caller.
+    contains_verified_self(&result.users, me.id)?;
+
+    let participant = reads.participant(tl::functions::channels::GetParticipant {
+        channel: peer.into(),
+        participant: tl::enums::InputPeer::PeerSelf,
+    });
+    let tl::enums::channels::ChannelParticipant::Participant(result) = deadline
+        .run(
+            SendStage::Resolve,
+            read_with(ReadContext::PersonalGroup, participant),
+        )
+        .await?;
+    if !result.chats.is_empty() {
+        verify_group_snapshot(group, &result.chats)?;
+    }
+    if !contains_verified_self(&result.users, me.id)?
+        || !active_participant(&result.participant, group, me.id)
+    {
+        return Err(forbidden());
+    }
+    Ok(())
 }
 
 pub(super) async fn send_personal_with<F, Fut>(

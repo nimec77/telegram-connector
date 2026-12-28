@@ -27,7 +27,10 @@ pub(super) struct ResolvedRecipient {
 impl ResolvedRecipient {
     /// Require one fresh, full channel row for the exact requested supergroup.
     /// A cached peer is only a capability to ask Telegram for this evidence.
-    pub(super) fn personal_group(id: i64, rows: &[tl::enums::Chat]) -> Result<Self, SendFailure> {
+    pub(super) fn personal_group(
+        id: i64,
+        rows: &[tl::enums::Chat],
+    ) -> Result<(Self, &tl::types::Channel), SendFailure> {
         let forbidden = || SendFailure::not_sent(SendFailureKind::SendForbidden, None);
         let [row @ tl::enums::Chat::Channel(group)] = rows else {
             return Err(forbidden());
@@ -61,7 +64,7 @@ impl ResolvedRecipient {
             .access_hash
             .filter(|hash| *hash != 0)
             .ok_or_else(forbidden)?;
-        Ok(Self {
+        let recipient = Self {
             reference: PeerRef {
                 id: PeerId::channel(id).ok_or_else(forbidden)?,
                 auth: PeerAuth::from_hash(hash),
@@ -71,7 +74,8 @@ impl ResolvedRecipient {
             forum: false,
             link_username: None,
             is_self: false,
-        })
+        };
+        Ok((recipient, group))
     }
 }
 

@@ -60,6 +60,26 @@ pub(super) fn message(id: i32, date: i32, namespace: PeerNamespace) -> tl::enums
     tl::enums::Message::from_bytes(&bytes).expect("valid hand-built TL message")
 }
 
+pub(super) fn personal_ack(random_id: i64, author: Option<tl::enums::Peer>) -> tl::enums::Updates {
+    let mut raw = message(813, 1_700_000_001, PeerNamespace::Channel);
+    let tl::enums::Message::Message(m) = &mut raw else {
+        unreachable!()
+    };
+    m.from_id = author;
+    full(
+        vec![
+            mapping(random_id, 813),
+            tl::types::UpdateNewChannelMessage {
+                message: raw,
+                pts: 1,
+                pts_count: 1,
+            }
+            .into(),
+        ],
+        false,
+    )
+}
+
 fn mapping(random_id: i64, id: i32) -> tl::enums::Update {
     tl::types::UpdateMessageId { random_id, id }.into()
 }

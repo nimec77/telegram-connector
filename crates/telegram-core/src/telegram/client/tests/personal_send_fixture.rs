@@ -5,7 +5,10 @@ use crate::telegram::sending::{DispatchGate, SendDeadline};
 use crate::telegram::types::sending::{
     PersonalGroupText, SendFailure, SendFailureKind, SentMessage,
 };
-use crate::test_helpers::{raw_tl_channel, raw_tl_message_grouped, raw_tl_user};
+use crate::test_helpers::{
+    raw_tl_channel, raw_tl_channel_full, raw_tl_message_grouped, raw_tl_self_participant,
+    raw_tl_user,
+};
 use grammers_client::tl::{self, Serializable as _};
 use grammers_mtsender::{InvocationError, RpcError};
 use grammers_session::types::{PeerId, PeerRef};
@@ -38,20 +41,30 @@ impl DispatchGate for Script<'_> {
     }
 }
 
-impl PersonalReads for Script<'_> {
-    async fn users(&self) -> Result<Vec<tl::enums::User>, SendFailure> {
+impl Script<'_> {
+    fn me(&self) -> tl::types::User {
         let mut user = raw_tl_user(self.request.sender().get(), None, None, None);
         user.is_self = true;
-        Ok(vec![user.into()])
+        user
     }
 
-    async fn group(&self, _: PeerId) -> Result<Vec<tl::enums::Chat>, SendFailure> {
+    fn channel(&self) -> tl::types::Channel {
         let mut group = raw_tl_channel(self.request.supergroup().get(), "Fixture", None);
         group.broadcast = false;
         group.megagroup = true;
         group.date = 1_700_000_000;
         group.access_hash = Some(123);
-        Ok(vec![group.into()])
+        group
+    }
+}
+
+impl PersonalReads for Script<'_> {
+    async fn users(&self) -> Result<Vec<tl::enums::User>, SendFailure> {
+        Ok(vec![self.me().into()])
+    }
+
+    async fn group(&self, _: PeerId) -> Result<Vec<tl::enums::Chat>, SendFailure> {
+        Ok(vec![self.channel().into()])
     }
 
     async fn identities(&self, _: PeerRef) -> Result<SenderLookup, SendFailure> {
@@ -65,6 +78,30 @@ impl PersonalReads for Script<'_> {
             }
             .into(),
         ]))
+    }
+
+    async fn full_group(
+        &self,
+        _: tl::functions::channels::GetFullChannel,
+    ) -> Result<tl::enums::messages::ChatFull, InvocationError> {
+        Ok(tl::types::messages::ChatFull {
+            full_chat: raw_tl_channel_full(self.request.supergroup().get()).into(),
+            chats: vec![self.channel().into()],
+            users: vec![],
+        }
+        .into())
+    }
+
+    async fn participant(
+        &self,
+        _: tl::functions::channels::GetParticipant,
+    ) -> Result<tl::enums::channels::ChannelParticipant, InvocationError> {
+        Ok(tl::types::channels::ChannelParticipant {
+            participant: raw_tl_self_participant(self.request.sender().get()).into(),
+            chats: vec![],
+            users: vec![self.me().into()],
+        }
+        .into())
     }
 
     async fn parents(

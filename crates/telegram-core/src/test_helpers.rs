@@ -210,6 +210,40 @@ pub fn create_test_jpeg(width: u32, height: u32) -> Vec<u8> {
     buf.into_inner()
 }
 
+/// A minimal full channel with no optional fields and no linked discussion.
+pub(crate) fn raw_tl_channel_full(id: i64) -> tl::types::ChannelFull {
+    use tl::{Deserializable as _, Identifiable as _, Serializable as _};
+
+    let mut bytes = Vec::new();
+    let mut write = |part: &[u8]| bytes.extend_from_slice(part);
+    0_u32.serialize(&mut write); // flags
+    0_u32.serialize(&mut write); // flags2
+    id.serialize(&mut write);
+    String::new().serialize(&mut write);
+    for _ in 0..3 {
+        0_i32.serialize(&mut write); // inbox, outbox, unread count
+    }
+    tl::types::PhotoEmpty::CONSTRUCTOR_ID.serialize(&mut write);
+    0_i64.serialize(&mut write);
+    tl::types::PeerNotifySettings::CONSTRUCTOR_ID.serialize(&mut write);
+    0_u32.serialize(&mut write);
+    Vec::<tl::enums::BotInfo>::new().serialize(&mut write);
+    1_i32.serialize(&mut write); // pts
+    tl::types::ChannelFull::from_bytes(&bytes).expect("minimal full channel")
+}
+
+/// Current member without administrative or restricted rights.
+pub(crate) fn raw_tl_self_participant(user_id: i64) -> tl::types::ChannelParticipantSelf {
+    tl::types::ChannelParticipantSelf {
+        via_request: false,
+        user_id,
+        inviter_id: 103,
+        date: 1_700_000_000,
+        subscription_until_date: None,
+        rank: None,
+    }
+}
+
 /// Raw TL channel for envelope fixtures: every flag false, every optional not
 /// listed below `None` — the same convention as `public_channel_peer` in the
 /// converter tests.
