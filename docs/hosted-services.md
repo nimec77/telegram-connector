@@ -457,6 +457,39 @@ media, formatting, previews, splitting or scheduled posting is available here.
 Text must be nonblank and at most 4,096 UTF-16 units. The application is responsible
 for asking the user to confirm each send.
 
+#### Private supergroup sender checks
+
+Both authentication modes use the same restricted writer. A successful
+`channels.getSendAs` response must list the verified user exactly once and
+allow that user to post. An empty list, a channel with the same numeric ID,
+or an unmet Premium requirement cannot grant access. An eligible listed user
+can explicitly override a channel default.
+
+Only **400 `PEER_ID_INVALID` from `channels.getSendAs`** permits two additional
+reads under the original deadline. The error alone proves neither membership
+nor permission. For a joined private supergroup, the writer checks
+`channels.getFullChannel` and `channels.getParticipant` for self. It requires
+consistent group and account records, an active member, and an absent or
+matching personal `default_send_as`. Administrator and creator rights must agree
+and explicitly exclude anonymous posting. Public aliases, location or chat
+links, forums, paid or restricted membership, text bans and conflicting or
+incomplete evidence block this path. Insufficient evidence yields
+`not_sent` with `send_forbidden`. Authentication, timeout and rate-limit
+failures retain their own categories.
+
+The writer checks the reply target and rechecks authorization before a single
+submission with explicit `InputPeerSelf`. It never changes the account default
+or retries with another identity. A final 400 `SEND_AS_PEER_INVALID` yields
+`not_sent` with `send_forbidden`. A final `PEER_ID_INVALID` leaves delivery
+unknown. Neither restarts sender discovery.
+
+**Live compatibility is unverified.** Keep the writer disabled for affected
+groups pending an approved test. A short outgoing acknowledgement establishes
+delivery only. Before rollout, independently read the exact acknowledged ID in
+the sender's session and verify the group, text, reply target, expected user
+in `from_id`, `out=true`, `post=false` and no author signature. Stop on refusal
+or uncertainty. Never use ordinary sending as a substitute.
+
 ### Recover an outcome
 
 | HTTP result | Action |

@@ -47,6 +47,7 @@ type Fault = fn() -> InvocationError;
 enum Ack {
     Short,
     Full(Option<tl::enums::Peer>),
+    Failure(Fault),
 }
 
 struct Fixture {
@@ -58,6 +59,7 @@ struct Fixture {
     resolve_secs: u64,
     full_reads: AtomicUsize,
     participant_reads: AtomicUsize,
+    lookups: AtomicUsize,
     fault: Option<(Read, Fault)>,
     me: tl::types::User,
     group: tl::types::Channel,
@@ -91,6 +93,7 @@ impl Fixture {
             resolve_secs: 5,
             full_reads: AtomicUsize::new(0),
             participant_reads: AtomicUsize::new(0),
+            lookups: AtomicUsize::new(0),
             fault: None,
             me,
             group,
@@ -171,6 +174,7 @@ impl Fixture {
             let ack = match &self.ack {
                 Ack::Short => short(813, 1_700_000_001),
                 Ack::Full(author) => personal_ack(sent.random_id, author.clone()),
+                Ack::Failure(fault) => return Err(fault()),
             };
             Ok(ack.to_bytes())
         };
@@ -226,6 +230,7 @@ impl PersonalReads for Fixture {
             .unwrap_or_else(|| vec![self.group.clone().into()]))
     }
     async fn identities(&self, peer: PeerRef) -> Result<SenderLookup, SendFailure> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
         lookup_senders(peer, async |request| {
             let wire = request.to_bytes();
             let lookup = tl::functions::channels::GetSendAs::from_bytes(&wire[4..]).expect("getSendAs");
@@ -359,6 +364,28 @@ async fn personal_group_send_private_uncertain_author_never_resubmits() {
         f.ack = Ack::Full(author);
         let error = f.send(false).await.expect_err("unverified author");
         assert_eq!(error.kind(), SendFailureKind::DeliveryUnknown);
+        assert_eq!(f.gates.load(Ordering::Relaxed), 1);
+        assert_eq!(f.submissions.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_final_refusals_never_restart_lookup() {
+    use SendFailureKind::{DeliveryUnknown, SendForbidden};
+    let cases: &[(Fault, SendFailureKind)] = &[
+        (|| rpc(400, "SEND_AS_PEER_INVALID"), SendForbidden),
+        (peer_invalid, DeliveryUnknown),
+        (|| InvocationError::Dropped("offline"), DeliveryUnknown),
+    ];
+    for &(fault, kind) in cases {
+        let mut f = Fixture::private();
+        f.ack = Ack::Failure(fault);
+        let error = f.send(true).await.expect_err("no second attempt");
+        assert_eq!(error.kind(), kind);
+        assert!(!error.retryable());
+        assert_eq!(f.lookups.load(Ordering::Relaxed), 1);
+        assert_eq!(f.full_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(f.participant_reads.load(Ordering::Relaxed), 1);
         assert_eq!(f.gates.load(Ordering::Relaxed), 1);
         assert_eq!(f.submissions.load(Ordering::Relaxed), 1);
     }

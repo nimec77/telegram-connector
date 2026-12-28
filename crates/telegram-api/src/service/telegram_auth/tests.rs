@@ -687,9 +687,15 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
         .output()
         .unwrap();
     assert!(result.status.success());
-    assert!(String::from_utf8_lossy(&result.stdout).contains("4 passed"));
-    for bytes in [result.stderr, result.stdout] {
-        let text = String::from_utf8_lossy(&bytes);
+    // The libtest summary can contain a fixture user ID as its filtered test count.
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let (diagnostics, summary) = stdout
+        .trim_end()
+        .rsplit_once('\n')
+        .expect("child test summary");
+    assert!(summary.starts_with("test result: ok. 4 passed;"));
+    for text in [stderr.as_ref(), diagnostics] {
         for secret in [
             SECRET,
             OTHER,

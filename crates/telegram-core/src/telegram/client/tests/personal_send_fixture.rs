@@ -1,6 +1,8 @@
 //! Offline Telegram observations for exercising the hosted first-poll boundary.
 use crate::telegram::client::TelegramClient;
-use crate::telegram::client::send_personal::{PersonalReads, SenderLookup, send_personal_with};
+use crate::telegram::client::send_personal::{
+    PersonalReads, SenderLookup, lookup_senders, send_personal_with,
+};
 use crate::telegram::sending::{DispatchGate, SendDeadline};
 use crate::telegram::types::sending::{
     PersonalGroupText, SendFailure, SendFailureKind, SentMessage,
@@ -17,6 +19,12 @@ use std::sync::Arc;
 /// Pause before authorization and count the first poll of the synthetic mutation.
 #[async_trait::async_trait]
 pub trait PersonalSendFixture: Send + Sync {
+    /// Simulate the private supergroup error at the sender lookup only.
+    fn peer_invalid_at_lookup(&self) -> bool {
+        false
+    }
+    /// Runs while the extra membership read is in flight.
+    async fn reading_participant(&self) {}
     /// Runs after all target checks and before the API takes its transition lock.
     async fn before_gate(&self);
     /// Runs at the first SDK poll under the lock. Only the synchronous prefix
@@ -67,7 +75,18 @@ impl PersonalReads for Script<'_> {
         Ok(vec![self.channel().into()])
     }
 
-    async fn identities(&self, _: PeerRef) -> Result<SenderLookup, SendFailure> {
+    async fn identities(&self, peer: PeerRef) -> Result<SenderLookup, SendFailure> {
+        if self.fixture.peer_invalid_at_lookup() {
+            return lookup_senders(peer, async |_| {
+                Err(InvocationError::Rpc(RpcError {
+                    code: 400,
+                    name: "PEER_ID_INVALID".into(),
+                    value: None,
+                    caused_by: None,
+                }))
+            })
+            .await;
+        }
         Ok(SenderLookup::Listed(vec![
             tl::types::SendAsPeer {
                 premium_required: false,
@@ -96,6 +115,7 @@ impl PersonalReads for Script<'_> {
         &self,
         _: tl::functions::channels::GetParticipant,
     ) -> Result<tl::enums::channels::ChannelParticipant, InvocationError> {
+        self.fixture.reading_participant().await;
         Ok(tl::types::channels::ChannelParticipant {
             participant: raw_tl_self_participant(self.request.sender().get()).into(),
             chats: vec![],

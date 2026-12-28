@@ -75,18 +75,6 @@ impl Server {
             .get(format!("{}/v1/group-sends/context", self.base))
             .bearer_auth(token)
     }
-
-    async fn stop(self) {
-        let weak = Arc::downgrade(&self.hosted);
-        drop(self);
-        tokio::time::timeout(Duration::from_secs(4), async {
-            while weak.upgrade().is_some() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("drain");
-    }
 }
 
 #[tokio::test]
@@ -191,16 +179,17 @@ async fn native_writer_spent_refresh_remains_spent_after_restart() {
 
 #[tokio::test]
 async fn native_writer_rotation_or_revoke_stops_a_prepared_dispatch() {
-    for revoke in [false, true] {
+    for (revoke, peer_invalid) in [(false, false), (true, false), (false, true), (true, true)] {
         let root = tempfile::tempdir().expect("root");
         let server = Server::native(config(root.path())).await;
-        let transport = Arc::new(Transport::default());
+        let transport = Transport::with_lookup_failure(peer_invalid);
         transport.pause_before.store(true, Ordering::Release);
         let _session = server.seed(Arc::clone(&transport)).await;
         let (access, refresh) = server.native_tokens().await;
         let body = server.body(2);
         let sending = tokio::spawn(server.post(&access, &body).send());
         barrier(&transport.preparing).await;
+        transport.check_reads();
         if revoke {
             assert!(
                 tokens::revoke(&server.hosted, "writer", &access)
@@ -233,15 +222,30 @@ async fn native_writer_rotation_or_revoke_stops_a_prepared_dispatch() {
 
 #[tokio::test]
 async fn native_writer_lost_response_recovers_after_restart_without_resubmission() {
+    for peer_invalid in [false, true] {
+        native_lost_response(peer_invalid).await;
+    }
+}
+
+async fn native_lost_response(peer_invalid: bool) {
     let root = tempfile::tempdir().expect("root");
     let server = Server::native(config(root.path())).await;
-    let transport = Arc::new(Transport::default());
+    let transport = Transport::with_lookup_failure(peer_invalid);
     transport.pause_after.store(true, Ordering::Release);
     let _session = server.seed(Arc::clone(&transport)).await;
     let (access, refresh) = server.native_tokens().await;
     let body = server.body(3);
     let sending = tokio::spawn(server.post(&access, &body).send());
     barrier(&transport.enqueued).await;
+    assert_eq!(
+        server
+            .post(&access, &body)
+            .send()
+            .await
+            .expect("duplicate")
+            .status(),
+        202
+    );
     sending.abort();
     let _ = sending.await;
     assert_eq!(
@@ -291,6 +295,7 @@ async fn native_writer_lost_response_recovers_after_restart_without_resubmission
         );
     }
     assert_eq!(transport.calls.load(Ordering::Relaxed), 1);
+    transport.check_reads();
     assert_eq!(restarted.hosted.lease_attempts.load(Ordering::Relaxed), 0);
 }
 

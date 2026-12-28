@@ -225,12 +225,16 @@ impl Server {
     }
 
     async fn grant(&self, revision: u64, groups: &[&str]) {
+        self.grant_client("writer", revision, groups).await;
+    }
+
+    async fn grant_client(&self, client: &str, revision: u64, groups: &[&str]) {
         let _guard = self.hosted.transition.lock().await;
         self.hosted
             .store
             .replace_group_send_grant(
                 &self.generation,
-                "writer",
+                client,
                 crate::contracts::ReplaceGroupSendGrant {
                     generation: self.generation.id().into(),
                     expected_revision: revision,
@@ -367,6 +371,8 @@ use tokio::sync::Notify;
 
 #[derive(Default)]
 struct Transport {
+    peer_invalid: bool,
+    participant_reads: AtomicUsize,
     preparing: Notify,
     release: Notify,
     enqueued: Notify,
@@ -377,12 +383,41 @@ struct Transport {
     failure: std::sync::Mutex<Option<SendFailure>>,
 }
 
-#[async_trait::async_trait]
-impl PersonalSendFixture for Transport {
-    async fn before_gate(&self) {
+impl Transport {
+    fn with_lookup_failure(peer_invalid: bool) -> Arc<Self> {
+        Arc::new(Self {
+            peer_invalid,
+            ..Self::default()
+        })
+    }
+
+    fn check_reads(&self) {
+        assert_eq!(
+            self.participant_reads.load(Ordering::Relaxed),
+            usize::from(self.peer_invalid)
+        );
+    }
+
+    async fn pause_preparation(&self) {
         if self.pause_before.load(Ordering::Acquire) {
             self.preparing.notify_one();
             self.release.notified().await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PersonalSendFixture for Transport {
+    fn peer_invalid_at_lookup(&self) -> bool {
+        self.peer_invalid
+    }
+    async fn reading_participant(&self) {
+        self.participant_reads.fetch_add(1, Ordering::Relaxed);
+        self.pause_preparation().await;
+    }
+    async fn before_gate(&self) {
+        if !self.peer_invalid {
+            self.pause_preparation().await;
         }
     }
     async fn submit(&self) -> Result<(), SendFailure> {
@@ -399,6 +434,18 @@ impl PersonalSendFixture for Transport {
 }
 
 impl Server {
+    async fn stop(self) {
+        let weak = Arc::downgrade(&self.hosted);
+        drop(self);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drain");
+    }
+
     async fn seed(&self, transport: Arc<Transport>) -> tempfile::TempDir {
         use telegram_core::operations::{AccountLimits, AccountOperations};
         let (mut client, _runner, root) = telegram_core::telegram::client::stalled_client().await;
@@ -436,11 +483,11 @@ async fn barrier(event: &Notify) {
 
 #[tokio::test]
 async fn group_send_revocation_wins_before_first_poll() {
-    for unlink in [false, true] {
+    for (unlink, peer_invalid) in [(false, false), (true, false), (false, true), (true, true)] {
         let issuer = Issuer::start().await;
         let root = tempfile::tempdir().unwrap();
         let server = Server::start(&issuer, config(root.path())).await;
-        let transport = Arc::new(Transport::default());
+        let transport = Transport::with_lookup_failure(peer_invalid);
         let _session = server.seed(Arc::clone(&transport)).await;
         server.grant(0, &["supergroup:42"]).await;
         transport.pause_before.store(true, Ordering::Release);
@@ -448,6 +495,7 @@ async fn group_send_revocation_wins_before_first_poll() {
         let body = server.body(1);
         let sending = tokio::spawn(server.post(&token, &body).send());
         barrier(&transport.preparing).await;
+        transport.check_reads();
         if unlink {
             let _guard = server.hosted.transition.lock().await;
             server
@@ -485,10 +533,16 @@ async fn group_send_revocation_wins_before_first_poll() {
 
 #[tokio::test]
 async fn group_send_accepted_but_http_response_lost() {
+    for peer_invalid in [false, true] {
+        lost_response(peer_invalid).await;
+    }
+}
+
+async fn lost_response(peer_invalid: bool) {
     let issuer = Issuer::start().await;
     let root = tempfile::tempdir().unwrap();
     let server = Server::start(&issuer, config(root.path())).await;
-    let transport = Arc::new(Transport::default());
+    let transport = Transport::with_lookup_failure(peer_invalid);
     let _session = server.seed(Arc::clone(&transport)).await;
     server.grant(0, &["supergroup:42"]).await;
     let token = issuer.direct_token(Audience::Api, "writer", SCOPE);
@@ -540,17 +594,21 @@ async fn group_send_accepted_but_http_response_lost() {
         receipt
     );
     assert_eq!(transport.calls.load(Ordering::Relaxed), 1);
+    transport.check_reads();
     assert_eq!(server.hosted.lease_attempts.load(Ordering::Relaxed), 1);
-    let weak = Arc::downgrade(&server.hosted);
-    drop(server);
-    tokio::time::timeout(Duration::from_secs(4), async {
-        while weak.upgrade().is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    server.stop().await;
     let restarted = Server::start(&issuer, config(root.path())).await;
+    assert_eq!(
+        restarted
+            .status(&token, &body)
+            .send()
+            .await
+            .expect("status")
+            .json::<Value>()
+            .await
+            .expect("receipt"),
+        receipt
+    );
     assert_eq!(
         restarted
             .post(&token, &body)
@@ -573,6 +631,142 @@ async fn group_send_accepted_but_http_response_lost() {
             .status(),
         403
     );
+}
+
+#[tokio::test]
+async fn group_send_private_receipt_is_scoped_to_the_original_client_and_generation() {
+    let issuer = Issuer::start().await;
+    let root = tempfile::tempdir().expect("root");
+    let mut cfg = config(root.path());
+    cfg["group_text_clients"]["other"] = json!(["supergroup:42"]);
+    let server = Server::start(&issuer, cfg.clone()).await;
+    let transport = Transport::with_lookup_failure(true);
+    let _session = server.seed(Arc::clone(&transport)).await;
+    server.grant(0, &["supergroup:42"]).await;
+    let token = issuer.direct_token(Audience::Api, "writer", SCOPE);
+    let other = issuer.direct_token(Audience::Api, "other", SCOPE);
+    let body = server.body(10);
+    assert_eq!(
+        server
+            .post(&token, &body)
+            .send()
+            .await
+            .expect("send")
+            .status(),
+        200
+    );
+    transport.check_reads();
+    assert_eq!(
+        server
+            .post(&other, &body)
+            .send()
+            .await
+            .expect("no grant")
+            .status(),
+        403
+    );
+    server.grant_client("other", 0, &["supergroup:42"]).await;
+    assert_eq!(
+        server
+            .status(&other, &body)
+            .send()
+            .await
+            .expect("other client")
+            .status(),
+        404
+    );
+    {
+        let _guard = server.hosted.transition.lock().await;
+        server
+            .hosted
+            .store
+            .retire(
+                issuer.read_verifier().issuer(),
+                "same-user",
+                crate::identity::unix_now().expect("now"),
+            )
+            .await
+            .expect("unlink");
+    }
+    server.stop().await;
+    let relinked = Server::start(&issuer, cfg).await;
+    relinked.grant(0, &["supergroup:42"]).await;
+    assert_eq!(
+        relinked
+            .status(&token, &body)
+            .send()
+            .await
+            .expect("new generation")
+            .status(),
+        404
+    );
+    assert_eq!(
+        relinked
+            .post(&token, &body)
+            .send()
+            .await
+            .expect("old generation")
+            .status(),
+        409
+    );
+    assert_eq!(relinked.hosted.lease_attempts.load(Ordering::Relaxed), 0);
+    assert_eq!(transport.calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn group_send_private_interruption_survives_restart_without_resubmission() {
+    for after in [false, true] {
+        let issuer = Issuer::start().await;
+        let root = tempfile::tempdir().expect("root");
+        let server = Server::start(&issuer, config(root.path())).await;
+        let transport = Transport::with_lookup_failure(true);
+        transport.pause_before.store(!after, Ordering::Release);
+        transport.pause_after.store(after, Ordering::Release);
+        let _session = server.seed(Arc::clone(&transport)).await;
+        server.grant(0, &["supergroup:42"]).await;
+        let token = issuer.direct_token(Audience::Api, "writer", SCOPE);
+        let body = server.body(9);
+        let sending = tokio::spawn(server.post(&token, &body).send());
+        barrier(if after {
+            &transport.enqueued
+        } else {
+            &transport.preparing
+        })
+        .await;
+        transport.check_reads();
+        assert_eq!(
+            server
+                .post(&token, &body)
+                .send()
+                .await
+                .expect("pending")
+                .status(),
+            202
+        );
+        server.hosted.begin_draining();
+        let _ = sending.await;
+        server.stop().await;
+
+        let restarted = Server::start(&issuer, config(root.path())).await;
+        for request in [
+            restarted.status(&token, &body),
+            restarted.post(&token, &body),
+        ] {
+            let response = request.send().await.expect("recovery");
+            assert_eq!(response.status(), 503);
+            let stored = response.json::<Value>().await.expect("stored outcome");
+            assert_eq!(stored["operation_id"], body["operation_id"]);
+            if after {
+                assert_eq!(stored["error"]["code"], "delivery_unknown");
+                assert_eq!(stored["error"]["delivery"], "unknown");
+                assert_eq!(stored["error"]["retryable"], false);
+            } else {
+                assert_eq!(stored["error"]["delivery"], "not_sent");
+            }
+        }
+        assert_eq!(transport.calls.load(Ordering::Relaxed), usize::from(after));
+        assert_eq!(restarted.hosted.lease_attempts.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[tokio::test]
@@ -1021,7 +1215,7 @@ async fn group_send_cold_lease_capacity_refusal_is_durable_and_warm_owner_can_se
     let mut cfg = config(root.path());
     cfg["max_accounts"] = json!(1);
     let server = Server::start(&issuer, cfg).await;
-    let transport = Arc::new(Transport::default());
+    let transport = Transport::with_lookup_failure(true);
     let _session = server.seed(Arc::clone(&transport)).await;
     server.grant(0, &["supergroup:42"]).await;
     let verifier = issuer.read_verifier();
@@ -1073,6 +1267,17 @@ async fn group_send_cold_lease_capacity_refusal_is_durable_and_warm_owner_can_se
         200
     );
     assert_eq!(server.hosted.lease_attempts.load(Ordering::Relaxed), 2);
+    transport.check_reads();
+    let foreign = server
+        .status(&cold, &body)
+        .send()
+        .await
+        .expect("other account");
+    assert_eq!(foreign.status(), 429);
+    assert_eq!(
+        foreign.json::<Value>().await.expect("own refusal")["error"]["code"],
+        "send_capacity_reached"
+    );
     assert_eq!(transport.calls.load(Ordering::Relaxed), 1);
 }
 
