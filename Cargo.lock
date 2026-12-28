@@ -3318,7 +3318,7 @@ dependencies = [
 
 [[package]]
 name = "telegram-api"
-version = "0.38.1"
+version = "0.38.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -3346,7 +3346,7 @@ dependencies = [
 
 [[package]]
 name = "telegram-connector"
-version = "0.38.1"
+version = "0.38.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3382,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "telegram-core"
-version = "0.38.1"
+version = "0.38.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3413,7 +3413,7 @@ dependencies = [
 
 [[package]]
 name = "telegram-mcp-http"
-version = "0.38.1"
+version = "0.38.2"
 dependencies = [
  "axum",
  "base64",
