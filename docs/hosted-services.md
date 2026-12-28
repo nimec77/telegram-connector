@@ -477,6 +477,8 @@ incomplete evidence block this path. Insufficient evidence yields
 `not_sent` with `send_forbidden`. Authentication, timeout and rate-limit
 failures retain their own categories.
 
+On this path, a reply lookup that contradicts the verified group or personal
+account also blocks dispatch, even if the parent message still exists.
 The writer checks the reply target and rechecks authorization before a single
 submission with explicit `InputPeerSelf`. It never changes the account default
 or retries with another identity. A final 400 `SEND_AS_PEER_INVALID` yields

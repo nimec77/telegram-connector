@@ -43,7 +43,10 @@ pub(super) async fn lookup_senders(
         Ok(tl::enums::channels::SendAsPeers::Peers(result)) => {
             Ok(SenderLookup::Listed(result.peers))
         }
-        Err(InvocationError::Rpc(rpc)) if rpc.code == 400 && rpc.name == "PEER_ID_INVALID" => {
+        // grammers extracts numeric suffixes from the name into value.
+        Err(InvocationError::Rpc(rpc))
+            if rpc.code == 400 && rpc.name == "PEER_ID_INVALID" && rpc.value.is_none() =>
+        {
             Ok(SenderLookup::PeerInvalid)
         }
         Err(error) => Err(classify_read_error(error, ReadContext::PersonalGroup)),
@@ -67,7 +70,7 @@ pub(super) trait PersonalReads {
         &self,
         peer: PeerRef,
         id: i32,
-    ) -> Result<Vec<tl::enums::Message>, InvocationError>;
+    ) -> Result<tl::enums::messages::Messages, InvocationError>;
 }
 
 impl PersonalReads for TelegramClient {
@@ -122,15 +125,13 @@ impl PersonalReads for TelegramClient {
         &self,
         peer: PeerRef,
         id: i32,
-    ) -> Result<Vec<tl::enums::Message>, InvocationError> {
-        let response = self
-            .client
+    ) -> Result<tl::enums::messages::Messages, InvocationError> {
+        self.client
             .invoke(&tl::functions::channels::GetMessages {
                 channel: peer.into(),
                 id: vec![tl::types::InputMessageId { id }.into()],
             })
-            .await?;
-        Ok(super::raw_page::unpack_page(response).messages)
+            .await
     }
 }
 
@@ -138,7 +139,7 @@ async fn verify_sender_and_group(
     reads: &impl PersonalReads,
     request: &PersonalGroupText,
     deadline: SendDeadline,
-) -> Result<ResolvedRecipient, SendFailure> {
+) -> Result<(ResolvedRecipient, Option<Box<tl::types::Channel>>), SendFailure> {
     let users = deadline.run(SendStage::Resolve, reads.users()).await?;
     let [tl::enums::User::User(me)] = users.as_slice() else {
         return Err(forbidden());
@@ -150,16 +151,25 @@ async fn verify_sender_and_group(
     let peer = PeerId::channel(id).ok_or_else(forbidden)?;
     let rows = deadline.run(SendStage::Resolve, reads.group(peer)).await?;
     let (recipient, group) = ResolvedRecipient::personal_group(id, &rows)?;
-    match deadline
+    let private_group = match deadline
         .run(SendStage::Resolve, reads.identities(recipient.reference))
         .await?
     {
-        SenderLookup::Listed(peers) => verify_listed_self(&peers, me)?,
+        SenderLookup::Listed(peers) => {
+            verify_listed_self(&peers, me)?;
+            None
+        }
         SenderLookup::PeerInvalid => {
             verify_private_self(reads, group, recipient.reference, me, deadline).await?;
+            // Only a reply has a later read that can contradict this snapshot.
+            request
+                .message()
+                .options
+                .reply_to_message_id
+                .map(|_| Box::new(group.clone()))
         }
-    }
-    Ok(recipient)
+    };
+    Ok((recipient, private_group))
 }
 
 fn personal_user(user: &tl::types::User, id: i64) -> bool {
@@ -345,7 +355,7 @@ where
     F: FnOnce(Vec<u8>) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, InvocationError>> + Send,
 {
-    let recipient = deadline
+    let (recipient, private_group) = deadline
         .run_capped(
             SendStage::Resolve,
             timeouts.resolve_secs,
@@ -353,6 +363,8 @@ where
         )
         .await?;
     let message = request.message();
+    let mut reply_peers = None;
+    let peers = &mut reply_peers;
     let targets = validate_targets_with(
         &recipient,
         &message.options,
@@ -360,11 +372,20 @@ where
         timeouts,
         |_| async { Ok(Vec::new()) },
         |id| async move {
-            let parents = reads.parents(recipient.reference, id).await?;
-            Ok(personal_reply(parents))
+            let page = super::raw_page::unpack_page(reads.parents(recipient.reference, id).await?);
+            *peers = Some((page.chats, page.users));
+            Ok(personal_reply(page.messages))
         },
     )
     .await?;
+    if let Some(group) = private_group {
+        let (mut chats, users) = reply_peers.ok_or_else(forbidden)?;
+        chats.retain(|chat| chat.id() == group.id);
+        if !chats.is_empty() {
+            verify_group_snapshot(&group, &chats)?;
+        }
+        contains_verified_self(&users, request.sender().get())?;
+    }
     let random_id = random_id()?;
     let mut body = prepare_text_request(message, &recipient, &targets, random_id);
     // Never modify the account's default persona. The mutation is explicit

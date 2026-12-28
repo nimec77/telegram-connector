@@ -128,13 +128,19 @@ impl PersonalReads for Script<'_> {
         &self,
         _: PeerRef,
         id: i32,
-    ) -> Result<Vec<tl::enums::Message>, InvocationError> {
+    ) -> Result<tl::enums::messages::Messages, InvocationError> {
         let mut raw = raw_tl_message_grouped(id, 1_700_000_000, self.request.supergroup().get(), 1);
         if let tl::enums::Message::Message(m) = &mut raw {
             m.grouped_id = None;
             m.post = false;
         }
-        Ok(vec![raw])
+        Ok(tl::types::messages::Messages {
+            messages: vec![raw],
+            topics: vec![],
+            chats: vec![self.channel().into()],
+            users: vec![self.me().into()],
+        }
+        .into())
     }
 }
 

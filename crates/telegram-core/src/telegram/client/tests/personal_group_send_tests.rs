@@ -55,6 +55,9 @@ struct Fixture {
     private_lookup: bool,
     full: Box<tl::types::ChannelFull>,
     full_chats: Option<Vec<tl::enums::Chat>>,
+    full_users: Vec<tl::enums::User>,
+    reply_chats: Vec<tl::enums::Chat>,
+    reply_users: Vec<tl::enums::User>,
     membership: tl::types::channels::ChannelParticipant,
     resolve_secs: u64,
     full_reads: AtomicUsize,
@@ -85,6 +88,9 @@ impl Fixture {
             private_lookup: false,
             full: Box::new(raw_tl_channel_full(91)),
             full_chats: None,
+            full_users: vec![],
+            reply_chats: vec![],
+            reply_users: vec![],
             membership: tl::types::channels::ChannelParticipant {
                 participant: raw_tl_self_participant(101).into(),
                 users: vec![me.clone().into()],
@@ -258,7 +264,7 @@ impl PersonalReads for Fixture {
                 .full_chats
                 .clone()
                 .unwrap_or_else(|| vec![self.group.clone().into()]),
-            users: vec![],
+            users: self.full_users.clone(),
         }
         .into())
     }
@@ -279,11 +285,17 @@ impl PersonalReads for Fixture {
         &self,
         peer: PeerRef,
         id: i32,
-    ) -> Result<Vec<tl::enums::Message>, InvocationError> {
+    ) -> Result<tl::enums::messages::Messages, InvocationError> {
         assert_eq!(Some(peer.id), PeerId::channel(91));
         assert_eq!(id, 812);
         self.read(Read::Parents).await?;
-        Ok(self.parents.clone())
+        Ok(tl::types::messages::Messages {
+            messages: self.parents.clone(),
+            topics: vec![],
+            chats: self.reply_chats.clone(),
+            users: self.reply_users.clone(),
+        }
+        .into())
     }
 }
 
@@ -315,6 +327,18 @@ async fn personal_group_send_preserves_read_errors_outside_exact_lookup_failure(
     }
     let cases: &[(Fault, SendFailureKind)] = &[
         (|| rpc(403, "PEER_ID_INVALID"), RecipientNotFound),
+        (
+            || {
+                InvocationError::Rpc(
+                    tl::types::RpcError {
+                        error_code: 400,
+                        error_message: "PEER_ID_INVALID_7".into(),
+                    }
+                    .into(),
+                )
+            },
+            RecipientNotFound,
+        ),
         (|| rpc(400, "CHANNEL_INVALID"), RecipientNotFound),
         (|| rpc(400, "CHANNEL_PRIVATE"), SendForbidden),
         (|| rpc(401, "SESSION_REVOKED"), Unauthenticated),
@@ -520,6 +544,15 @@ async fn personal_group_send_private_rejects_public_linked_incomplete_or_changed
 async fn personal_group_send_private_requires_matching_full_record_and_personal_default() {
     let cases: &[fn(&mut Fixture)] = &[
         |f| f.full.id = 92,
+        |f| {
+            f.full_users = vec![
+                tl::types::User {
+                    id: 102,
+                    ..f.me.clone()
+                }
+                .into(),
+            ]
+        },
         |f| f.full.blocked = true,
         |f| f.full.linked_chat_id = Some(92),
         |f| f.full.send_paid_messages_stars = Some(1),
@@ -661,6 +694,59 @@ async fn personal_group_send_private_rejects_contradictory_or_inactive_participa
         f.rejected(SendFailureKind::SendForbidden).await;
         assert_eq!(f.participant_reads.load(Ordering::Relaxed), 1);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_checks_newer_evidence_on_valid_replies() {
+    let changes: &[fn(&mut tl::types::Channel)] = &[
+        |g| g.username = Some("public".into()),
+        |g| g.left = true,
+        |g| g.admin_rights = Some(admin_rights(1 << 10)),
+        |g| g.default_banned_rights = Some(banned_rights(1 << 25)),
+        |g| g.access_hash = Some(456),
+    ];
+    for change in changes {
+        let mut f = Fixture::private();
+        let mut newer = f.group.clone();
+        change(&mut newer);
+        f.reply_chats = vec![newer.into()];
+        f.rejected(SendFailureKind::SendForbidden).await;
+    }
+    let mut duplicate = Fixture::private();
+    duplicate.reply_chats = vec![duplicate.group.clone().into(); 2];
+    duplicate.rejected(SendFailureKind::SendForbidden).await;
+    let mut stale = Fixture::private();
+    stale.reply_users = vec![
+        tl::types::User {
+            deleted: true,
+            ..stale.me.clone()
+        }
+        .into(),
+    ];
+    stale.rejected(SendFailureKind::SendForbidden).await;
+
+    let mut valid = Fixture::private();
+    valid.reply_chats = vec![
+        raw_tl_channel(92, "other", None).into(),
+        valid.group.clone().into(),
+    ];
+    valid.reply_users = vec![
+        raw_tl_user(102, None, None, None).into(),
+        valid.me.clone().into(),
+    ];
+    valid.send(true).await.expect("unrelated envelope peers");
+    let mut listed = Fixture::new();
+    listed.reply_chats = vec![
+        tl::types::Channel {
+            username: Some("public".into()),
+            ..listed.group.clone()
+        }
+        .into(),
+    ];
+    listed
+        .send(true)
+        .await
+        .expect("listed self in a public group");
 }
 
 #[tokio::test(start_paused = true)]
