@@ -477,6 +477,13 @@ incomplete evidence block this path. Insufficient evidence yields
 `not_sent` with `send_forbidden`. Authentication, timeout and rate-limit
 failures retain their own categories.
 
+The initial `channels.getChannels` lookup must return exactly one group.
+The `chats` list from `channels.getFullChannel` must include that supergroup.
+Participant and reply lookups may omit it. In each of these three lists, the
+writer ignores unrelated peers and accepts repeated records for the target
+only if they are identical and pass the same checks against the initial group.
+Duplicate personal identities still block dispatch.
+
 On this path, a reply lookup that contradicts the verified group or personal
 account also blocks dispatch, even if the parent message still exists.
 The writer checks the reply target and rechecks authorization before a single

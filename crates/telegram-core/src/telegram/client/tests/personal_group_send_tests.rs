@@ -7,11 +7,11 @@ use crate::telegram::client::send_transport::{ReadContext, read_with};
 use crate::telegram::client::send_transport_tests::{message, personal_ack, short};
 use crate::telegram::sending::{DispatchGate, SendDeadline};
 use crate::telegram::types::sending::{
-    PersonalGroupText, SendFailure, SendFailureKind, SentMessage,
+    FailureDeliveryState, PersonalGroupText, SendFailure, SendFailureKind, SentMessage,
 };
 use crate::telegram::types::{ChannelId, MessageId, PeerNamespace, UserId};
 use crate::test_helpers::{
-    raw_tl_channel, raw_tl_channel_full, raw_tl_self_participant, raw_tl_user,
+    raw_tl_channel, raw_tl_channel_full, raw_tl_community, raw_tl_self_participant, raw_tl_user,
 };
 use grammers_client::tl::{self, Deserializable as _, Serializable as _};
 use grammers_mtsender::{InvocationError, RpcError};
@@ -196,11 +196,30 @@ impl Fixture {
     }
 
     async fn rejected(&self, kind: SendFailureKind) -> SendFailure {
-        let error = self.send(true).await.expect_err("refuse before gate");
+        self.rejected_before_gate(true, kind).await
+    }
+
+    async fn rejected_before_gate(&self, reply: bool, kind: SendFailureKind) -> SendFailure {
+        let error = self.send(reply).await.expect_err("refuse before gate");
         assert_eq!(error.kind(), kind);
+        assert_eq!(error.delivery_state(), FailureDeliveryState::NotSent);
         assert_eq!(self.gates.load(Ordering::Relaxed), 0);
         assert_eq!(self.submissions.load(Ordering::Relaxed), 0);
         error
+    }
+
+    async fn assert_private_send(&self, reply: bool) {
+        let receipt = self.send(reply).await.expect("verified personal sender");
+        assert_eq!(receipt.message_id.get(), 813);
+        assert_eq!(
+            receipt.reply_to_message_id.map(|id| id.get()),
+            reply.then_some(812)
+        );
+        assert_eq!(self.lookups.load(Ordering::Relaxed), 1);
+        assert_eq!(self.full_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(self.participant_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(self.gates.load(Ordering::Relaxed), 1);
+        assert_eq!(self.submissions.load(Ordering::Relaxed), 1);
     }
 }
 
@@ -364,16 +383,91 @@ async fn personal_group_send_private_peer_invalid_requires_verified_self() {
         if !reply {
             f.ack = Ack::Full(Some(tl::types::PeerUser { user_id: 101 }.into()));
         }
-        let receipt = f.send(reply).await.expect("verified personal sender");
-        assert_eq!(receipt.message_id.get(), 813);
-        assert_eq!(
-            receipt.reply_to_message_id.map(|id| id.get()),
-            reply.then_some(812)
-        );
-        assert_eq!(f.full_reads.load(Ordering::Relaxed), 1);
-        assert_eq!(f.participant_reads.load(Ordering::Relaxed), 1);
-        assert_eq!(f.gates.load(Ordering::Relaxed), 1);
-        assert_eq!(f.submissions.load(Ordering::Relaxed), 1);
+        f.assert_private_send(reply).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_accepts_identical_full_channel_rows_among_other_peers() {
+    for reply in [false, true] {
+        let mut f = Fixture::private();
+        f.group.admin_rights = Some(admin_rights(1));
+        f.membership.participant = admin().into();
+        f.full.default_send_as = Some(tl::types::PeerUser { user_id: 101 }.into());
+        f.full_chats = Some(vec![
+            f.group.clone().into(),
+            raw_tl_channel(92, "other", None).into(),
+            f.group.clone().into(),
+        ]);
+        f.assert_private_send(reply).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_distinguishes_basic_chats_from_channel_evidence() {
+    let mut f = Fixture::private();
+    let basic = tl::enums::Chat::Empty(tl::types::ChatEmpty { id: 91 });
+    let other = tl::enums::Chat::Channel(raw_tl_channel(92, "other", None));
+    f.full_chats = Some(vec![basic.clone(), other.clone(), f.group.clone().into()]);
+    f.membership.chats = vec![other.clone()];
+    f.reply_chats = vec![basic, other];
+    f.assert_private_send(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_accepts_identical_participant_group_rows() {
+    let mut f = Fixture::private();
+    f.membership.chats = vec![
+        raw_tl_channel(92, "other", None).into(),
+        f.group.clone().into(),
+        f.group.clone().into(),
+    ];
+    f.assert_private_send(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn personal_group_send_private_rejects_conflicting_auxiliary_group_rows() {
+    let group = Fixture::private().group;
+    let conflicts: Vec<tl::enums::Chat> = vec![
+        // Both records would individually satisfy the posting policy.
+        tl::types::Channel {
+            title: "different".into(),
+            ..group.clone()
+        }
+        .into(),
+        tl::types::Channel {
+            min: true,
+            ..group.clone()
+        }
+        .into(),
+        tl::types::ChannelForbidden {
+            broadcast: false,
+            megagroup: true,
+            monoforum: false,
+            id: 91,
+            access_hash: 123,
+            title: "private".into(),
+            until_date: None,
+        }
+        .into(),
+        raw_tl_community(91, "community").into(),
+    ];
+    for conflict in conflicts {
+        let mut full = Fixture::private();
+        full.full_chats = Some(vec![group.clone().into(), conflict.clone()]);
+        full.rejected_before_gate(false, SendFailureKind::SendForbidden)
+            .await;
+        assert_eq!(full.participant_reads.load(Ordering::Relaxed), 0);
+
+        let mut participant = Fixture::private();
+        participant.membership.chats = vec![conflict.clone(), group.clone().into()];
+        participant
+            .rejected_before_gate(false, SendFailureKind::SendForbidden)
+            .await;
+
+        let mut reply = Fixture::private();
+        reply.reply_chats = vec![group.clone().into(), conflict, group.clone().into()];
+        reply.rejected(SendFailureKind::SendForbidden).await;
     }
 }
 
@@ -559,15 +653,18 @@ async fn personal_group_send_private_requires_matching_full_record_and_personal_
         |f| f.full.default_send_as = Some(tl::types::PeerUser { user_id: 102 }.into()),
         |f| f.full.default_send_as = Some(tl::types::PeerChannel { channel_id: 101 }.into()),
         |f| f.full.default_send_as = Some(tl::types::PeerChat { chat_id: 101 }.into()),
-        |f| f.full_chats = Some(vec![f.group.clone().into(); 2]),
+        |f| f.full_users = vec![f.me.clone().into(); 2],
+        |f| f.full_chats = Some(vec![]),
+        |f| f.full_chats = Some(vec![tl::types::ChatEmpty { id: 91 }.into()]),
         |f| {
-            f.full_chats = Some(vec![
-                tl::types::Channel {
-                    access_hash: Some(456),
-                    ..f.group.clone()
-                }
-                .into(),
-            ])
+            let mut stale = f.group.clone();
+            stale.access_hash = Some(456);
+            f.full_chats = Some(vec![stale.into(); 2]);
+        },
+        |f| {
+            let mut stale = f.group.clone();
+            stale.date -= 1;
+            f.full_chats = Some(vec![stale.into()]);
         },
         |f| {
             f.full_chats = Some(vec![
@@ -713,7 +810,7 @@ async fn personal_group_send_private_checks_newer_evidence_on_valid_replies() {
         f.rejected(SendFailureKind::SendForbidden).await;
     }
     let mut duplicate = Fixture::private();
-    duplicate.reply_chats = vec![duplicate.group.clone().into(); 2];
+    duplicate.reply_users = vec![duplicate.me.clone().into(); 2];
     duplicate.rejected(SendFailureKind::SendForbidden).await;
     let mut stale = Fixture::private();
     stale.reply_users = vec![
@@ -727,6 +824,7 @@ async fn personal_group_send_private_checks_newer_evidence_on_valid_replies() {
 
     let mut valid = Fixture::private();
     valid.reply_chats = vec![
+        valid.group.clone().into(),
         raw_tl_channel(92, "other", None).into(),
         valid.group.clone().into(),
     ];
@@ -734,7 +832,7 @@ async fn personal_group_send_private_checks_newer_evidence_on_valid_replies() {
         raw_tl_user(102, None, None, None).into(),
         valid.me.clone().into(),
     ];
-    valid.send(true).await.expect("unrelated envelope peers");
+    valid.assert_private_send(true).await;
     let mut listed = Fixture::new();
     listed.reply_chats = vec![
         tl::types::Channel {

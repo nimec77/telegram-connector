@@ -218,11 +218,29 @@ fn require_private(group: &tl::types::Channel) -> Result<(), SendFailure> {
     Ok(())
 }
 
-fn verify_group_snapshot(
+// Auxiliary chat vectors can repeat the target alongside other peers. Basic
+// chats have a separate ID space, but forbidden channels and communities share
+// the channel namespace and must not be filtered out as unrelated.
+fn contains_verified_group(
     group: &tl::types::Channel,
     rows: &[tl::enums::Chat],
-) -> Result<(), SendFailure> {
-    let (_, current) = ResolvedRecipient::personal_group(group.id, rows)?;
+) -> Result<bool, SendFailure> {
+    use tl::enums::Chat;
+
+    let mut targets = rows.iter().filter(|row| match row {
+        Chat::Channel(_)
+        | Chat::ChannelForbidden(_)
+        | Chat::Community(_)
+        | Chat::CommunityForbidden(_) => row.id() == group.id,
+        Chat::Empty(_) | Chat::Chat(_) | Chat::Forbidden(_) => false,
+    });
+    let Some(target) = targets.next() else {
+        return Ok(false);
+    };
+    if targets.any(|row| row != target) {
+        return Err(forbidden());
+    }
+    let (_, current) = ResolvedRecipient::personal_group(group.id, std::slice::from_ref(target))?;
     require_private(current)?;
     if current.access_hash != group.access_hash
         || current.date != group.date
@@ -232,7 +250,7 @@ fn verify_group_snapshot(
     {
         return Err(forbidden());
     }
-    Ok(())
+    Ok(true)
 }
 
 // Other rows can describe an inviter or promoter. Reject even one conflicting
@@ -318,7 +336,9 @@ async fn verify_private_self(
     {
         return Err(forbidden());
     }
-    verify_group_snapshot(group, &result.chats)?;
+    if !contains_verified_group(group, &result.chats)? {
+        return Err(forbidden());
+    }
     // Full channel information need not include a user row for the caller.
     contains_verified_self(&result.users, me.id)?;
 
@@ -332,9 +352,7 @@ async fn verify_private_self(
             read_with(ReadContext::PersonalGroup, participant),
         )
         .await?;
-    if !result.chats.is_empty() {
-        verify_group_snapshot(group, &result.chats)?;
-    }
+    contains_verified_group(group, &result.chats)?;
     if !contains_verified_self(&result.users, me.id)?
         || !active_participant(&result.participant, group, me.id)
     {
@@ -379,11 +397,8 @@ where
     )
     .await?;
     if let Some(group) = private_group {
-        let (mut chats, users) = reply_peers.ok_or_else(forbidden)?;
-        chats.retain(|chat| chat.id() == group.id);
-        if !chats.is_empty() {
-            verify_group_snapshot(&group, &chats)?;
-        }
+        let (chats, users) = reply_peers.ok_or_else(forbidden)?;
+        contains_verified_group(&group, &chats)?;
         contains_verified_self(&users, request.sender().get())?;
     }
     let random_id = random_id()?;
