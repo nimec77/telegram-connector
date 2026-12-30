@@ -105,11 +105,15 @@ impl Server {
     }
 
     async fn using(enabled: bool, open: login::Open) -> Self {
+        Self::with_directory(enabled, open, &["supergroup:42"]).await
+    }
+
+    async fn with_directory(enabled: bool, open: login::Open, groups: &[&str]) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config: HostedConfig = serde_json::from_value(json!({
             "data_root":root.path(),"telegram":{"api_id":1,"api_hash":"fictional"},
             "registered_clients":["app","other"], "sending_enabled":enabled,
-            "eligible_groups":["supergroup:42"],
+            "eligible_groups":groups,
             "group_text_clients":{"app":["supergroup:42","supergroup:43"],"other":[]}
         }))
         .unwrap();
@@ -130,7 +134,12 @@ impl Server {
             }))
         }));
         auth.open = open;
-        auth.groups = Some([("supergroup:42".into(), "Example".into())].into());
+        auth.groups = Some(
+            groups
+                .iter()
+                .map(|s| ((*s).into(), "Example".into()))
+                .collect(),
+        );
         let hosted = success(Hosted::open_direct(config).await);
         success(tokens::recover(&hosted).await);
         let state = state(hosted, auth);
@@ -910,4 +919,72 @@ async fn backend_refresh_and_repeated_disconnect_preserve_browser_and_generation
         body(b.get("/v1/account/group-send-grants/app").await).await["group_refs"],
         json!([])
     );
+}
+
+#[tokio::test]
+async fn two_group_consent_survives_rotation_and_revoke_for_each_subset() {
+    for groups in [
+        vec!["supergroup:42"],
+        vec!["supergroup:43"],
+        vec!["supergroup:42", "supergroup:43"],
+    ] {
+        let server = Server::with_directory(
+            true,
+            |_: TelegramConfig, _| Box::pin(async { Ok(Box::new(Fake(101)) as Box<dyn Session>) }),
+            &["supergroup:42", "supergroup:43"],
+        )
+        .await;
+        let mut b = server.browser(Some("101"), transactions::WRITER).await;
+        b.phone().await;
+        let view = body(
+            b.post("/v1/telegram/retain", json!({"replace":false}))
+                .await,
+        )
+        .await;
+        let start = std::time::Instant::now();
+        let directory = body(b.get("/v1/account/groups").await).await;
+        eprintln!(
+            "Two fictional joined groups, loopback only: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(directory["groups"].as_array().unwrap().len(), 2);
+        let grant =
+            json!({"generation":view["generation"],"expected_revision":0,"group_refs":groups});
+        let code = b.decision(json!({"approve":true,"grant":grant})).await;
+        let issued = body(
+            b.exchange(&code, &b.verifier, CALLBACK, false)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(issued["group_refs"], json!(groups));
+        let refresh = issued["refresh_token"].as_str().unwrap();
+        let rotated = body(
+            server
+                .backend("token")
+                .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh)])
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        let access = rotated["access_token"].as_str().unwrap();
+        assert_eq!(rotated["group_refs"], json!(groups));
+        assert_eq!(
+            body(server.context(access).send().await.unwrap()).await["group_refs"],
+            json!(groups)
+        );
+        assert_eq!(
+            server
+                .backend("revoke")
+                .form(&[("token", rotated["refresh_token"].as_str().unwrap())])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(server.context(access).send().await.unwrap().status(), 401);
+    }
 }

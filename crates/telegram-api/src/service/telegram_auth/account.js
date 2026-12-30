@@ -3,6 +3,30 @@
   const el = id => document.getElementById(id);
   const write = (id, text) => { el(id).textContent = text; };
   const show = (id, on) => { el(id).hidden = !on; };
+  const russian = /^ru(?:-|$)/i.test(globalThis.navigator?.language || '');
+  if (russian) {
+    const guidance = {
+      'retain-title': 'Сохранить подключение?',
+      'retain-note': 'Сохранённый сеанс даёт коннектору доступ к чатам и отправке сообщений. Выход из браузера не завершает сеанс Telegram.',
+      retain: 'Сохранить подключение',
+      replacement: 'Замена завершит старый сеанс и удалит все разрешения приложений. Их придётся выдать заново.',
+      replace: 'Заменить сеанс и удалить разрешения',
+      'group-title': 'Выберите группы',
+      'group-note': 'Приложение сможет отправлять текст от вашего имени. Новый выбор заменит прежний список. Для неотмеченных групп доступ будет отозван.',
+      deny: 'Отказать',
+      'disconnect-title': 'Доступ приложений',
+      'disconnect-note': 'Отключение отзовёт право приложения на отправку и его ключи доступа. Ваш сеанс Telegram останется активным.',
+      'unlink-title': 'Отключить Telegram',
+      'unlink-note': 'Все приложения потеряют доступ. Проверьте в Telegram раздел «Настройки → Устройства» и завершите сеанс, если он остался активным.',
+      unlink: 'Удалить все разрешения и отключить Telegram',
+      logout: 'Выйти из браузера',
+    };
+    for (const [id, label] of Object.entries(guidance)) {
+      write(id, label);
+      el(id).setAttribute('lang', 'ru');
+    }
+    el('groups').setAttribute('aria-label', 'Доступные группы');
+  }
   const login = '/v1/telegram/login';
   const grantPath = id => '/v1/account/group-send-grants/' + encodeURIComponent(id);
   const titles = {
@@ -144,6 +168,10 @@
   function updateSelection() {
     const count = selected().length;
     el('approve').disabled = !grant || !count || count > 20;
+    if (russian) {
+      write('selection', choices.length ? 'Выбрано групп — ' + count + ' из ' + choices.length + '. Максимум 20.' : 'Нет доступных групп.');
+      return;
+    }
     write('selection', choices.length ? count + ' selected. Choose up to 20 groups.' : 'No groups are available.');
   }
 
@@ -179,11 +207,11 @@
     for (const client of account.group_send_clients || []) {
       const button = document.createElement('button');
       const name = client.name ? client.name + ' (' + client.id + ')' : client.id;
-      button.textContent = 'Disconnect ' + name;
+      button.textContent = (russian ? 'Отключить ' : 'Disconnect ') + name;
       button.onclick = () => run(async () => {
         const current = await currentGrant(client.id);
         await api(grantPath(client.id), 'PUT', {...current,group_refs:[]});
-        button.textContent = name + ' disconnected';
+        button.textContent = russian ? 'Доступ отозван · ' + name : name + ' disconnected';
         button.disabled = true;
       }, true);
       el('clients').append(button);
@@ -208,6 +236,9 @@
       write('rights', writer ? 'Requests your Telegram ID and permission to send text to selected groups.'
         : 'Requests your Telegram ID only. This gives no messaging permission.');
     }
+    if (russian && app && writer) {
+      write('rights', 'Приложение запрашивает ваш Telegram ID и право отправлять текст в выбранные группы.');
+    }
     show('ready', view.step === 'ready');
     show('code-form', view.step === 'code');
     show('password-form', view.step === 'password');
@@ -230,6 +261,10 @@
     write('approve', writer ? 'Approve selected groups' : 'Share my Telegram ID');
     write('consent-note', writer ? 'You must keep a connection before choosing groups.'
       : view.retained ? 'Your existing connection will stay active.' : 'This temporary session will be retired after sign-in.');
+    if (russian && writer) {
+      write('approve', 'Разрешить отправку в выбранные группы');
+      write('consent-note', 'Для выбора групп сначала сохраните подключение.');
+    }
     if (writer && view.retained) {
       write('consent-note', '');
       await pickGroups();

@@ -17,7 +17,7 @@ const revision = { generation: 'current', revision: 3, group_refs: ['supergroup:
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const event = { preventDefault() {} };
 
-function fixture() {
+function fixture(language = 'en') {
   const requests = [], links = [], timers = new Map(), events = {}, elements = new Map();
   let next = 0;
   class Element {
@@ -46,7 +46,7 @@ function fixture() {
     location: { assign(url) { links.push(url); } },
     setTimeout(fn, ms) { timers.set(++next, {fn, ms}); return next; },
     clearTimeout(id) { timers.delete(id); },
-    AbortController, URL,
+    AbortController, URL, navigator: {language},
     fetch(url, options) {
       return new Promise(resolve => requests.push({ url, options, respond(body, status = 200) {
         resolve({ok: status < 400, status, headers: {get: () => null}, json: async () => body});
@@ -244,4 +244,48 @@ test('app names are paired with registered IDs even when two clients share a dis
   ]});
   assert.match(o.el('clients').children[0].textContent, /Example.*first/);
   assert.match(o.el('clients').children[1].textContent, /Example.*second/);
+});
+
+test('both joined groups require independent selection before consent replaces the prior grant', async () => {
+  const f = fixture();
+  await f.reply({...writer, retained:true, generation:'current'});
+  f.latest(grant);
+  await f.reply(revision);
+  f.latest('/v1/account/groups');
+  await f.reply({groups: [{group_ref:'supergroup:11',name:'First'}, {group_ref:'supergroup:22',name:'Second'}]});
+  const choices = f.el('groups').children.map(row => row.children[0]);
+  assert.equal(choices.length, 2);
+  for (const box of choices) {
+    assert.equal(box.checked, false);
+    box.checked = true;
+    box.onchange();
+  }
+  f.el('approve').onclick();
+  assert.deepEqual(f.latest(decision, 'POST', 'owner'), {
+    approve:true, grant:{generation:'current',expected_revision:3,group_refs:['supergroup:11','supergroup:22']},
+  });
+});
+
+test('Russian guidance distinguishes retention, replacement and revocation', async () => {
+  const f = fixture('ru-RU');
+  await f.reply(writer);
+  assert.match(f.el('retain-note').textContent, /доступ к чатам/);
+  f.el('retain').onclick();
+  await f.reply({}, 409);
+  assert.match(f.el('replacement').textContent, /все разрешения/);
+  f.el('replace').onclick();
+  await f.reply({...writer, retained:true, generation:'current'});
+  await f.reply(revision);
+  await f.reply({groups:[{group_ref:'supergroup:11',name:'Учебная'}]});
+  assert.match(f.el('group-note').textContent, /заменит прежний/);
+  assert.equal(f.el('approve').disabled, true);
+  const link = fixture('ru');
+  await link.reply(owner);
+  await link.reply({generation:'current', group_send_clients:[{id:'example',name:'Example'}]});
+  assert.match(link.el('disconnect-note').textContent, /сеанс Telegram останется/);
+  const disconnect = link.el('clients').children[0];
+  assert.match(disconnect.textContent, /Отключить Example/);
+  disconnect.onclick();
+  await link.reply(revision);
+  assert.deepEqual(link.latest(grant,'PUT','owner').group_refs,[]);
 });
