@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.4] - 2026-12-31
+
+### Changed
+
+- The hosted Telegram account page explains session retention, group selection, permission replacement and revocation in Russian for Russian-language browsers.
+- Added offline coverage for independent accounts, two-group consent, receipt isolation, quotas, rotation and recovery after restart. Sending remains disabled by default.
+
 ## [0.38.3] - 2026-12-29
 
 ## [0.38.2] - 2026-12-28
