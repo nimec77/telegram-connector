@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.39.0] - 2027-01-01
+
 ### Added
 
-- [Direct Telegram sign-in](docs/hosted-services.md#application-handoff-and-revocation)
+- [Direct Telegram sign-in](https://github.com/nimec77/telegram-connector/blob/v0.39.0/docs/hosted-services.md#application-handoff-and-revocation)
   lets a backend check whether an explicitly retained connection is still active.
   Persistent sign-in grants no sending rights.
 
