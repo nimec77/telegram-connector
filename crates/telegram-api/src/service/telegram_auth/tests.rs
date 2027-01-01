@@ -166,6 +166,9 @@ impl Server {
             .basic_auth("app", Some(SECRET))
     }
     async fn browser(&self, expected: Option<&str>, scope: &str) -> Browser<'_> {
+        self.start(expected, scope, false).await
+    }
+    async fn start(&self, expected: Option<&str>, scope: &str, persistent: bool) -> Browser<'_> {
         let verifier = fresh();
         let state = fresh();
         let mut request = json!({"purpose":"sign_in","scope":scope,"redirect_uri":CALLBACK,"state":state,
@@ -174,14 +177,11 @@ impl Server {
             request["purpose"] = json!("connect");
             request["expected_telegram_user_id"] = json!(id);
         }
-        let auth = body(
-            self.backend("transactions")
-                .json(&request)
-                .send()
-                .await
-                .unwrap(),
-        )
-        .await;
+        let mut transaction = self.backend("transactions");
+        if persistent {
+            transaction = transaction.header("Prefer", "persistent-session");
+        }
+        let auth = body(transaction.json(&request).send().await.unwrap()).await;
         assert_eq!(
             self.backend("transactions")
                 .json(&request)
@@ -335,6 +335,95 @@ impl Browser<'_> {
                 ("grant_type", "authorization_code"),
             ])
     }
+}
+
+#[tokio::test]
+async fn persistent_login_requires_consent_and_follows_one_generation() {
+    let server = Server::new(false).await;
+    let mut browser = server.start(None, "identity", true).await;
+    browser.phone().await;
+    assert_eq!(
+        browser
+            .post("/v1/telegram/decision", json!({"approve":true}))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        body(browser.get(LOGIN).await).await["persistent_session"],
+        true
+    );
+    let view = body(
+        browser
+            .post("/v1/telegram/retain", json!({"replace":false}))
+            .await,
+    )
+    .await;
+    assert_eq!(view["retained"], true);
+    let code = browser.decision(json!({"approve":true})).await;
+    let answer = body(
+        browser
+            .exchange(&code, &browser.verifier, CALLBACK, false)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let binding = answer["session_binding"].as_str().expect("binding");
+    assert_eq!(URL_SAFE_NO_PAD.decode(binding).unwrap().len(), 32);
+    assert_eq!(
+        answer,
+        json!({"telegram_user_id":"101","scope":"identity","group_refs":[],
+        "sending_enabled":false,"session_binding":binding})
+    );
+    let status = |client: &str, secret: &str, user: &str| {
+        server
+            .http
+            .post(format!("{}/v1/telegram/token", server.url))
+            .basic_auth(client, Some(secret))
+            .form(&[
+                ("grant_type", "session_status"),
+                ("telegram_user_id", user),
+                ("session_binding", binding),
+            ])
+            .send()
+    };
+    for (id, key, user) in [("other", OTHER, "101"), ("app", SECRET, "202")] {
+        assert_eq!(
+            body(status(id, key, user).await.unwrap()).await,
+            json!({"active":false})
+        );
+    }
+    assert_eq!(status("other", SECRET, "101").await.unwrap().status(), 401);
+    assert_eq!(browser.delete("/v1/account/link").await.status(), 200);
+    assert_eq!(
+        body(status("app", SECRET, "101").await.unwrap()).await,
+        json!({"active":false})
+    );
+    let mut next = server.start(None, "identity", true).await;
+    next.phone().await;
+    body(
+        next.post("/v1/telegram/retain", json!({"replace":false}))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        body(status("app", SECRET, "101").await.unwrap()).await,
+        json!({"active":false})
+    );
+}
+
+#[tokio::test]
+async fn persistent_login_allows_denial_without_retention() {
+    let server = Server::new(false).await;
+    let mut browser = server.start(None, "identity", true).await;
+    browser.phone().await;
+    assert_eq!(
+        browser.decision(json!({"approve":false})).await,
+        "access_denied"
+    );
+    let store = &server.state.hosted.as_ref().unwrap().store;
+    assert!(store.active(DIRECT_ISSUER, "101").await.unwrap().is_none());
 }
 
 #[tokio::test]

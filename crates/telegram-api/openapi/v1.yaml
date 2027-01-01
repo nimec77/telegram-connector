@@ -140,6 +140,11 @@ paths:
         S256 challenge. A signed-out browser may request sign_in. For connect the backend supplies
         its verified current user's ID solely as a mismatch check. Requesting writer rights requires
         an enabled operator policy with at least one permitted group. This call grants no rights.
+      parameters:
+        - in: header
+          name: Prefer
+          schema: {type: string, const: persistent-session}
+          description: Only for sign_in with identity. Requires explicit retention before approval.
       security:
         - TelegramBackend: []
       requestBody:
@@ -338,7 +343,7 @@ paths:
       operationId: retainTelegramSession
       summary: Consent separately to keeping a broad Telegram client session
       description: |
-        Identity alone does not require retention. Start with replace false. If an invalid prior
+        Persistent sign-in and writer approval require retention. Start with replace false. If an invalid prior
         generation conflicts, obtain explicit confirmation before replacing it. Replacement
         retires the old generation and conveys none of its grants. This operation alone cannot send.
       security:
@@ -422,14 +427,16 @@ paths:
   /v1/telegram/token:
     post:
       operationId: exchangeTelegramProof
-      summary: Redeem one approved code or rotate a writer credential
+      summary: Redeem one approved code, check a retained session or rotate a writer credential
       description: |
         Private backend only. A code expires after 60 seconds and is bound to the client, exact
         callback, S256 verifier, verified account and decision. A writer code also requires the
         same active generation and grant revision. Rotation immediately invalidates the previous
         access and refresh credentials. Serialize refresh calls. Reusing a consumed refresh token
         revokes the entire family and consent. Each family permits at most 20,000 rotations.
-        Never forward tokens to a browser, bot or Mini App.
+        A session_status check returns active only for the authenticated client's own binding
+        to a live Telegram session. Temporary failures return a non-200 status.
+        Never forward tokens or bindings to a browser, bot or Mini App.
       security:
         - TelegramBackend: []
       requestBody:
@@ -452,6 +459,13 @@ paths:
                   properties:
                     grant_type: {type: string, const: refresh_token}
                     refresh_token: {$ref: '#/components/schemas/TelegramSecret'}
+                - type: object
+                  additionalProperties: false
+                  required: [grant_type, telegram_user_id, session_binding]
+                  properties:
+                    grant_type: {type: string, const: session_status}
+                    telegram_user_id: {$ref: '#/components/schemas/TelegramUserId'}
+                    session_binding: {$ref: '#/components/schemas/TelegramSecret'}
       responses:
         '200':
           description: |
@@ -463,6 +477,11 @@ paths:
                 oneOf:
                   - {$ref: '#/components/schemas/TelegramIdentity'}
                   - {$ref: '#/components/schemas/TelegramWriterTokens'}
+                  - type: object
+                    additionalProperties: false
+                    required: [active]
+                    properties:
+                      active: {type: boolean}
         '400': {$ref: '#/components/responses/Error'}
         '401': {$ref: '#/components/responses/Unauthenticated'}
         '403': {$ref: '#/components/responses/Error'}
@@ -2822,6 +2841,7 @@ components:
         expires_at: {type: integer, minimum: 1, description: QR expiry in Unix seconds.}
         telegram_user_id: {$ref: '#/components/schemas/TelegramUserId'}
         retained: {type: boolean}
+        persistent_session: {type: boolean, const: true}
         generation: {type: string, minLength: 1}
     TelegramIdentity:
       type: object
@@ -2832,6 +2852,9 @@ components:
         scope: {type: string, const: identity}
         group_refs: {type: array, maxItems: 0, items: {$ref: '#/components/schemas/GroupSendRef'}}
         sending_enabled: {type: boolean, const: false}
+        session_binding:
+          $ref: '#/components/schemas/TelegramSecret'
+          description: Only for approved persistent sign-in. Permits a session_status check by this backend.
       examples:
         - {telegram_user_id: '101', scope: identity, group_refs: [], sending_enabled: false}
     TelegramWriterTokens:

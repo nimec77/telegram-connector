@@ -126,6 +126,29 @@ test('phone, code and password stay on the connector, approval rotates CSRF and 
   assert.equal(f.el('identity').textContent,'');
 });
 
+test('persistent login requires retention and allows denial without granting messaging rights', async () => {
+  const f = fixture('ru');
+  const persistent = {...verified, persistent_session:true};
+  await f.reply(persistent);
+  assert.equal(f.el('retention').hidden, false);
+  assert.match(f.el('rights').textContent, /без права отправ/);
+  assert.match(f.el('consent-note').textContent, /Настройки.*Устройства/);
+  assert.equal(f.el('approve').disabled, true);
+  f.el('retain').onclick();
+  assert.deepEqual(f.latest(retain, 'POST', 'owner'), {replace:false});
+  await f.reply({...persistent,retained:true,generation:'current'});
+  assert.doesNotMatch(f.el('consent-note').textContent, /сохраните подключение/);
+  assert.match(f.el('consent-note').textContent, /Настройки.*Устройства/);
+  assert.equal(f.el('approve').disabled, false);
+  assert.equal(f.el('picker').hidden, true);
+  f.el('approve').onclick();
+  assert.deepEqual(f.latest(decision,'POST','owner'), {approve:true});
+  const denied = fixture();
+  await denied.reply(persistent);
+  denied.el('deny').onclick();
+  assert.deepEqual(denied.latest(decision,'POST','owner'), {approve:false});
+});
+
 test('writer requires separate retention, explicit replacement and a fresh group selection', async () => {
   const f = fixture();
   await f.reply(writer);

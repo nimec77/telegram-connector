@@ -227,6 +227,7 @@
     session = rest;
     const verified = view.step === 'verified';
     const writer = view.scope === 'identity telegram.group_send';
+    const persistent = view.scope === 'identity' && view.persistent_session === true;
     const app = Boolean(view.app && view.client_id);
     write('title', titles[view.step]);
     if (previous && previous !== view.step) el('title').focus();
@@ -238,6 +239,11 @@
     }
     if (russian && app && writer) {
       write('rights', 'Приложение запрашивает ваш Telegram ID и право отправлять текст в выбранные группы.');
+    }
+    if (app && persistent) {
+      write('rights', russian
+        ? 'Приложение получит ваш Telegram ID и сможет проверять, активен ли сеанс, без права отправлять сообщения.'
+        : 'The app will receive your Telegram ID and can check whether this session is active. This grants no permission to send messages.');
     }
     show('ready', view.step === 'ready');
     show('code-form', view.step === 'code');
@@ -251,7 +257,7 @@
     show('verified', true);
     write('identity', view.telegram_user_id);
     show('logout', !app);
-    show('retention', !view.retained && (writer || !app));
+    show('retention', !view.retained && (writer || persistent || !app));
     show('retain', true);
     if (!app) {
       if (view.retained) await manageApps();
@@ -265,10 +271,19 @@
       write('approve', 'Разрешить отправку в выбранные группы');
       write('consent-note', 'Для выбора групп сначала сохраните подключение.');
     }
+    if (persistent) {
+      write('approve', russian ? 'Войти и оставаться в системе' : 'Sign in and stay signed in');
+      const status = view.retained
+        ? (russian ? 'Подключение сохранено.' : 'Connection saved.')
+        : (russian ? 'Чтобы оставаться в системе, сохраните подключение.' : 'Keep the connection to stay signed in.');
+      write('consent-note', status + (russian
+        ? ' Завершить сеанс можно в Telegram в разделе «Настройки → Устройства».'
+        : ' You can end this session in Telegram under Settings → Devices.'));
+    }
     if (writer && view.retained) {
       write('consent-note', '');
       await pickGroups();
-    } else if (view.scope === 'identity') {
+    } else if (view.scope === 'identity' && (!persistent || view.retained)) {
       el('approve').disabled = false;
     }
   }

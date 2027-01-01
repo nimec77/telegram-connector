@@ -129,8 +129,24 @@ For a Mini App, [validate launch data](https://core.telegram.org/bots/webapps#va
 on the backend, use only the matching connection and open normal website
 onboarding if unlinked. Keep launch data and credentials out of URLs.
 
-`identity` returns an ID, empty groups and no reusable credentials. In a later
-separately approved writer deployment the master switch, stable dispatch key,
+`identity` returns an ID and empty groups. For a persistent sign-in add the
+`Prefer: persistent-session` header to the confidential `sign_in` transaction
+with scope `identity`. The connector asks the user to keep the Telegram session
+before approving access. The identity exchange then includes a private
+`session_binding`. Treat a response without a binding as a temporary sign-in.
+
+To check a persistent login, send only `grant_type=session_status`,
+`telegram_user_id` and `session_binding` as form fields to the same private
+`POST /v1/telegram/token` endpoint with the original backend credentials.
+The connector checks the retained generation and queries Telegram for the
+current user. End the website session on `{"active":false}`. On a timeout or
+non-200 response deny access and retry later. Keep the binding out of browsers
+and logs. It grants no sending rights. Restart preserves these checks through
+an additive `native_login` table in the direct account database. Unlinking,
+replacing the connection or terminating it under Telegram Settings → Devices
+invalidates the binding for every attached browser.
+
+In a separately approved writer deployment the master switch, stable dispatch key,
 client group map and deployment ceiling must all permit sending. The user must
 approve live joined supergroups. A successful `identity telegram.group_send`
 exchange yields only the restricted writer scope, exact groups, generation and

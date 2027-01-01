@@ -60,6 +60,25 @@ async fn authorize(hosted: &Hosted) -> (AccountGeneration, WriterTokens) {
 }
 
 #[tokio::test]
+async fn persistent_login_survives_restart_but_not_telegram_revocation() {
+    let root = tempfile::tempdir().expect("root");
+    let hosted = open(root.path()).await;
+    let (generation, _) = authorize(&hosted).await;
+    let proof = success(bind_session(&hosted, "writer", generation.id()).await);
+    assert!(verify(&hosted, &proof).await.is_err());
+    drop(hosted);
+    let hosted = open(root.path()).await;
+    let check = async |outcome| {
+        session_status(&hosted, "writer", "101", &proof, async |_, _, _| outcome).await
+    };
+    assert!(success(check(Ok(true)).await));
+    assert!(check(Err(ApiError::new(ErrorCode::Timeout))).await.is_err());
+    assert!(success(check(Ok(true)).await));
+    assert!(!success(check(Ok(false)).await));
+    assert!(!success(check(Ok(true)).await));
+}
+
+#[tokio::test]
 async fn native_writer_concurrent_refresh_detects_replay_and_revokes_winner() {
     let root = tempfile::tempdir().expect("root");
     let hosted = open(root.path()).await;

@@ -431,7 +431,7 @@ impl Hosted {
             .await
     }
 
-    async fn open_account(
+    pub(super) async fn open_account(
         &self,
         issuer: &str,
         subject: &str,

@@ -7,7 +7,7 @@ use crate::contracts::groups::GroupRef;
 use crate::contracts::{
     ErrorCode, GroupSendGrant, ReplaceGroupSendGrant, Scope, SessionInfo, SessionKind,
 };
-use crate::identity::{DIRECT_ISSUER, VerifiedIdentity};
+use crate::identity::DIRECT_ISSUER;
 use crate::service::accounts::{self, AccountInfo};
 use crate::service::http_error::from_telegram;
 use crate::service::{AccountGeneration, json_error, request_deadline};
@@ -47,16 +47,18 @@ pub(super) async fn current(
     slot.check()
 }
 
-async fn live_owner(
+pub(super) async fn live_owner(
     hosted: &Hosted,
-    identity: &VerifiedIdentity,
+    subject: &str,
     generation: &AccountGeneration,
 ) -> Result<bool, ApiError> {
     let context = OperationContext::new(request_deadline(), hosted.cancellation.child_token());
-    let lease = hosted.lease(identity, generation, &context).await?;
+    let lease = hosted
+        .open_account(DIRECT_ISSUER, subject, generation, &context)
+        .await?;
     lease.limiter().acquire(1).await.map_err(from_telegram)?;
     match lease.client().client.personal_account_id().await {
-        Ok(id) => Ok(id.to_string() == identity.principal().subject()),
+        Ok(id) => Ok(id.to_string() == subject),
         Err(telegram_core::error::Error::Auth(_)) => Ok(false),
         Err(error) => Err(from_telegram(error)),
     }
@@ -75,7 +77,7 @@ pub(super) async fn retain_checked(
     state: &ServiceState,
     headers: &HeaderMap,
     replace: bool,
-    verify: impl AsyncFnOnce(&Hosted, &VerifiedIdentity, &AccountGeneration) -> Result<bool, ApiError>,
+    verify: impl AsyncFnOnce(&Hosted, &str, &AccountGeneration) -> Result<bool, ApiError>,
 ) -> Result<Json<Value>, ApiError> {
     let direct = state.direct()?;
     let hosted = state.hosted()?;
@@ -93,7 +95,7 @@ pub(super) async fn retain_checked(
         return Err(forbidden());
     }
     let valid = if let Some(previous) = &active {
-        verify(hosted, identity, previous).await?
+        verify(hosted, subject, previous).await?
     } else {
         false
     };

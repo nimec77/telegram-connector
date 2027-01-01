@@ -128,6 +128,9 @@ pub(super) fn view(direct: &Direct, slot: &Slot, flow: &Flow) -> Result<Json<Val
         data["app"] = json!(direct.clients[&request.client].name);
         data["client_id"] = json!(request.client);
         data["scope"] = json!(request.scope);
+        if request.persistent {
+            data["persistent_session"] = json!(true);
+        }
     }
     if let Some(proof) = &flow.proof {
         data["step"] = json!("verified");

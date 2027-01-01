@@ -300,6 +300,37 @@ async fn denied_or_failed_login_ends_attempt_without_echoing_provider_payloads()
 }
 
 #[tokio::test]
+async fn current_self_distinguishes_telegram_revocation_from_temporary_failures() {
+    for reason in [
+        "SESSION_REVOKED",
+        "SESSION_EXPIRED",
+        "AUTH_KEY_UNREGISTERED",
+    ] {
+        let (rpc, _, _) = script([failure::<GetUsers>(401, reason, None)]);
+        assert!(matches!(current_self(&rpc).await, Err(Error::Auth(_))));
+    }
+    let (rpc, _, _) = script([
+        failure::<GetUsers>(420, "FLOOD_WAIT", Some(33)),
+        failure::<GetUsers>(500, "INTERNAL", None),
+        failure::<GetUsers>(400, "UNKNOWN", None),
+        reply::<GetUsers>(vec![]),
+    ]);
+    assert!(matches!(
+        current_self(&rpc).await,
+        Err(Error::RateLimit {
+            retry_after_seconds: 33,
+            ..
+        })
+    ));
+    for _ in 0..3 {
+        assert!(matches!(
+            current_self(&rpc).await,
+            Err(Error::TelegramApi(_))
+        ));
+    }
+}
+
+#[tokio::test]
 async fn current_personal_self_requires_exactly_one_complete_positive_human() {
     let mut bot = personal();
     bot.bot = true;
