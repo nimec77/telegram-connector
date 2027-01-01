@@ -144,7 +144,9 @@ paths:
         - in: header
           name: Prefer
           schema: {type: string, const: persistent-session}
-          description: Only for sign_in with identity. Requires explicit retention before approval.
+          description: |
+            Send once for persistent sign_in with identity. Requires explicit retention before
+            approval. Omit for all other transactions. Other or repeated preferences return 400.
       security:
         - TelegramBackend: []
       requestBody:
@@ -378,7 +380,8 @@ paths:
       description: |
         Requires a verified owner and the browser's original transaction. Supply grant only to
         approve a writer request, after retaining the session. Echo generation and revision and
-        choose permitted groups currently joined. For identity approval or denial omit grant.
+        choose permitted groups currently joined. Persistent sign-in requires retention before
+        approval. For identity approval or denial omit grant. Denial never requires retention.
         Navigate only to the returned callback. The backend must validate the original browser
         session and consume state once, even on denial. Connect must never switch website users.
       security:
@@ -430,10 +433,11 @@ paths:
       summary: Redeem one approved code, check a retained session or rotate a writer credential
       description: |
         Private backend only. A code expires after 60 seconds and is bound to the client, exact
-        callback, S256 verifier, verified account and decision. A writer code also requires the
-        same active generation and grant revision. Rotation immediately invalidates the previous
-        access and refresh credentials. Serialize refresh calls. Reusing a consumed refresh token
-        revokes the entire family and consent. Each family permits at most 20,000 rotations.
+        callback, S256 verifier, verified account and decision. Persistent sign-in and writer codes
+        require the same active generation. Writer codes also require the original grant revision.
+        Rotation immediately invalidates the previous access and refresh credentials. Serialize
+        refresh calls. Reusing a consumed refresh token revokes the entire family and consent.
+        Each family permits at most 20,000 rotations.
         A session_status check returns active only for the authenticated client's own binding
         to a live Telegram session. Temporary failures return a non-200 status.
         Never forward tokens or bindings to a browser, bot or Mini App.
@@ -494,8 +498,8 @@ paths:
       summary: Disconnect this authenticated client's writer connection
       description: |
         Private backend only. Supply one access or refresh credential. Repeated or unrelated
-        revocations reveal no ownership information. This leaves other clients and the retained
-        Telegram session intact. Already submitted messages cannot be withdrawn.
+        revocations reveal no ownership information. This leaves persistent sign-ins, other clients
+        and the retained Telegram session intact. Already submitted messages cannot be withdrawn.
       security:
         - TelegramBackend: []
       requestBody:

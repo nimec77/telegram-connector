@@ -188,16 +188,19 @@ test('a changed generation blocks new grants but still permits denial', async ()
   assert.deepEqual(f.links,[]);
 });
 
-test('disconnect uses the current grant revision and does not unlink or log out', async () => {
+test('revoking sending names the affected right and does not unlink or log out', async () => {
   const f = fixture();
   await f.reply(owner);
   f.latest('/v1/account');
   await f.reply({generation:'current',group_send_clients:[{id:'example',name:'Example'}]});
-  f.el('clients').children[0].onclick();
+  const revoke = f.el('clients').children[0];
+  assert.match(revoke.textContent, /Revoke sending.*Example/);
+  revoke.onclick();
   f.latest(grant);
   await f.reply(revision);
   assert.deepEqual(f.latest(grant,'PUT','owner'),{generation:'current',expected_revision:3,group_refs:[]});
   await f.reply({...revision,group_refs:[],revision:4});
+  assert.match(revoke.textContent, /Sending revoked.*Example/);
   assert.equal(f.requests.length,4);
   assert.deepEqual(f.links,[]);
 });
@@ -305,10 +308,13 @@ test('Russian guidance distinguishes retention, replacement and revocation', asy
   const link = fixture('ru');
   await link.reply(owner);
   await link.reply({generation:'current', group_send_clients:[{id:'example',name:'Example'}]});
-  assert.match(link.el('disconnect-note').textContent, /сеанс Telegram останется/);
-  const disconnect = link.el('clients').children[0];
-  assert.match(disconnect.textContent, /Отключить Example/);
-  disconnect.onclick();
+  assert.match(link.el('disconnect-note').textContent, /проверять.*сеанс/);
+  assert.match(link.el('disconnect-note').textContent, /Настройки.*Устройства/);
+  const revoke = link.el('clients').children[0];
+  assert.match(revoke.textContent, /Отозвать право на отправку.*Example/);
+  revoke.onclick();
   await link.reply(revision);
   assert.deepEqual(link.latest(grant,'PUT','owner').group_refs,[]);
+  await link.reply({...revision,group_refs:[],revision:4});
+  assert.match(revoke.textContent, /Право на отправку отозвано.*Example/);
 });

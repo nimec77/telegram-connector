@@ -14,8 +14,8 @@
       'group-title': 'Выберите группы',
       'group-note': 'Приложение сможет отправлять текст от вашего имени. Новый выбор заменит прежний список. Для неотмеченных групп доступ будет отозван.',
       deny: 'Отказать',
-      'disconnect-title': 'Доступ приложений',
-      'disconnect-note': 'Отключение отзовёт право приложения на отправку и его ключи доступа. Ваш сеанс Telegram останется активным.',
+      'disconnect-title': 'Право на отправку сообщений',
+      'disconnect-note': 'После отзыва права на отправку вы останетесь в системе на сайтах, которым разрешили проверять этот сеанс. Чтобы выйти, отключите Telegram ниже или завершите сеанс в Telegram в разделе «Настройки → Устройства».',
       'unlink-title': 'Отключить Telegram',
       'unlink-note': 'Все приложения потеряют доступ. Проверьте в Telegram раздел «Настройки → Устройства» и завершите сеанс, если он остался активным.',
       unlink: 'Удалить все разрешения и отключить Telegram',
@@ -207,11 +207,11 @@
     for (const client of account.group_send_clients || []) {
       const button = document.createElement('button');
       const name = client.name ? client.name + ' (' + client.id + ')' : client.id;
-      button.textContent = (russian ? 'Отключить ' : 'Disconnect ') + name;
+      button.textContent = (russian ? 'Отозвать право на отправку · ' : 'Revoke sending for ') + name;
       button.onclick = () => run(async () => {
         const current = await currentGrant(client.id);
         await api(grantPath(client.id), 'PUT', {...current,group_refs:[]});
-        button.textContent = russian ? 'Доступ отозван · ' + name : name + ' disconnected';
+        button.textContent = (russian ? 'Право на отправку отозвано · ' : 'Sending revoked for ') + name;
         button.disabled = true;
       }, true);
       el('clients').append(button);
