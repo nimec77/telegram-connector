@@ -9,11 +9,14 @@ const login = '/v1/telegram/login';
 const decision = '/v1/telegram/decision';
 const retain = '/v1/telegram/retain';
 const grant = '/v1/account/group-send-grants/example';
+const groups = '/v1/account/groups';
 const ready = { step: 'ready', csrf_token: 'attempt', app: 'Example', client_id: 'example', scope: 'identity' };
 const verified = { ...ready, step: 'verified', csrf_token: 'owner', telegram_user_id: '101', retained: false };
 const owner = { ...verified, app: undefined, client_id: undefined, scope: undefined, retained: true, generation: 'current' };
 const writer = { ...verified, scope: 'identity telegram.group_send' };
 const revision = { generation: 'current', revision: 3, group_refs: ['supergroup:11'] };
+const first = {group_ref:'supergroup:11', name:'First'};
+const second = {group_ref:'supergroup:22', name:'Second'};
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const event = { preventDefault() {} };
 
@@ -48,8 +51,8 @@ function fixture(language = 'en') {
     clearTimeout(id) { timers.delete(id); },
     AbortController, URL, navigator: {language},
     fetch(url, options) {
-      return new Promise(resolve => requests.push({ url, options, respond(body, status = 200) {
-        resolve({ok: status < 400, status, headers: {get: () => null}, json: async () => body});
+      return new Promise(resolve => requests.push({ url, options, respond(body, status = 200, wait) {
+        resolve({ok: status < 400, status, headers: {get: key => key === 'Retry-After' ? wait : null}, json: async () => body});
       } }));
     },
   });
@@ -63,13 +66,22 @@ function fixture(language = 'en') {
     if (csrf) assert.equal(req.options.headers['X-CSRF-Token'], csrf);
     return req.options.body && JSON.parse(req.options.body);
   }
-  async function reply(data, status) { requests.at(-1).respond(data, status); await tick(); }
+  async function reply(...args) { requests.at(-1).respond(...args); await tick(); }
   function runSoonest() {
     const [id, {fn}] = [...timers].sort((a,b) => a[1].ms-b[1].ms)[0];
     timers.delete(id);
     fn();
   }
   return { el, requests, links, events, latest, reply, runSoonest };
+}
+
+async function openPicker(language) {
+  const f = fixture(language);
+  await f.reply({...writer, retained:true, generation:'current'});
+  f.latest(grant);
+  await f.reply(revision);
+  f.latest(groups);
+  return f;
 }
 
 test('opening an app link only identifies the request, QR login is deliberate and stale scans are ignored', async () => {
@@ -132,6 +144,7 @@ test('persistent login requires retention and allows denial without granting mes
   await f.reply(persistent);
   assert.equal(f.el('retention').hidden, false);
   assert.match(f.el('rights').textContent, /без права отправ/);
+  assert.match(f.el('rights').textContent, /групп.*состоите/);
   assert.match(f.el('consent-note').textContent, /Настройки.*Устройства/);
   assert.equal(f.el('approve').disabled, true);
   f.el('retain').onclick();
@@ -145,6 +158,8 @@ test('persistent login requires retention and allows denial without granting mes
   assert.deepEqual(f.latest(decision,'POST','owner'), {approve:true});
   const denied = fixture();
   await denied.reply(persistent);
+  assert.match(denied.el('rights').textContent, /supported groups you belong to/);
+  assert.match(denied.el('rights').textContent, /no permission to send/);
   denied.el('deny').onclick();
   assert.deepEqual(denied.latest(decision,'POST','owner'), {approve:false});
 });
@@ -186,6 +201,165 @@ test('a changed generation blocks new grants but still permits denial', async ()
   assert.deepEqual(f.latest(decision,'POST','owner'), {approve:false});
   await f.reply({redirect_uri:'javascript:alert(1)'});
   assert.deepEqual(f.links,[]);
+});
+
+test('confirmed empty membership explains how to retry or cancel through the app callback', async () => {
+  for (const [language, guidance, cancel] of [
+    ['en', /join.*Telegram.*again/i, /cancel.*return/i],
+    ['ru-RU', /вступ.*Telegram.*снова/i, /отмен.*вернут/i],
+  ]) {
+    const f = await openPicker(language);
+    await f.reply({groups:[]});
+    assert.match(f.el('selection').textContent, guidance);
+    assert.equal(f.el('picker').hidden, false);
+    assert.equal(f.el('check-groups').disabled, false);
+    assert.equal(f.el('approve').disabled, true);
+    f.el('approve').onclick();
+    assert.equal(f.requests.length, 3);
+    assert.match(f.el('deny').textContent, cancel);
+    f.el('deny').onclick();
+    assert.deepEqual(f.latest(decision, 'POST', 'owner'), {approve:false});
+    const callback = 'https://example.org/return?error=access_denied&state=fixture';
+    await f.reply({redirect_uri:callback});
+    assert.deepEqual(f.links, [callback]);
+  }
+});
+
+test('rechecking replaces choices and revision, requires fresh selection and coalesces clicks', async () => {
+  const f = await openPicker();
+  await f.reply({groups:[]});
+  for (const [number, rows] of [[4, [first, second]], [5, [{...second, name:''}]]]) {
+    const count = f.requests.length;
+    f.el('check-groups').onclick();
+    f.el('check-groups').onclick();
+    f.el('approve').onclick();
+    assert.equal(f.requests.length, count + 1);
+    f.latest(grant, 'GET', 'owner');
+    assert.equal(f.el('check-groups').disabled, true);
+    assert.equal(f.el('approve').disabled, true);
+    assert.deepEqual(f.el('groups').children, []);
+    await f.reply({...revision, revision:number});
+    f.latest(groups, 'GET', 'owner');
+    await f.reply({groups:rows});
+    assert.equal(f.requests.length, count + 2);
+    assert.equal(f.el('approve').disabled, true);
+    const labels = f.el('groups').children;
+    assert.equal(labels.length, rows.length);
+    assert.ok(labels.at(-1).children.some(item => item.textContent === second.group_ref));
+    const box = labels[0].children[0];
+    assert.equal(box.checked, false);
+    box.checked = true;
+    box.onchange();
+    assert.equal(f.el('approve').disabled, false);
+  }
+  f.el('approve').onclick();
+  assert.deepEqual(f.latest(decision, 'POST', 'owner'), {
+    approve:true, grant:{generation:'current', expected_revision:5, group_refs:['supergroup:22']},
+  });
+});
+
+test('inconclusive membership never looks empty and allows retry and cancellation', async () => {
+  for (const [status, language, unavailable] of [
+    [503, 'en', /couldn.t check/i], [504, 'ru', /не удалось проверить/i], [429, 'en', /wait 12 seconds/i],
+  ]) {
+    const f = await openPicker(language);
+    await f.reply({error:{message:'do not display'}}, status, '12');
+    assert.match(f.el('selection').textContent, unavailable);
+    assert.doesNotMatch(f.el('selection').textContent, /do not display/);
+    assert.equal(f.el('picker').hidden, false);
+    assert.equal(f.el('approve').disabled, true);
+    assert.equal(f.requests.length, 3);
+    f.el('check-groups').onclick();
+    f.latest(grant);
+    await f.reply(revision);
+    f.latest(groups);
+    await f.reply({}, 503);
+    f.el('deny').onclick();
+    assert.deepEqual(f.latest(decision, 'POST', 'owner'), {approve:false});
+  }
+});
+
+test('invalid directories never expose partial, duplicate or out-of-scope options', async () => {
+  for (const body of [
+    null, {}, {groups:null}, {groups:[], partial:true}, {groups:[first, null]},
+    {groups:[first, first]}, {groups:[{name:'Missing ref'}]}, {groups:[{group_ref:'supergroup:5'}]},
+    {groups:[{...second, group_ref:'chat:1'}]}, {groups:[{...first, group_ref:'supergroup:0'}]},
+    {groups:[{...first, group_ref:'supergroup:999999999999'}]},
+    {groups:[{...first, eligible:false}], generation:'current', total:1},
+    {groups:Array.from({length:21}, (_,i) => ({name:'Group', group_ref:'supergroup:' + (i+1)}))},
+  ]) {
+    const f = await openPicker();
+    await f.reply(body);
+    assert.match(f.el('selection').textContent, /couldn.t check/i);
+    assert.deepEqual(f.el('groups').children, []);
+    assert.equal(f.el('approve').disabled, true);
+    assert.equal(f.el('check-groups').disabled, false);
+  }
+});
+
+test('partial HTTP responses cannot establish membership or an empty result', async () => {
+  for (const rows of [[], [first]]) {
+    const f = await openPicker();
+    await f.reply({groups:rows}, 206);
+    assert.match(f.el('selection').textContent, /couldn.t check/i);
+    assert.deepEqual(f.el('groups').children, []);
+    assert.equal(f.el('approve').disabled, true);
+  }
+});
+
+test('malformed grants block discovery until a fresh valid grant is loaded', async () => {
+  const f = fixture();
+  await f.reply({...writer, retained:true, generation:'current'});
+  for (const invalid of [
+    {generation:'current', revision:3}, {...revision, group_refs:['chat:1']},
+    {...revision, revision:-1}, {...revision, generation:''},
+  ]) {
+    f.latest(grant);
+    const count = f.requests.length;
+    await f.reply(invalid);
+    assert.equal(f.requests.length, count);
+    assert.match(f.el('selection').textContent, /couldn.t check/i);
+    assert.equal(f.el('approve').disabled, true);
+    f.el('check-groups').onclick();
+  }
+  await f.reply({...revision, group_refs:[]});
+  f.latest(groups);
+  await f.reply({groups:[first]});
+  assert.equal(f.el('groups').children.length, 1);
+  assert.equal(f.el('approve').disabled, true);
+});
+
+test('generation change during a retry clears the previous choice before any further lookup', async () => {
+  const f = await openPicker();
+  await f.reply({groups:[first]});
+  const box = f.el('groups').children[0].children[0];
+  box.checked = true;
+  box.onchange();
+  f.el('check-groups').onclick();
+  await f.reply({...revision, generation:'changed'});
+  assert.equal(f.requests.length, 4);
+  assert.deepEqual(f.el('groups').children, []);
+  assert.equal(f.el('approve').disabled, true);
+  assert.match(f.el('error').textContent, /connection changed/i);
+  f.el('deny').onclick();
+  assert.deepEqual(f.latest(decision, 'POST', 'owner'), {approve:false});
+});
+
+test('switching accounts supersedes recheck without displaying a late group result', async () => {
+  const f = await openPicker();
+  await f.reply({groups:[]});
+  f.el('check-groups').onclick();
+  await f.reply(revision);
+  f.latest(groups);
+  const pending = f.requests.at(-1);
+  f.el('cancel').onclick();
+  f.latest(login, 'DELETE', 'owner');
+  pending.respond({groups:[first]});
+  await tick();
+  assert.deepEqual(f.el('groups').children, []);
+  assert.equal(f.el('approve').disabled, true);
+  await f.reply(null, 204);
+  assert.deepEqual(f.links, ['/account']);
 });
 
 test('revoking sending names the affected right and does not unlink or log out', async () => {

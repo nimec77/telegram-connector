@@ -149,6 +149,14 @@ impl TelegramClient {
     /// Rejects missing, incomplete, deleted, bot or foreign self records and RPC failures.
     pub async fn personal_account_id(&self) -> Result<i64, Error> {
         with_timeout("personal_account_id", self.timeouts.resolve_secs, async {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(id) = self
+                .metadata_fixture
+                .as_ref()
+                .and_then(|f| f.personal_id.as_ref())
+            {
+                return Ok(id.load(std::sync::atomic::Ordering::SeqCst));
+            }
             Ok(current_self(self).await?.id)
         })
         .await

@@ -415,7 +415,10 @@ async fn private_response(
     let confidential = state.is_direct()
         && matches!(
             request.uri().path(),
-            "/v1/telegram/transactions" | "/v1/telegram/token" | "/v1/telegram/revoke"
+            "/v1/telegram/transactions"
+                | "/v1/telegram/token"
+                | "/v1/telegram/revoke"
+                | telegram_auth::ELIGIBILITY_PATH
         );
     let stream_setup = request.method() == Method::GET && request.uri().path() == "/v1/events";
     let mut response = next.run(request).await;

@@ -7,12 +7,13 @@ use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::{InvocationError, tl};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use tokio::sync::Notify;
 
 /// Scripted Telegram observations supplied to a stalled account.
 #[derive(Default)]
 pub struct MetadataFixture {
+    pub personal_id: Option<Arc<AtomicI64>>,
     pub dialogs: Vec<tl::enums::Chat>,
     pub history: Option<tl::enums::messages::Messages>,
     pub full_info: Option<(String, u64)>,

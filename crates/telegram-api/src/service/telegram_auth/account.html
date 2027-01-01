@@ -68,10 +68,11 @@
           </div>
           <div id="consent" hidden>
             <div id="picker" hidden>
-              <h2 id="group-title">Choose groups</h2>
+              <h2 id="group-title">Groups for sending</h2>
               <p id="group-note">Allow this app to send text as you to the groups you select. This replaces any earlier list. Groups you leave unchecked lose access.</p>
               <div id="groups" role="group" aria-label="Eligible groups"></div>
               <p id="selection" role="status"></p>
+              <button id="check-groups" disabled>Check groups again</button>
             </div>
             <p id="consent-note"></p>
             <button id="approve" class="primary" disabled>Approve</button>
@@ -79,7 +80,7 @@
           </div>
           <section id="manage" hidden>
             <h2 id="disconnect-title">Sending permissions</h2>
-            <p id="disconnect-note">Revoking sending permission leaves persistent sign-ins active. Apps you approved can still check this session. To end those sign-ins, unlink Telegram below or end the session in Telegram under Settings → Devices.</p>
+            <p id="disconnect-note">Revoking sending permission leaves persistent sign-ins active. Apps you approved can still check this session and your membership in supported groups. To end those sign-ins, unlink Telegram below or end the session in Telegram under Settings → Devices.</p>
             <div id="clients"></div>
             <details>
               <summary id="unlink-title">Unlink Telegram</summary>

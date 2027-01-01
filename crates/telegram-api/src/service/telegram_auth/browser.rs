@@ -316,6 +316,20 @@ impl Direct {
         Ok(memory)
     }
 
+    // A second tab can rotate the owner cookie between the grant and group
+    // reads. Bind the bundled picker to its original tab while supporting
+    // existing same-origin readers that omit the optional CSRF header.
+    pub(super) fn picker_slot(&self, headers: &HeaderMap) -> Result<Arc<Slot>, ApiError> {
+        let slot = self.slot(headers, false)?;
+        if headers.contains_key("x-csrf-token")
+            && !single_header(headers, HeaderName::from_static("x-csrf-token"))
+                .is_some_and(|value| same_token(&slot.csrf, value))
+        {
+            return Err(forbidden());
+        }
+        Ok(slot)
+    }
+
     pub(super) fn slot(&self, h: &HeaderMap, mutation: bool) -> Result<Arc<Slot>, ApiError> {
         if h.contains_key(header::AUTHORIZATION) {
             return Err(forbidden());

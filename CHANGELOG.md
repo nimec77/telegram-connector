@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A private [writer eligibility check](https://github.com/nimec77/telegram-connector/blob/v0.40.0/docs/hosted-services.md#check-eligibility-before-writer-consent) lets a registered backend check supported group memberships before requesting sending permission. It distinguishes confirmed absence, incomplete evidence and a missing retained connection.
+
+### Changed
+
+- The English and Russian group picker explains empty results and lookup failures, lets owners recheck groups with a fresh selection and supports cancelling back to the application.
+
 ## [0.39.0] - 2027-01-01
 
 ### Added

@@ -94,6 +94,46 @@ impl TelegramClient {
         Ok(self.group_membership_details(peer).await?.is_joined())
     }
 
+    /// Probe exactly one supergroup, without walking dialogs or fetching messages.
+    /// An unresolved peer is inconclusive. The caller admits one membership RPC.
+    ///
+    /// # Errors
+    /// Returns an invalid ID, session, upstream, rate limit or resolution timeout error.
+    pub async fn targeted_supergroup_membership(&self, id: i64) -> Result<GroupMembership, Error> {
+        let peer = PeerId::channel(id).ok_or_else(invalid_group)?;
+        with_timeout("targeted_supergroup", self.timeouts.resolve_secs, async {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(fixture) = &self.metadata_fixture {
+                fixture.wait_for_group_probe().await;
+                let rows = fixture
+                    .dialogs
+                    .iter()
+                    .filter(|row| match row {
+                        tl::enums::Chat::Channel(c) => c.id == id,
+                        tl::enums::Chat::ChannelForbidden(c) => c.id == id,
+                        _ => false,
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                return Ok(targeted_evidence(&rows, id));
+            }
+            let cached = self
+                .session
+                .peer_ref(peer)
+                .await
+                .map_err(|_| Error::TelegramApi("Group peer unavailable".into()))?;
+            let reference = cached.unwrap_or_else(|| peer.to_ambient_ref());
+            let reply = self
+                .client
+                .invoke(&tl::functions::channels::GetChannels {
+                    id: vec![reference.into()],
+                })
+                .await;
+            targeted_reply(reply, id, reference.auth)
+        })
+        .await
+    }
+
     /// Inspect current membership and the joined group's title in a single membership probe.
     /// The caller owns rate-limit policy.
     ///
@@ -275,6 +315,45 @@ fn membership_evidence(chats: &[tl::enums::Chat], id: i64, kind: GroupKind) -> G
     }
 }
 
+fn targeted_evidence(rows: &[tl::enums::Chat], id: i64) -> GroupMembership {
+    use tl::enums::Chat;
+    match rows {
+        [Chat::Channel(c)] if c.megagroup && !c.broadcast && !c.monoforum => {}
+        [Chat::ChannelForbidden(c)] if c.megagroup && !c.broadcast && !c.monoforum => {}
+        _ => return GroupMembership::Inconclusive,
+    }
+    membership_evidence(rows, id, GroupKind::Supergroup)
+}
+
+fn targeted_reply(
+    reply: Result<tl::enums::messages::Chats, InvocationError>,
+    id: i64,
+    auth: grammers_session::types::PeerAuth,
+) -> Result<GroupMembership, Error> {
+    match reply {
+        Ok(tl::enums::messages::Chats::Slice(slice)) if slice.count != 1 => {
+            Ok(GroupMembership::Inconclusive)
+        }
+        Ok(chats) => Ok(targeted_evidence(chat_rows(&chats), id)),
+        Err(InvocationError::Rpc(rpc)) if rpc.code == 401 || rpc.name == "AUTH_KEY_DUPLICATED" => {
+            Err(Error::Auth("Session unavailable".into()))
+        }
+        Err(e) if e.is("USER_NOT_PARTICIPANT") || (auth.hash() != 0 && e.is("CHANNEL_PRIVATE")) => {
+            Ok(GroupMembership::NotJoined)
+        }
+        // A cold session may lack a usable peer reference even for a member.
+        Err(e)
+            if e.is("CHANNEL_INVALID")
+                || e.is("CHAT_ID_INVALID")
+                || e.is("PEER_ID_INVALID")
+                || e.is("CHANNEL_PRIVATE") =>
+        {
+            Ok(GroupMembership::Inconclusive)
+        }
+        Err(e) => Err(stream_rpc_error(e)),
+    }
+}
+
 fn group_rpc<T>(response: Result<T, InvocationError>) -> Result<Option<T>, Error> {
     match response {
         Ok(value) => Ok(Some(value)),
@@ -297,6 +376,64 @@ fn invalid_group() -> Error {
 #[cfg(test)]
 mod tests {
     use super::tl;
+
+    #[test]
+    fn targeted_errors_do_not_turn_unresolved_peers_or_failures_into_absence() {
+        use super::{Error, InvocationError, targeted_reply};
+        use grammers_mtsender::RpcError;
+        let inspect = |code, name: &str, has_hash: bool| {
+            let rpc = RpcError {
+                code,
+                name: name.to_owned(),
+                value: Some(17),
+                caused_by: None,
+            };
+            let auth = grammers_session::types::PeerAuth::from_hash(i64::from(has_hash));
+            targeted_reply(Err(InvocationError::Rpc(rpc)), 42, auth).map(|g| g.is_joined())
+        };
+        assert_eq!(inspect(406, "CHANNEL_PRIVATE", false).unwrap(), None);
+        assert_eq!(inspect(406, "CHANNEL_PRIVATE", true).unwrap(), Some(false));
+        assert_eq!(
+            inspect(400, "USER_NOT_PARTICIPANT", true).unwrap(),
+            Some(false)
+        );
+        assert_eq!(inspect(400, "CHANNEL_INVALID", true).unwrap(), None);
+        assert!(matches!(
+            inspect(401, "SESSION_REVOKED", true),
+            Err(Error::Auth(_))
+        ));
+        assert!(matches!(
+            inspect(406, "AUTH_KEY_DUPLICATED", true),
+            Err(Error::Auth(_))
+        ));
+        assert!(matches!(
+            inspect(420, "FLOOD_WAIT", true),
+            Err(Error::RateLimit {
+                retry_after_seconds: 17,
+                ..
+            })
+        ));
+        assert!(inspect(500, "INTERNAL", true).is_err());
+    }
+
+    #[test]
+    fn targeted_membership_needs_a_single_matching_supergroup() {
+        let mut group = crate::test_helpers::raw_tl_channel(42, "Target", None);
+        let inspect = |rows: &[_]| super::targeted_evidence(rows, 42).is_joined();
+        assert_eq!(inspect(&[group.clone().into()]), None, "broadcast");
+        group.broadcast = false;
+        group.megagroup = true;
+        assert_eq!(inspect(&[group.clone().into()]), Some(true));
+        group.left = true;
+        assert_eq!(inspect(&[group.clone().into()]), Some(false));
+        group.min = true;
+        assert_eq!(inspect(&[group.clone().into()]), None);
+        group.min = false;
+        let left = group.clone();
+        group.id = 43;
+        assert_eq!(inspect(&[group.clone().into()]), None);
+        assert_eq!(inspect(&[group.into(), left.into()]), None);
+    }
 
     #[test]
     fn membership_evidence_distinguishes_incomplete_replies_from_loss() {

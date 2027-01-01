@@ -86,7 +86,7 @@ edge. The application caps bodies at 16 KiB and uses `hosted.request_seconds`
 | Edge | Allowed traffic |
 | --- | --- |
 | Public browser | GET `/account`, `/account.js`, `/account.css`, `/auth/telegram/start`. The account page calls the login, retain, decision, session, owner account, group picker, grant and unlink methods listed in OpenAPI. |
-| Private backend | Basic-authenticated POST to `/v1/telegram/transactions`, `/v1/telegram/token` and `/v1/telegram/revoke` over TLS. No browser Origin or cookies. Keep all three group-send routes blocked throughout disabled acceptance. |
+| Private backend | Basic-authenticated POST to `/v1/telegram/transactions`, `/v1/telegram/token`, `/v1/telegram/writer-eligibility` and `/v1/telegram/revoke` over TLS. No browser Origin or cookies. Keep all three group-send routes blocked throughout disabled acceptance. |
 | Internal health check | GET `/readyz`. Deny all other paths and methods. |
 
 A transaction is valid for five minutes. Opening the one-time link binds
@@ -138,6 +138,9 @@ Allow the owner page to call `POST /v1/telegram/retain` even when sending is off
 
 A persistent identity exchange includes a private `session_binding`. Keep it
 on the backend and out of browsers and logs. It grants no sending rights.
+When the operator enables sending for that backend, the binding also allows
+checks of membership in its permitted groups. This includes bindings issued
+before v0.40.0. Inform existing users before enabling the private route.
 Treat an identity response without a binding as a temporary sign-in.
 
 To check a persistent login, send only `grant_type=session_status`,
@@ -154,6 +157,68 @@ a binding. The direct account database preserves it across restarts in the
 its bindings. If the owner ends the session in Telegram under **Settings →
 Devices**, the connector detects revocation on the next live check. Caching
 a positive result delays detection until the next check after the cache expires.
+
+#### Check eligibility before writer consent
+
+Before creating a writer transaction, the confidential backend can call
+`POST /v1/telegram/writer-eligibility` in Telegram mode. Allow exactly this
+method and path on the private proxy. Block it on public and browser routes.
+Forward the backend's Basic credentials, JSON content type and body over TLS.
+Preserve `Cache-Control: no-store` and `Retry-After`. Disable request logging,
+caching and automatic retries. The request accepts no query, group list,
+client ID, browser cookies or Origin.
+
+Use the currently signed-in person's verified ID and the binding stored by
+the same backend after persistent sign-in. A quick login alone cannot enable
+sending. With no binding, offer a full retained Telegram connection first.
+The backend may omit the binding to receive `connection_required` without a
+Telegram call. The angle brackets below mark runtime values.
+
+```http
+POST /v1/telegram/writer-eligibility HTTP/1.1
+Authorization: Basic <registered-backend-credentials>
+Content-Type: application/json
+
+{"telegram_user_id":"101","session_binding":"<private-43-character-binding>"}
+```
+
+| HTTP 200 response | Backend action |
+| --- | --- |
+| `{"status":"eligible","group_refs":["supergroup:42"],"complete":true}` | Offer a separate writer handoff. Keep normal account and role checks. |
+| `{"status":"eligible","group_refs":["supergroup:42"],"complete":false}` | Only the listed groups are proven. Other memberships remain unresolved. |
+| `{"status":"none","group_refs":[],"complete":true}` | All permitted groups returned negative evidence. Offer instructions to join a supported group and a manual recheck. |
+| `{"status":"unknown","group_refs":[],"complete":false}` | No proven match and at least one unresolved lookup. Offer a retry, without claiming nonmembership. |
+| `{"status":"connection_required","group_refs":[],"complete":false}` | A binding is missing, no longer current, or does not match this backend and owner. Offer a full retained sign-in. |
+
+For malformed replies, transport failures and non-200 responses, keep sending
+unavailable. HTTP 400 indicates malformed input, 401 invalid backend authentication
+or browser credentials, and 403 a disabled writer policy or no permitted groups.
+On 429 respect `Retry-After`, for example `{"error":{"code":"rate_limited","retry_after_seconds":12}}`.
+Retry 503 (`unavailable`) or 504 (`timeout`) later. Preserve the website login
+on lookup failures and use `session_status` separately for login validity.
+
+The connector checks the current retained generation and binding before and
+after the lookup. It charges one account token per personal identity check
+(before and after) and per attempted supergroup, under one request deadline.
+The limiter reserves a batch before probing and refunds only unattempted checks.
+For two groups, allow four tokens per complete preflight. Smaller buckets may
+require a refill within the request deadline.
+At most 20 targets can be in both `group_text_clients` and the operator ceiling.
+Each probe requests one target. It never scans dialogs or loads messages.
+On a fresh session Telegram may lack a usable
+[peer reference](https://core.telegram.org/api/peers#access-hash).
+An unresolved reference leaves the result incomplete. Never infer a negative
+from a missing peer or substitute a bot or another account.
+
+The preflight creates no login, transaction, grant, token or send. It cannot
+join a group. After a match, start the normal `connect` flow for the same ID
+with scope `identity telegram.group_send`. The owner still chooses groups and
+approves sending. The picker rechecks live membership and clears old selections
+on retry. Cancellation posts `{"approve":false}` to the decision endpoint
+and returns `error=access_denied` with the original state to the registered
+callback. Consent and delivery each perform their own checks.
+
+#### Manage sending access
 
 In a separately approved writer deployment the master switch, stable dispatch key,
 client group map and deployment ceiling must all permit sending. The user must

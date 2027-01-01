@@ -1,7 +1,7 @@
 //! Native handoff inputs. Secret-bearing requests deliberately have no debug representation.
 
 use super::ReplaceGroupSendGrant;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,6 +65,30 @@ pub(crate) struct Exchange {
     pub refresh_token: Option<String>,
     pub telegram_user_id: Option<String>,
     pub session_binding: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EligibilityRequest {
+    pub telegram_user_id: String,
+    #[serde(default, deserialize_with = "present")]
+    pub session_binding: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EligibilityStatus {
+    Eligible,
+    None,
+    Unknown,
+    ConnectionRequired,
+}
+
+#[derive(Serialize)]
+pub(crate) struct WriterEligibility {
+    pub status: EligibilityStatus,
+    pub group_refs: Vec<String>,
+    pub complete: bool,
 }
 
 #[derive(Deserialize)]
