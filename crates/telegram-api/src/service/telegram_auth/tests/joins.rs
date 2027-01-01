@@ -802,3 +802,69 @@ fn join_policy_rejects_unpinned_private_duplicate_and_disallowed_targets() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn join_existing_writer_and_a_second_owner_session_cannot_approve_for_the_reviewing_tab() {
+    use crate::contracts::ReplaceGroupSendGrant;
+    let server = server(Some(json!(GROUPS))).await;
+    let f = Fixture::new(&server, &[JoinResult::Accepted], |_| {}).await;
+    let hosted = success(server.state.hosted());
+    let generation = hosted
+        .store
+        .active(DIRECT_ISSUER, "101")
+        .await
+        .unwrap()
+        .unwrap();
+    let grant = hosted
+        .store
+        .replace_group_send_grant(
+            &generation,
+            "app",
+            ReplaceGroupSendGrant {
+                generation: generation.id().to_owned(),
+                expected_revision: 0,
+                group_refs: vec![GROUPS[0].to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+    let (op, token) = f.start(&GROUPS[..1]).await;
+    let view = f.review(&token).await;
+    let mut other = server.start(None, "identity", true).await;
+    other.phone().await;
+    let retained = body(
+        other
+            .post("/v1/telegram/retain", json!({"replace":false}))
+            .await,
+    )
+    .await;
+    assert_eq!(retained["generation"], generation.id());
+    let _ = other.decision(json!({"approve":false})).await;
+    let attempt = other
+        .post(
+            DECIDE,
+            json!({"confirmation":view["confirmation"],"approve":true}),
+        )
+        .await;
+    assert_eq!(attempt.status(), 403);
+    let before = body(f.status(&op).send().await.unwrap()).await;
+    assert_eq!(before["state"], "awaiting");
+    let denied = body(f.decision(&view, false).send().await.unwrap()).await;
+    let url = url::Url::parse(denied["redirect_uri"].as_str().unwrap()).unwrap();
+    let query = url
+        .query_pairs()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(query["state"], op["state"].as_str().unwrap());
+    assert_eq!(query["operation_id"], op["operation_id"].as_str().unwrap());
+    assert_eq!(query["error"], "access_denied");
+    assert_eq!(query.len(), 3);
+    assert_eq!(f.script.lock().unwrap().len(), 1);
+    let after = hosted
+        .store
+        .load_group_send_grant(&generation, "app")
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(after.group_refs, grant.group_refs);
+    assert_eq!(after.revision, grant.revision);
+}
