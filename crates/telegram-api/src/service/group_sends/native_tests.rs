@@ -53,6 +53,10 @@ impl Server {
 
     async fn native_tokens(&self) -> (String, String) {
         self.grant(0, &["supergroup:42"]).await;
+        self.current_native_tokens().await
+    }
+
+    async fn current_native_tokens(&self) -> (String, String) {
         let _guard = self.hosted.transition.lock().await;
         let (grant, _) = self
             .hosted
@@ -350,4 +354,190 @@ async fn native_writer_suspension_removal_or_narrowing_cannot_restore_rights() {
         assert!(grant.group_refs.is_empty());
         assert_eq!(grant.revision, 2);
     }
+}
+
+#[tokio::test]
+async fn native_two_group_receipts_remain_scoped_after_restart_and_narrowing() {
+    let root = tempfile::tempdir().expect("root");
+    let mut settings = config(root.path());
+    let groups = ["supergroup:42", "supergroup:43"];
+    settings["eligible_groups"] = json!(groups);
+    settings["group_text_clients"]["writer"] = json!(groups);
+    settings["group_send_generation_limit"] = json!(2);
+    let server = Server::native(settings.clone()).await;
+    let transport = Arc::new(Transport::default());
+    let session = server.seed(Arc::clone(&transport)).await;
+    server.grant(0, &groups).await;
+    let (access, _) = server.current_native_tokens().await;
+    let first = server.body(1);
+    let mut second = server.body(2);
+    second["group_ref"] = json!(groups[1]);
+    for request in [&first, &second] {
+        let receipt = server
+            .post(&access, request)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(receipt["delivery"], "sent");
+        assert_eq!(receipt["group_ref"], request["group_ref"]);
+        assert_eq!(receipt["reply_to_message_id"], 812);
+    }
+    let mut changed = second.clone();
+    changed["operation_id"] = first["operation_id"].clone();
+    assert_eq!(
+        server
+            .post(&access, &changed)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        server
+            .post(&access, &server.body(3))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+    assert_eq!(transport.calls.load(Ordering::Relaxed), 2);
+    server.stop().await;
+    drop(session);
+
+    let server = Server::native(settings.clone()).await;
+    let other = {
+        let _guard = server.hosted.transition.lock().await;
+        let store = &server.hosted.store;
+        let pending = store.start_direct().await.unwrap();
+        store
+            .begin_verification(&pending, unix_now().unwrap())
+            .await
+            .unwrap();
+        let gen_b = store.activate_direct(&pending, 202, None).await.unwrap();
+        let grant = store
+            .replace_group_send_grant(
+                &gen_b,
+                "writer",
+                crate::contracts::ReplaceGroupSendGrant {
+                    generation: gen_b.id().into(),
+                    expected_revision: 0,
+                    group_refs: vec![groups[1].into()],
+                },
+            )
+            .await
+            .unwrap();
+        let issued = tokens::issue(&server.hosted, "writer", "202", &grant)
+            .await
+            .unwrap_or_else(|err| panic!("second owner: {:?}", err.0));
+        serde_json::to_value(issued).unwrap()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        server
+            .status(&other, &second)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        server
+            .status(&access, &second)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    server.grant(1, &groups[..1]).await;
+    assert_eq!(server.context(&access).send().await.unwrap().status(), 401);
+    let (new_access, _) = server.current_native_tokens().await;
+    assert_eq!(
+        server
+            .status(&new_access, &first)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        server
+            .status(&new_access, &second)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(server.context(&other).send().await.unwrap().status(), 200);
+    assert_eq!(server.hosted.lease_attempts.load(Ordering::Relaxed), 0);
+    server.stop().await;
+
+    settings["eligible_groups"] = json!([groups[0]]);
+    let reduced = Server::native(settings).await;
+    assert_eq!(
+        reduced.context(&new_access).send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(reduced.context(&other).send().await.unwrap().status(), 401);
+    assert_eq!(
+        reduced
+            .status(&new_access, &first)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(transport.calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn native_two_group_ceiling_change_requires_new_consent_without_reviving_old_access() {
+    let root = tempfile::tempdir().unwrap();
+    let mut wide = config(root.path());
+    let both = ["supergroup:42", "supergroup:43"];
+    wide["group_text_clients"]["writer"] = json!(both);
+    let server = Server::native(wide.clone()).await;
+    server.grant(0, &both).await;
+    let (access, refresh) = server.current_native_tokens().await;
+    server.stop().await;
+
+    let mut narrow = wide.clone();
+    narrow["eligible_groups"] = json!(["supergroup:42"]);
+    let server = Server::native(narrow).await;
+    assert_eq!(server.context(&access).send().await.unwrap().status(), 401);
+    assert!(
+        tokens::refresh(&server.hosted, "writer", &refresh)
+            .await
+            .is_err()
+    );
+    server.grant(2, &both[..1]).await;
+    let (fresh, _) = server.current_native_tokens().await;
+    server.stop().await;
+
+    let server = Server::native(wide).await;
+    let ctx = server
+        .context(&fresh)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(ctx["group_refs"], json!(["supergroup:42"]));
+    assert_eq!(server.context(&access).send().await.unwrap().status(), 401);
 }

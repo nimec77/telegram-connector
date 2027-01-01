@@ -105,11 +105,15 @@ impl Server {
     }
 
     async fn using(enabled: bool, open: login::Open) -> Self {
+        Self::with_directory(enabled, open, &["supergroup:42"]).await
+    }
+
+    async fn with_directory(enabled: bool, open: login::Open, groups: &[&str]) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config: HostedConfig = serde_json::from_value(json!({
             "data_root":root.path(),"telegram":{"api_id":1,"api_hash":"fictional"},
             "registered_clients":["app","other"], "sending_enabled":enabled,
-            "eligible_groups":["supergroup:42"],
+            "eligible_groups":groups,
             "group_text_clients":{"app":["supergroup:42","supergroup:43"],"other":[]}
         }))
         .unwrap();
@@ -130,7 +134,12 @@ impl Server {
             }))
         }));
         auth.open = open;
-        auth.groups = Some([("supergroup:42".into(), "Example".into())].into());
+        auth.groups = Some(
+            groups
+                .iter()
+                .map(|s| ((*s).into(), "Example".into()))
+                .collect(),
+        );
         let hosted = success(Hosted::open_direct(config).await);
         success(tokens::recover(&hosted).await);
         let state = state(hosted, auth);
@@ -157,6 +166,9 @@ impl Server {
             .basic_auth("app", Some(SECRET))
     }
     async fn browser(&self, expected: Option<&str>, scope: &str) -> Browser<'_> {
+        self.start(expected, scope, false).await
+    }
+    async fn start(&self, expected: Option<&str>, scope: &str, persistent: bool) -> Browser<'_> {
         let verifier = fresh();
         let state = fresh();
         let mut request = json!({"purpose":"sign_in","scope":scope,"redirect_uri":CALLBACK,"state":state,
@@ -165,14 +177,11 @@ impl Server {
             request["purpose"] = json!("connect");
             request["expected_telegram_user_id"] = json!(id);
         }
-        let auth = body(
-            self.backend("transactions")
-                .json(&request)
-                .send()
-                .await
-                .unwrap(),
-        )
-        .await;
+        let mut transaction = self.backend("transactions");
+        if persistent {
+            transaction = transaction.header("Prefer", "persistent-session");
+        }
+        let auth = body(transaction.json(&request).send().await.unwrap()).await;
         assert_eq!(
             self.backend("transactions")
                 .json(&request)
@@ -326,6 +335,168 @@ impl Browser<'_> {
                 ("grant_type", "authorization_code"),
             ])
     }
+}
+
+#[tokio::test]
+async fn persistent_login_requires_one_preference_and_identity_sign_in() {
+    let server = Server::new(true).await;
+    let mut request = json!({
+        "purpose":"sign_in", "scope":"identity", "redirect_uri":CALLBACK,
+        "state":fresh(), "code_challenge":fresh(), "code_challenge_method":"S256"
+    });
+    let create = |value: &str| server.backend("transactions").header("Prefer", value);
+    for invalid in [
+        create("respond-async"),
+        create("persistent-session, respond-async"),
+        create("persistent-session").header("Prefer", "persistent-session"),
+    ] {
+        assert_eq!(invalid.json(&request).send().await.unwrap().status(), 400);
+    }
+    let persistent = |body: &Value| create("persistent-session").json(body).send();
+    request["scope"] = json!(transactions::WRITER);
+    assert_eq!(persistent(&request).await.unwrap().status(), 400);
+    request["scope"] = json!("identity");
+    request["purpose"] = json!("connect");
+    request["expected_telegram_user_id"] = json!("101");
+    assert_eq!(persistent(&request).await.unwrap().status(), 400);
+    // Rejecting the preference must not consume the client's state.
+    assert_eq!(
+        server
+            .backend("transactions")
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+}
+
+#[tokio::test]
+async fn persistent_login_status_requires_an_exact_private_form() {
+    let server = Server::new(false).await;
+    let binding = fresh();
+    let form = [
+        ("grant_type", "session_status"),
+        ("telegram_user_id", "101"),
+        ("session_binding", binding.as_str()),
+    ];
+    let check = |fields: &[(&str, &str)]| server.backend("token").form(fields);
+    for (name, value) in [("Origin", ORIGIN), ("Cookie", "session=browser")] {
+        assert_eq!(
+            check(&form)
+                .header(name, value)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    let [grant, user, proof] = form;
+    for invalid in [
+        &[grant, user][..],
+        &[grant, user, ("session_binding", "invalid")],
+        &[grant, ("telegram_user_id", "01"), proof],
+        &[grant, user, proof, proof],
+        &[grant, user, proof, ("refresh_token", &binding)],
+        &[grant, user, proof, ("extra", "field")],
+    ] {
+        assert_eq!(check(invalid).send().await.unwrap().status(), 400);
+    }
+    assert_eq!(
+        body(check(&form).send().await.unwrap()).await,
+        json!({"active":false})
+    );
+}
+
+#[tokio::test]
+async fn persistent_login_requires_consent_and_follows_one_generation() {
+    let server = Server::new(false).await;
+    let mut browser = server.start(None, "identity", true).await;
+    browser.phone().await;
+    assert_eq!(
+        browser
+            .post("/v1/telegram/decision", json!({"approve":true}))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        body(browser.get(LOGIN).await).await["persistent_session"],
+        true
+    );
+    let view = body(
+        browser
+            .post("/v1/telegram/retain", json!({"replace":false}))
+            .await,
+    )
+    .await;
+    assert_eq!(view["retained"], true);
+    let code = browser.decision(json!({"approve":true})).await;
+    let answer = body(
+        browser
+            .exchange(&code, &browser.verifier, CALLBACK, false)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let binding = answer["session_binding"].as_str().expect("binding");
+    assert_eq!(URL_SAFE_NO_PAD.decode(binding).unwrap().len(), 32);
+    assert_eq!(
+        answer,
+        json!({"telegram_user_id":"101","scope":"identity","group_refs":[],
+        "sending_enabled":false,"session_binding":binding})
+    );
+    let status = |client: &str, secret: &str, user: &str| {
+        server
+            .http
+            .post(format!("{}/v1/telegram/token", server.url))
+            .basic_auth(client, Some(secret))
+            .form(&[
+                ("grant_type", "session_status"),
+                ("telegram_user_id", user),
+                ("session_binding", binding),
+            ])
+            .send()
+    };
+    for (id, key, user) in [("other", OTHER, "101"), ("app", SECRET, "202")] {
+        assert_eq!(
+            body(status(id, key, user).await.unwrap()).await,
+            json!({"active":false})
+        );
+    }
+    assert_eq!(status("other", SECRET, "101").await.unwrap().status(), 401);
+    assert_eq!(browser.delete("/v1/account/link").await.status(), 200);
+    assert_eq!(
+        body(status("app", SECRET, "101").await.unwrap()).await,
+        json!({"active":false})
+    );
+    let mut next = server.start(None, "identity", true).await;
+    next.phone().await;
+    body(
+        next.post("/v1/telegram/retain", json!({"replace":false}))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        body(status("app", SECRET, "101").await.unwrap()).await,
+        json!({"active":false})
+    );
+}
+
+#[tokio::test]
+async fn persistent_login_allows_denial_without_retention() {
+    let server = Server::new(false).await;
+    let mut browser = server.start(None, "identity", true).await;
+    browser.phone().await;
+    assert_eq!(
+        browser.decision(json!({"approve":false})).await,
+        "access_denied"
+    );
+    let store = &server.state.hosted.as_ref().unwrap().store;
+    assert!(store.active(DIRECT_ISSUER, "101").await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -682,6 +853,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "foreign_qr_does_not_disclose_or_link_and_cancel_invalidates_attempt",
             "explicit_retention_grant_and_unlink_have_distinct_effects",
             "expired_code_and_logged_out_browser_cannot_restore_a_connection",
+            "persistent_login_requires_consent_and_follows_one_generation",
         ])
         .env("RUST_LOG", "trace")
         .output()
@@ -694,7 +866,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
         .trim_end()
         .rsplit_once('\n')
         .expect("child test summary");
-    assert!(summary.starts_with("test result: ok. 4 passed;"));
+    assert!(summary.starts_with("test result: ok. 5 passed;"));
     for text in [stderr.as_ref(), diagnostics] {
         for secret in [
             SECRET,
@@ -709,6 +881,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "telegram_user_id",
             "access_token",
             "refresh_token",
+            "session_binding",
             "supergroup:42",
             "urn:telegram-connector",
             "code_verifier",
@@ -910,4 +1083,72 @@ async fn backend_refresh_and_repeated_disconnect_preserve_browser_and_generation
         body(b.get("/v1/account/group-send-grants/app").await).await["group_refs"],
         json!([])
     );
+}
+
+#[tokio::test]
+async fn two_group_consent_survives_rotation_and_revoke_for_each_subset() {
+    for groups in [
+        vec!["supergroup:42"],
+        vec!["supergroup:43"],
+        vec!["supergroup:42", "supergroup:43"],
+    ] {
+        let server = Server::with_directory(
+            true,
+            |_: TelegramConfig, _| Box::pin(async { Ok(Box::new(Fake(101)) as Box<dyn Session>) }),
+            &["supergroup:42", "supergroup:43"],
+        )
+        .await;
+        let mut b = server.browser(Some("101"), transactions::WRITER).await;
+        b.phone().await;
+        let view = body(
+            b.post("/v1/telegram/retain", json!({"replace":false}))
+                .await,
+        )
+        .await;
+        let start = std::time::Instant::now();
+        let directory = body(b.get("/v1/account/groups").await).await;
+        eprintln!(
+            "Two fictional joined groups, loopback only: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(directory["groups"].as_array().unwrap().len(), 2);
+        let grant =
+            json!({"generation":view["generation"],"expected_revision":0,"group_refs":groups});
+        let code = b.decision(json!({"approve":true,"grant":grant})).await;
+        let issued = body(
+            b.exchange(&code, &b.verifier, CALLBACK, false)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(issued["group_refs"], json!(groups));
+        let refresh = issued["refresh_token"].as_str().unwrap();
+        let rotated = body(
+            server
+                .backend("token")
+                .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh)])
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        let access = rotated["access_token"].as_str().unwrap();
+        assert_eq!(rotated["group_refs"], json!(groups));
+        assert_eq!(
+            body(server.context(access).send().await.unwrap()).await["group_refs"],
+            json!(groups)
+        );
+        assert_eq!(
+            server
+                .backend("revoke")
+                .form(&[("token", rotated["refresh_token"].as_str().unwrap())])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(server.context(access).send().await.unwrap().status(), 401);
+    }
 }

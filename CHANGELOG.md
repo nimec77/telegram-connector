@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.39.0] - 2027-01-01
+
+### Added
+
+- [Direct Telegram sign-in](https://github.com/nimec77/telegram-connector/blob/v0.39.0/docs/hosted-services.md#application-handoff-and-revocation)
+  lets a backend check whether an explicitly retained connection is still active.
+  Persistent sign-in grants no sending rights.
+
+## [0.38.4] - 2026-12-31
+
+### Changed
+
+- The hosted Telegram account page explains session retention, group selection, permission replacement and revocation in Russian for Russian-language browsers.
+- Added offline coverage for independent accounts, two-group consent, receipt isolation, quotas, rotation and recovery after restart. Sending remains disabled by default.
+
 ## [0.38.3] - 2026-12-29
 
 ## [0.38.2] - 2026-12-28

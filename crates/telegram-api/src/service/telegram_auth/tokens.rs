@@ -1,13 +1,15 @@
-//! Opaque credentials for a single personal-writer consent. No bearer
+//! Separate credentials for session checks and personal sending. No bearer
 //! material leaves the exchange response or enters the delivery ledger.
 
 use crate::contracts::{ErrorCode, GroupSendGrant, Scope};
 use crate::identity::{DIRECT_ISSUER, VerifiedIdentity, unix_now};
 use crate::service::accounts::Hosted;
-use crate::service::browser_auth::random_value;
+use crate::service::browser_auth::{random_value, same_token};
 use crate::service::storage::{db_failure, integer};
 use crate::service::{AccountGeneration, ApiError, single_header};
 use axum::http::{HeaderMap, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use libsql::params;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -87,6 +89,22 @@ pub(in crate::service) async fn recover(hosted: &Hosted) -> Result<(), ApiError>
     let encoded =
         serde_json::to_string(&allowed).map_err(|_| ApiError::new(ErrorCode::Unavailable))?;
     let db = hosted.store.db.lock().await;
+    // Additive for direct-mode roots created before persistent sign-in. A client
+    // that only has a writer grant knows the generation but has no login seed.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS native_login (
+            generation TEXT NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+            client TEXT NOT NULL,
+            seed TEXT NOT NULL CHECK(length(seed)=43),
+            PRIMARY KEY(generation,client)
+        ) STRICT;
+        CREATE TRIGGER IF NOT EXISTS native_login_end AFTER UPDATE OF state ON generations
+        WHEN OLD.state='active' AND NEW.state!='active' BEGIN
+            DELETE FROM native_login WHERE generation=OLD.id;
+        END;",
+    )
+    .await
+    .map_err(db_failure)?;
     db.execute(
         "WITH allowed AS MATERIALIZED (
             SELECT c.key AS client, g.value AS group_ref FROM json_each(?1) c, json_each(c.value) g
@@ -107,6 +125,96 @@ pub(in crate::service) async fn recover(hosted: &Hosted) -> Result<(), ApiError>
     .await
     .map_err(db_failure)?;
     Ok(())
+}
+
+// One stable binding per consenting backend and active generation. Repeat
+// sign-in must not displace an earlier browser attached to this connection.
+pub(super) async fn bind_session(
+    hosted: &Hosted,
+    client: &str,
+    generation: &str,
+) -> Result<String, ApiError> {
+    hosted
+        .store
+        .db
+        .lock()
+        .await
+        .execute(
+            "INSERT INTO native_login(generation,client,seed) VALUES (?1,?2,?3)
+             ON CONFLICT(generation,client) DO NOTHING",
+            params![generation, client, random_value()?],
+        )
+        .await
+        .map_err(db_failure)?;
+    login_binding(hosted, client, generation)
+        .await?
+        .ok_or_else(invalid)
+}
+
+async fn login_binding(
+    hosted: &Hosted,
+    client: &str,
+    generation: &str,
+) -> Result<Option<String>, ApiError> {
+    let db = hosted.store.db.lock().await;
+    let mut rows = db
+        .query(
+            "SELECT seed FROM native_login WHERE generation=?1 AND client=?2",
+            params![generation, client],
+        )
+        .await
+        .map_err(db_failure)?;
+    let Some(row) = rows.next().await.map_err(db_failure)? else {
+        return Ok(None);
+    };
+    let seed: String = row.get(0).map_err(db_failure)?;
+    Ok(Some(URL_SAFE_NO_PAD.encode(digest(&seed))))
+}
+
+pub(super) async fn session_status(
+    hosted: &Hosted,
+    client: &str,
+    subject: &str,
+    binding: &str,
+    verify: impl AsyncFnOnce(&Hosted, &str, &AccountGeneration) -> Result<bool, ApiError>,
+) -> Result<bool, ApiError> {
+    let Some(generation) = hosted.store.active(DIRECT_ISSUER, subject).await? else {
+        return Ok(false);
+    };
+    let matches = async || {
+        Ok::<_, ApiError>(
+            login_binding(hosted, client, generation.id())
+                .await?
+                .is_some_and(|expected| same_token(&expected, binding)),
+        )
+    };
+    if !matches().await? {
+        return Ok(false);
+    }
+    // No database or transition lock spans the live self lookup. Temporary
+    // transport failures leave the binding intact for a later check.
+    let status = verify(hosted, subject, &generation).await;
+    let _transition = hosted.transition.lock().await;
+    if matches!(status, Ok(false)) {
+        hosted
+            .store
+            .db
+            .lock()
+            .await
+            .execute(
+                "DELETE FROM native_login WHERE generation=?1",
+                [generation.id()],
+            )
+            .await
+            .map_err(db_failure)?;
+        return Ok(false);
+    }
+    // Unlink can also cancel account opening. Report the lost binding even
+    // when the live lookup failed, and preserve errors for a current binding.
+    if !matches().await? {
+        return Ok(false);
+    }
+    status
 }
 
 #[derive(Serialize)]

@@ -3,6 +3,30 @@
   const el = id => document.getElementById(id);
   const write = (id, text) => { el(id).textContent = text; };
   const show = (id, on) => { el(id).hidden = !on; };
+  const russian = /^ru(?:-|$)/i.test(globalThis.navigator?.language || '');
+  if (russian) {
+    const guidance = {
+      'retain-title': 'Сохранить подключение?',
+      'retain-note': 'Сохранённый сеанс даёт коннектору доступ к чатам и отправке сообщений. Выход из браузера не завершает сеанс Telegram.',
+      retain: 'Сохранить подключение',
+      replacement: 'Замена завершит старый сеанс и удалит все разрешения приложений. Их придётся выдать заново.',
+      replace: 'Заменить сеанс и удалить разрешения',
+      'group-title': 'Выберите группы',
+      'group-note': 'Приложение сможет отправлять текст от вашего имени. Новый выбор заменит прежний список. Для неотмеченных групп доступ будет отозван.',
+      deny: 'Отказать',
+      'disconnect-title': 'Право на отправку сообщений',
+      'disconnect-note': 'После отзыва права на отправку вы останетесь в системе на сайтах, которым разрешили проверять этот сеанс. Чтобы выйти, отключите Telegram ниже или завершите сеанс в Telegram в разделе «Настройки → Устройства».',
+      'unlink-title': 'Отключить Telegram',
+      'unlink-note': 'Все приложения потеряют доступ. Проверьте в Telegram раздел «Настройки → Устройства» и завершите сеанс, если он остался активным.',
+      unlink: 'Удалить все разрешения и отключить Telegram',
+      logout: 'Выйти из браузера',
+    };
+    for (const [id, label] of Object.entries(guidance)) {
+      write(id, label);
+      el(id).setAttribute('lang', 'ru');
+    }
+    el('groups').setAttribute('aria-label', 'Доступные группы');
+  }
   const login = '/v1/telegram/login';
   const grantPath = id => '/v1/account/group-send-grants/' + encodeURIComponent(id);
   const titles = {
@@ -144,6 +168,10 @@
   function updateSelection() {
     const count = selected().length;
     el('approve').disabled = !grant || !count || count > 20;
+    if (russian) {
+      write('selection', choices.length ? 'Выбрано групп — ' + count + ' из ' + choices.length + '. Максимум 20.' : 'Нет доступных групп.');
+      return;
+    }
     write('selection', choices.length ? count + ' selected. Choose up to 20 groups.' : 'No groups are available.');
   }
 
@@ -179,11 +207,11 @@
     for (const client of account.group_send_clients || []) {
       const button = document.createElement('button');
       const name = client.name ? client.name + ' (' + client.id + ')' : client.id;
-      button.textContent = 'Disconnect ' + name;
+      button.textContent = (russian ? 'Отозвать право на отправку · ' : 'Revoke sending for ') + name;
       button.onclick = () => run(async () => {
         const current = await currentGrant(client.id);
         await api(grantPath(client.id), 'PUT', {...current,group_refs:[]});
-        button.textContent = name + ' disconnected';
+        button.textContent = (russian ? 'Право на отправку отозвано · ' : 'Sending revoked for ') + name;
         button.disabled = true;
       }, true);
       el('clients').append(button);
@@ -199,6 +227,7 @@
     session = rest;
     const verified = view.step === 'verified';
     const writer = view.scope === 'identity telegram.group_send';
+    const persistent = view.scope === 'identity' && view.persistent_session === true;
     const app = Boolean(view.app && view.client_id);
     write('title', titles[view.step]);
     if (previous && previous !== view.step) el('title').focus();
@@ -207,6 +236,14 @@
       write('app', view.app + ' (' + view.client_id + ')');
       write('rights', writer ? 'Requests your Telegram ID and permission to send text to selected groups.'
         : 'Requests your Telegram ID only. This gives no messaging permission.');
+    }
+    if (russian && app && writer) {
+      write('rights', 'Приложение запрашивает ваш Telegram ID и право отправлять текст в выбранные группы.');
+    }
+    if (app && persistent) {
+      write('rights', russian
+        ? 'Приложение получит ваш Telegram ID и сможет проверять, активен ли сеанс, без права отправлять сообщения.'
+        : 'The app will receive your Telegram ID and can check whether this session is active. This grants no permission to send messages.');
     }
     show('ready', view.step === 'ready');
     show('code-form', view.step === 'code');
@@ -220,7 +257,7 @@
     show('verified', true);
     write('identity', view.telegram_user_id);
     show('logout', !app);
-    show('retention', !view.retained && (writer || !app));
+    show('retention', !view.retained && (writer || persistent || !app));
     show('retain', true);
     if (!app) {
       if (view.retained) await manageApps();
@@ -230,10 +267,23 @@
     write('approve', writer ? 'Approve selected groups' : 'Share my Telegram ID');
     write('consent-note', writer ? 'You must keep a connection before choosing groups.'
       : view.retained ? 'Your existing connection will stay active.' : 'This temporary session will be retired after sign-in.');
+    if (russian && writer) {
+      write('approve', 'Разрешить отправку в выбранные группы');
+      write('consent-note', 'Для выбора групп сначала сохраните подключение.');
+    }
+    if (persistent) {
+      write('approve', russian ? 'Войти и оставаться в системе' : 'Sign in and stay signed in');
+      const status = view.retained
+        ? (russian ? 'Подключение сохранено.' : 'Connection saved.')
+        : (russian ? 'Чтобы оставаться в системе, сохраните подключение.' : 'Keep the connection to stay signed in.');
+      write('consent-note', status + (russian
+        ? ' Завершить сеанс можно в Telegram в разделе «Настройки → Устройства».'
+        : ' You can end this session in Telegram under Settings → Devices.'));
+    }
     if (writer && view.retained) {
       write('consent-note', '');
       await pickGroups();
-    } else if (view.scope === 'identity') {
+    } else if (view.scope === 'identity' && (!persistent || view.retained)) {
       el('approve').disabled = false;
     }
   }

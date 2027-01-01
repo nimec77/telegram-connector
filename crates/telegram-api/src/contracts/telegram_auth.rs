@@ -63,6 +63,8 @@ pub(crate) struct Exchange {
     pub code_verifier: Option<String>,
     pub redirect_uri: Option<String>,
     pub refresh_token: Option<String>,
+    pub telegram_user_id: Option<String>,
+    pub session_binding: Option<String>,
 }
 
 #[derive(Deserialize)]

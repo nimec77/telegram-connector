@@ -498,8 +498,17 @@ async fn current_self(rpc: &impl LoginRpc) -> Result<tl::types::User, Error> {
             id: vec![tl::enums::InputUser::UserSelf],
         })
         .await
-        .map_err(rpc_error)?;
-    let [user] = users.try_into().map_err(|_| denied())?;
+        .map_err(|error| match &error {
+            // A retained session check can permanently end website access.
+            // Unclassified errors give no evidence that Telegram revoked it.
+            InvocationError::Rpc(rpc)
+                if matches!(rpc.code, 401 | 420) || rpc.name == "AUTH_KEY_DUPLICATED" =>
+            {
+                rpc_error(error)
+            }
+            _ => unavailable(),
+        })?;
+    let [user] = users.try_into().map_err(|_| unavailable())?;
     personal(user)
 }
 

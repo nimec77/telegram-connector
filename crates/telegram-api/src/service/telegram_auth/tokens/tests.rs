@@ -60,6 +60,83 @@ async fn authorize(hosted: &Hosted) -> (AccountGeneration, WriterTokens) {
 }
 
 #[tokio::test]
+async fn persistent_login_survives_restart_but_not_telegram_revocation() {
+    let root = tempfile::tempdir().expect("root");
+    let hosted = open(root.path()).await;
+    let (generation, _) = authorize(&hosted).await;
+    let proof = success(bind_session(&hosted, "writer", generation.id()).await);
+    assert!(verify(&hosted, &proof).await.is_err());
+    drop(hosted);
+    let hosted = open(root.path()).await;
+    let check = async |outcome| {
+        session_status(&hosted, "writer", "101", &proof, async |_, _, _| outcome).await
+    };
+    assert!(success(check(Ok(true)).await));
+    assert!(check(Err(ApiError::new(ErrorCode::Timeout))).await.is_err());
+    assert!(success(check(Ok(true)).await));
+    assert!(!success(check(Ok(false)).await));
+    assert!(!success(check(Ok(true)).await));
+}
+
+#[tokio::test]
+async fn persistent_login_bindings_are_client_specific_but_revoked_together() {
+    let root = tempfile::tempdir().expect("root");
+    let hosted = open(root.path()).await;
+    let (generation, writer) = authorize(&hosted).await;
+    let bind = async |client: &str| success(bind_session(&hosted, client, generation.id()).await);
+    let first = bind("writer").await;
+    let other = bind("other").await;
+    assert_eq!(first, bind("writer").await);
+    assert_ne!(first, other);
+
+    let inactive = async |client: &str, binding: &str| {
+        let result = session_status(&hosted, client, "101", binding, async |_, _, _| {
+            panic!("an unmatched binding must not contact Telegram")
+        })
+        .await;
+        assert!(!success(result));
+    };
+    inactive("writer", &other).await;
+    let status = async |client: &str, binding: &str, live: bool| {
+        success(session_status(&hosted, client, "101", binding, async |_, _, _| Ok(live)).await)
+    };
+    assert!(status("other", &other, true).await);
+    assert!(!status("writer", &first, false).await);
+    inactive("writer", &first).await;
+    inactive("other", &other).await;
+    success(verify(&hosted, &writer.access_token).await);
+}
+
+#[tokio::test]
+async fn persistent_login_unlink_wins_over_an_in_flight_lookup() {
+    let root = tempfile::tempdir().expect("root");
+    let hosted = open(root.path()).await;
+    for result in [Ok(true), Err(ApiError::new(ErrorCode::UnavailableResource))] {
+        let (generation, _) = authorize(&hosted).await;
+        let proof = success(bind_session(&hosted, "writer", generation.id()).await);
+        let status = session_status(
+            &hosted,
+            "writer",
+            "101",
+            &proof,
+            async |hosted, subject, _| {
+                let _transition = hosted
+                    .transition
+                    .try_lock()
+                    .expect("lookup must allow unlink");
+                hosted
+                    .store
+                    .retire(DIRECT_ISSUER, subject, unix_now()?)
+                    .await?;
+                result
+            },
+        )
+        .await;
+        assert!(!success(status));
+    }
+}
+
+#[tokio::test]
 async fn native_writer_concurrent_refresh_detects_replay_and_revokes_winner() {
     let root = tempfile::tempdir().expect("root");
     let hosted = open(root.path()).await;

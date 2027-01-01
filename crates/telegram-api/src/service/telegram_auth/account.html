@@ -60,16 +60,16 @@
         <section id="verified" hidden>
           <p class="identity">Telegram user ID <strong id="identity"></strong></p>
           <div id="retention" hidden>
-            <h2>Keep this connection?</h2>
-            <p>The connector will keep a Telegram session with broad access to your account, including chats and sending. Signing out of this browser leaves it active. You can unlink it later.</p>
+            <h2 id="retain-title">Keep this connection?</h2>
+            <p id="retain-note">The connector will keep a Telegram session with broad access to your account, including chats and sending. Signing out of this browser leaves it active. You can unlink it later.</p>
             <button id="retain">Keep this connection</button>
             <p id="replacement" hidden>The old session must be retired first. Replacing it removes all existing app permissions. You will need to grant them again.</p>
             <button class="danger" id="replace" hidden>Replace old session and remove permissions</button>
           </div>
           <div id="consent" hidden>
             <div id="picker" hidden>
-              <h2>Choose groups</h2>
-              <p>Allow this app to send text as you to the groups you select. This replaces any earlier list. Groups you leave unchecked lose access.</p>
+              <h2 id="group-title">Choose groups</h2>
+              <p id="group-note">Allow this app to send text as you to the groups you select. This replaces any earlier list. Groups you leave unchecked lose access.</p>
               <div id="groups" role="group" aria-label="Eligible groups"></div>
               <p id="selection" role="status"></p>
             </div>
@@ -78,12 +78,12 @@
             <button id="deny">Deny request</button>
           </div>
           <section id="manage" hidden>
-            <h2>App access</h2>
-            <p>Disconnect an app to remove its sending permission and credentials. Your Telegram session stays active.</p>
+            <h2 id="disconnect-title">Sending permissions</h2>
+            <p id="disconnect-note">Revoking sending permission leaves persistent sign-ins active. Apps you approved can still check this session. To end those sign-ins, unlink Telegram below or end the session in Telegram under Settings → Devices.</p>
             <div id="clients"></div>
             <details>
-              <summary>Unlink Telegram</summary>
-              <p>This removes every app permission and requests logout from Telegram. Check Settings → Devices in Telegram and terminate this session yourself if it remains active.</p>
+              <summary id="unlink-title">Unlink Telegram</summary>
+              <p id="unlink-note">This removes every app permission and requests logout from Telegram. Check Settings → Devices in Telegram and terminate this session yourself if it remains active.</p>
               <button id="unlink" class="danger">Unlink and remove all app access</button>
             </details>
           </section>

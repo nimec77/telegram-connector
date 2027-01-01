@@ -32,6 +32,7 @@ pub(super) struct Handoff {
     pub client: String,
     pub expected: Option<i64>,
     pub scope: String,
+    pub persistent: bool,
     pub expires: Instant,
     state: String,
     challenge: String,
@@ -44,6 +45,7 @@ pub(super) struct Code {
     challenge: String,
     generation: String,
     retained: bool,
+    persistent: bool,
     grant: Option<GroupSendGrant>,
 }
 
@@ -88,6 +90,15 @@ pub(super) async fn create(
     let direct = state.direct()?;
     let client = direct.authenticate(&headers)?;
     let Json(request) = body.map_err(json_error)?;
+    let persistent = headers.contains_key("prefer");
+    if persistent
+        && (single_header(&headers, header::HeaderName::from_static("prefer"))
+            != Some("persistent-session")
+            || !matches!(request.purpose, Purpose::SignIn)
+            || request.scope != "identity")
+    {
+        return Err(invalid());
+    }
     let expected = match (request.purpose, request.expected_telegram_user_id) {
         (Purpose::Connect, Some(id)) => Some(positive_channel_id(&id).ok_or_else(invalid)?),
         (Purpose::SignIn, None) => None,
@@ -125,6 +136,7 @@ pub(super) async fn create(
             client,
             expected,
             scope: request.scope,
+            persistent,
             expires,
             state: request.state,
             challenge: request.code_challenge,
@@ -195,7 +207,8 @@ pub(super) async fn decision(
                 .await?;
             Some(grant)
         }
-        (false, _, None) | (true, "identity", None) => None,
+        (false, _, None) => None,
+        (true, "identity", None) if !request.persistent || retained => None,
         _ => return Err(invalid()),
     };
     let _transition = hosted.transition.lock().await;
@@ -230,6 +243,7 @@ pub(super) async fn decision(
                 subject: subject.to_owned(),
                 generation: proof.generation.id().to_owned(),
                 retained,
+                persistent: request.persistent,
                 grant,
             },
         );
@@ -266,11 +280,20 @@ pub(super) async fn exchange(
         request.code_verifier,
         request.redirect_uri,
         request.refresh_token,
+        request.telegram_user_id,
+        request.session_binding,
     ) {
-        ("refresh_token", None, None, None, Some(refresh)) if opaque(&refresh) => {
+        ("session_status", None, None, None, None, Some(user), Some(binding))
+            if positive_channel_id(&user).is_some() && opaque(&binding) =>
+        {
+            let active =
+                tokens::session_status(hosted, &client, &user, &binding, owner::live_owner).await?;
+            Ok(Json(json!({"active":active})).into_response())
+        }
+        ("refresh_token", None, None, None, Some(refresh), None, None) if opaque(&refresh) => {
             Ok(Json(tokens::refresh(hosted, &client, &refresh).await?).into_response())
         }
-        ("authorization_code", Some(value), Some(verifier), Some(uri), None) => {
+        ("authorization_code", Some(value), Some(verifier), Some(uri), None, None, None) => {
             if !opaque(&value)
                 || uri != direct.clients[&client].redirect_uri
                 || !(43..=128).contains(&verifier.len())
@@ -306,7 +329,12 @@ pub(super) async fn exchange(
                         .into_response(),
                 )
             } else {
-                Ok(Json(json!({"telegram_user_id":code.subject,"scope":"identity","group_refs":[],"sending_enabled":false})).into_response())
+                let mut identity = json!({"telegram_user_id":code.subject,"scope":"identity","group_refs":[],"sending_enabled":false});
+                if code.persistent {
+                    identity["session_binding"] =
+                        json!(tokens::bind_session(hosted, &client, &code.generation).await?);
+                }
+                Ok(Json(identity).into_response())
             }
         }
         _ => Err(invalid()),

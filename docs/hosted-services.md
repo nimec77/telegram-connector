@@ -129,8 +129,33 @@ For a Mini App, [validate launch data](https://core.telegram.org/bots/webapps#va
 on the backend, use only the matching connection and open normal website
 onboarding if unlinked. Keep launch data and credentials out of URLs.
 
-`identity` returns an ID, empty groups and no reusable credentials. In a later
-separately approved writer deployment the master switch, stable dispatch key,
+`identity` returns an ID and empty groups. For persistent sign-in, send
+`Prefer: persistent-session` once on the private `sign_in` transaction with
+scope `identity`. Omit `Prefer` for all other transactions. Duplicate or
+unrelated preferences return HTTP 400. The owner must keep the Telegram
+session before approving sign-in and can decline without keeping it.
+Allow the owner page to call `POST /v1/telegram/retain` even when sending is off.
+
+A persistent identity exchange includes a private `session_binding`. Keep it
+on the backend and out of browsers and logs. It grants no sending rights.
+Treat an identity response without a binding as a temporary sign-in.
+
+To check a persistent login, send only `grant_type=session_status`,
+`telegram_user_id` and `session_binding` as form fields to the same private
+`POST /v1/telegram/token` endpoint with the original backend credentials.
+The connector checks the binding locally before asking Telegram for the
+current user. End the website session on `{"active":false}`. On a timeout,
+malformed reply or non-200 response, deny access and preserve the session
+for a later retry.
+
+Browsers signed in through the same backend and retained connection share
+a binding. The direct account database preserves it across restarts in the
+`native_login` table. Unlinking or replacing the connection invalidates all
+its bindings. If the owner ends the session in Telegram under **Settings →
+Devices**, the connector detects revocation on the next live check. Caching
+a positive result delays detection until the next check after the cache expires.
+
+In a separately approved writer deployment the master switch, stable dispatch key,
 client group map and deployment ceiling must all permit sending. The user must
 approve live joined supergroups. A successful `identity telegram.group_send`
 exchange yields only the restricted writer scope, exact groups, generation and
@@ -144,9 +169,10 @@ family. On restart, suspended, expired, removed or narrowed bindings lose access
 
 * Browser logout ends the owner session. Website logout separately ends the
   application session.
-* Disconnect one app from the owner page by replacing its grant with an empty
-  list and the expected generation and revision. The backend can also revoke
-  its own access or refresh token. Empty revocations work while sending is off.
+* Revoke an app's sending rights from the owner page by replacing its grant
+  with an empty list and the expected generation and revision. The backend
+  can also revoke its own access or refresh token. Both actions leave persistent
+  sign-ins active. Empty revocations work while sending is off.
 * Unlink retires the generation and removes all app access. The connector keeps
   uncertain sessions for bounded remote logout attempts for up to 24 hours.
   Retry delays start at 30 seconds and double up to an hour. A longer Telegram
