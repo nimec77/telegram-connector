@@ -91,6 +91,55 @@ pub(crate) struct WriterEligibility {
     pub complete: bool,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MembershipStatus {
+    Ok,
+    ConnectionRequired,
+}
+
+#[derive(Serialize)]
+pub(crate) struct GroupMemberships {
+    pub status: MembershipStatus,
+    pub complete: bool,
+    pub groups: Vec<MembershipRow>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct MembershipRow {
+    pub group_ref: String,
+    pub membership: Membership,
+    pub join_action: JoinAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<MembershipReason>,
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Membership {
+    Member,
+    NotMember,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum JoinAction {
+    Manual,
+    None,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MembershipReason {
+    UnresolvedPeer,
+    TargetMismatch,
+    AccessDenied,
+    Inconclusive,
+    UpstreamUnavailable,
+    Timeout,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Revoke {

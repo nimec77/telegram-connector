@@ -111,3 +111,19 @@ fn reused_secret_and_wildcard_callback_are_rejected() {
         f.config["telegram_auth"]["clients"]["app"].clone();
     assert!(f.failure(false).contains("configuration"));
 }
+
+#[tokio::test]
+async fn direct_startup_keeps_pinned_names_private_and_accepts_suspended_targets() {
+    let mut f = Fixture::new();
+    f.direct();
+    let names = json!({"supergroup:192837":"sentinel_public"});
+    f.config["telegram_auth"]["clients"]["app"]["group_usernames"] = names;
+    let error = f.failure(false);
+    assert!(error.contains("configuration"));
+    assert!(!error.contains("192837"));
+
+    // A deployment ceiling can disable a configured group without deleting its pin.
+    f.config["hosted"]["group_text_clients"]["app"] = json!(["supergroup:192837"]);
+    let (_server, _client) = direct::start(&f).await;
+    assert!(f.issuer.accept().is_err());
+}

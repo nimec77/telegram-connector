@@ -120,6 +120,16 @@ impl Server {
         groups: &[&str],
         other: &[&str],
     ) -> Self {
+        Self::configured(enabled, open, groups, other, None).await
+    }
+
+    async fn configured(
+        enabled: bool,
+        open: login::Open,
+        groups: &[&str],
+        other: &[&str],
+        usernames: Option<Value>,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config: HostedConfig = serde_json::from_value(json!({
             "data_root":root.path(),"telegram":{"api_id":1,"api_hash":"fictional"},
@@ -131,12 +141,18 @@ impl Server {
         if enabled {
             config.set_group_send_key("x".repeat(32).into());
         }
-        let auth: TelegramAuthConfig =
-            serde_json::from_value(json!({"public_origin":ORIGIN,"clients":{
-                "app":{"name":"TaxMax","redirect_uri":CALLBACK,"secret_env":"ONE"},
-                "other":{"name":"Other","redirect_uri":CALLBACK,"secret_env":"TWO"}
-            }}))
-            .unwrap();
+        if usernames.is_some() {
+            // Explicitly seeded tokens must outlast wall-clock jitter in the RPC accounting tests.
+            config.rate_limiting.refill_rate = 0.001;
+        }
+        let mut registration = json!({"public_origin":ORIGIN,"clients":{
+            "app":{"name":"Example","redirect_uri":CALLBACK,"secret_env":"ONE"},
+            "other":{"name":"Other","redirect_uri":CALLBACK,"secret_env":"TWO"}
+        }});
+        if let Some(usernames) = usernames {
+            registration["clients"]["app"]["group_usernames"] = usernames;
+        }
+        let auth: TelegramAuthConfig = serde_json::from_value(registration).unwrap();
         let mut auth = success(auth.validate(&config, |name| {
             Some(SecretString::from(if name == "ONE" {
                 SECRET
@@ -828,7 +844,13 @@ async fn failure_before_first_rpc_never_creates_a_remote_logout_job() {
 #[tokio::test]
 async fn basic_endpoints_advertise_the_right_challenge() {
     let server = Server::new(false).await;
-    for op in ["transactions", "token", "revoke", "writer-eligibility"] {
+    for op in [
+        "transactions",
+        "token",
+        "revoke",
+        "writer-eligibility",
+        "group-memberships",
+    ] {
         let response = server
             .http
             .post(format!("{}/v1/telegram/{op}", server.url))
@@ -871,6 +893,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "expired_code_and_logged_out_browser_cannot_restore_a_connection",
             "persistent_login_requires_consent_and_follows_one_generation",
             "eligibility_reports_only_proven_matches_without_granting_anything",
+            "memberships_reassigned_name_cannot_fall_back_to_a_cached_match",
         ])
         .env("RUST_LOG", "trace")
         .output()
@@ -883,7 +906,11 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
         .trim_end()
         .rsplit_once('\n')
         .expect("child test summary");
-    assert!(summary.starts_with("test result: ok. 6 passed;"));
+    assert!(summary.starts_with("test result: ok. 7 passed;"));
+    assert!(
+        stderr.contains(r#""stage":"resolution""#) && stderr.contains("target_mismatch"),
+        "missing coarse locator outcome"
+    );
     for text in [stderr.as_ref(), diagnostics] {
         for secret in [
             SECRET,
@@ -901,6 +928,8 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "session_binding",
             "supergroup:42",
             "private title",
+            "fixture_alias",
+            "other title",
             "urn:telegram-connector",
             "code_verifier",
             "authorization_code",

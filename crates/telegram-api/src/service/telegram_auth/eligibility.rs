@@ -1,11 +1,17 @@
 //! Read-only advice for a confidential backend before starting writer consent.
 
-use super::{ApiError, Hosted, ServiceState, forbidden, invalid, owner, tokens, transactions};
+use super::{
+    ApiError, Direct, Hosted, ServiceState, forbidden, invalid, owner, tokens, transactions,
+};
 use crate::contracts::ErrorCode;
 use crate::contracts::groups::GroupRef;
-use crate::contracts::telegram_auth::{EligibilityRequest, EligibilityStatus, WriterEligibility};
+use crate::contracts::telegram_auth::{
+    EligibilityRequest, EligibilityStatus, GroupMemberships, JoinAction, Membership,
+    MembershipReason, MembershipRow, MembershipStatus, WriterEligibility,
+};
 use crate::identity::DIRECT_ISSUER;
 use crate::service::accounts::{ActiveAccount, positive_channel_id};
+use crate::service::diagnostics::{self, CheckOutcome, CheckStage};
 use crate::service::group_discovery::ProbeTokens;
 use crate::service::http_error::from_telegram;
 use crate::service::registry::AccountLease;
@@ -17,19 +23,30 @@ use axum::http::HeaderMap;
 use std::sync::Arc;
 use telegram_core::error::Error;
 use telegram_core::operations::OperationContext;
-use telegram_core::rate_limiter::RateLimiterTrait as _;
-use telegram_core::telegram::client::GroupMembership;
+use telegram_core::rate_limiter::{RateLimiter, RateLimiterTrait as _};
+use telegram_core::telegram::client::{GroupMembership, MembershipEvidence};
+use telegram_core::telegram::types::Username;
 
-fn connection_required() -> WriterEligibility {
-    WriterEligibility {
-        status: EligibilityStatus::ConnectionRequired,
-        group_refs: Vec::new(),
-        complete: false,
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Aggregate,
+    PerGroup,
 }
 
-fn candidates<'a>(hosted: &'a Hosted, client: &str) -> Result<Vec<(&'a str, i64)>, ApiError> {
+#[derive(PartialEq, Eq)]
+struct Target<'a> {
+    name: &'a str,
+    id: i64,
+    username: Option<&'a Username>,
+}
+
+fn candidates<'a>(
+    hosted: &'a Hosted,
+    direct: &'a Direct,
+    client: &str,
+) -> Result<Vec<Target<'a>>, ApiError> {
     let config = &hosted.config;
+    let backend = direct.clients.get(client).ok_or_else(forbidden)?;
     if !config.registered_clients.contains(client) || !config.writer_enabled(client) {
         return Err(forbidden());
     }
@@ -39,10 +56,14 @@ fn candidates<'a>(hosted: &'a Hosted, client: &str) -> Result<Vec<(&'a str, i64)
             let Ok(GroupRef::Supergroup(id)) = name.parse() else {
                 return Err(ApiError::new(ErrorCode::Unavailable));
             };
-            groups.push((name.as_str(), id));
+            groups.push(Target {
+                name,
+                id,
+                username: backend.group_usernames.get(name),
+            });
         }
     }
-    groups.sort_unstable();
+    groups.sort_unstable_by_key(|group| group.name);
     Ok(groups)
 }
 
@@ -51,28 +72,114 @@ pub(super) async fn check(
     headers: HeaderMap,
     body: Result<Json<EligibilityRequest>, JsonRejection>,
 ) -> Result<Json<WriterEligibility>, ApiError> {
-    let client = state.direct()?.authenticate(&headers)?;
+    let response = lookup(&state, headers, body, View::Aggregate).await?;
+    let group_refs: Vec<_> = response
+        .groups
+        .into_iter()
+        .filter(|row| row.membership == Membership::Member)
+        .map(|row| row.group_ref)
+        .collect();
+    let status = match (response.status, group_refs.is_empty(), response.complete) {
+        (MembershipStatus::ConnectionRequired, ..) => EligibilityStatus::ConnectionRequired,
+        (_, false, _) => EligibilityStatus::Eligible,
+        (_, true, true) => EligibilityStatus::None,
+        (_, true, false) => EligibilityStatus::Unknown,
+    };
+    Ok(Json(WriterEligibility {
+        status,
+        group_refs,
+        complete: response.complete,
+    }))
+}
+
+pub(super) async fn memberships(
+    State(state): State<Arc<ServiceState>>,
+    headers: HeaderMap,
+    body: Result<Json<EligibilityRequest>, JsonRejection>,
+) -> Result<Json<GroupMemberships>, ApiError> {
+    lookup(&state, headers, body, View::PerGroup)
+        .await
+        .map(Json)
+}
+
+async fn lookup(
+    state: &ServiceState,
+    headers: HeaderMap,
+    body: Result<Json<EligibilityRequest>, JsonRejection>,
+    view: View,
+) -> Result<GroupMemberships, ApiError> {
+    let mut stage = CheckStage::Authorization;
+    let result = authorized_lookup(state, headers, body, view, &mut stage).await;
+    let outcome = match &result {
+        Ok(Some(rows)) => {
+            let reason = rows.iter().find_map(|r| r.reason);
+            reason.map_or(CheckOutcome::Complete, CheckOutcome::Unresolved)
+        }
+        Ok(None) => CheckOutcome::ConnectionRequired,
+        Err(e) => match e.0 {
+            ErrorCode::RateLimited => CheckOutcome::RateLimited,
+            ErrorCode::Timeout => CheckOutcome::Timeout,
+            ErrorCode::Unauthenticated | ErrorCode::Forbidden | ErrorCode::InvalidRequest => {
+                CheckOutcome::Refused
+            }
+            _ => CheckOutcome::Unavailable,
+        },
+    };
+    diagnostics::group_check(stage, outcome);
+    Ok(match result? {
+        None => GroupMemberships {
+            status: MembershipStatus::ConnectionRequired,
+            complete: false,
+            groups: Vec::new(),
+        },
+        Some(groups) => GroupMemberships {
+            status: MembershipStatus::Ok,
+            complete: groups.iter().all(|row| row.reason.is_none()),
+            groups,
+        },
+    })
+}
+
+async fn authorized_lookup(
+    state: &ServiceState,
+    headers: HeaderMap,
+    body: Result<Json<EligibilityRequest>, JsonRejection>,
+    view: View,
+    stage: &mut CheckStage,
+) -> Result<Option<Vec<MembershipRow>>, ApiError> {
+    let direct = state.direct()?;
+    let client = direct.authenticate(&headers)?;
+    *stage = CheckStage::Request;
     let Json(request) = body.map_err(json_error)?;
     let subject = &request.telegram_user_id;
     positive_channel_id(subject).ok_or_else(invalid)?;
+    *stage = CheckStage::Policy;
     let hosted = state.hosted()?;
-    let groups = candidates(hosted, &client)?;
-    let Some(binding) = request.session_binding.as_deref() else {
-        return Ok(Json(connection_required()));
-    };
-    if !transactions::opaque(binding) {
+    let groups = candidates(hosted, direct, &client)?;
+    *stage = CheckStage::Request;
+    if request
+        .session_binding
+        .as_deref()
+        .is_some_and(|b| !transactions::opaque(b))
+    {
         return Err(invalid());
     }
+    *stage = CheckStage::Binding;
+    let Some(binding) = request.session_binding.as_deref() else {
+        return Ok(None);
+    };
     let Some(generation) = tokens::bound_generation(hosted, &client, subject, binding).await?
     else {
-        return Ok(Json(connection_required()));
+        return Ok(None);
     };
 
-    // Neither SQLite nor the transition guard spans a Telegram call. Even a
-    // cancelled account opening may mean a concurrent unlink or replacement.
-    let result = inspect(hosted, subject, &generation, &groups).await;
+    // No database or transition guard spans a Telegram call. Even a failed
+    // lookup can race unlink, replacement or an invalidated login binding.
+    let result = inspect(hosted, subject, &generation, &groups, view, stage).await;
+    let lookup_stage = *stage;
+    *stage = CheckStage::Revalidation;
     let _transition = hosted.transition.lock().await;
-    if candidates(hosted, &client)? != groups {
+    if candidates(hosted, direct, &client)? != groups {
         return Err(forbidden());
     }
     if tokens::bound_generation(hosted, &client, subject, binding)
@@ -80,17 +187,21 @@ pub(super) async fn check(
         .as_ref()
         != Some(&generation)
     {
-        return Ok(Json(connection_required()));
+        return Ok(None);
     }
-    result.map(Json)
+    *stage = lookup_stage;
+    result
 }
 
 async fn inspect(
     hosted: &Hosted,
     subject: &str,
     generation: &AccountGeneration,
-    groups: &[(&str, i64)],
-) -> Result<WriterEligibility, ApiError> {
+    groups: &[Target<'_>],
+    view: View,
+    stage: &mut CheckStage,
+) -> Result<Option<Vec<MembershipRow>>, ApiError> {
+    *stage = CheckStage::Account;
     let context = OperationContext::new(request_deadline(), hosted.cancellation.child_token());
     let lease = hosted
         .open_account(DIRECT_ISSUER, subject, generation, &context)
@@ -100,67 +211,134 @@ async fn inspect(
         _ = hosted.cancellation.cancelled() => Err(ApiError::new(ErrorCode::Unavailable)),
         _ = lease.cancellation().cancelled() => Err(ApiError::new(ErrorCode::Unavailable)),
         _ = tokio::time::sleep_until(context.deadline()) => Err(ApiError::new(ErrorCode::Timeout)),
-        result = probe(&lease, subject, groups) => result,
+        result = probe(&lease, subject, groups,view,stage) => result,
     }
 }
 
-enum Probe<'a> {
-    Owner,
-    Membership(&'a str, i64),
+// Reserve the full cost up to the bucket capacity. Refill only between batches
+// within the original deadline. ProbeTokens refunds the unattempted suffix.
+struct Budget<'a> {
+    limiter: &'a RateLimiter,
+    batch: ProbeTokens<'a>,
+    remaining: u32,
+}
+
+impl Budget<'_> {
+    async fn admit(&mut self) -> Result<(), Error> {
+        if self.batch.exhausted() {
+            let count = self.remaining.min(self.limiter.capacity() as u32);
+            self.batch =
+                ProbeTokens::reserve(self.limiter, count, true, request_deadline()).await?;
+        }
+        self.batch.consume();
+        self.remaining -= 1;
+        Ok(())
+    }
 }
 
 async fn probe(
     lease: &AccountLease<ActiveAccount>,
     subject: &str,
-    groups: &[(&str, i64)],
-) -> Result<WriterEligibility, ApiError> {
-    let mut checks = Vec::with_capacity(groups.len() + 2);
-    checks.push(Probe::Owner);
-    checks.extend(groups.iter().map(|&(name, id)| Probe::Membership(name, id)));
-    checks.push(Probe::Owner);
-    let mut group_refs = Vec::new();
-    let mut complete = true;
-    // Admit a full batch before spending the first token. Otherwise a client
-    // honoring Retry-After could exhaust each refill on the same first probe.
-    let capacity = lease.limiter().capacity() as usize;
-    for (index, batch) in checks.chunks(capacity).enumerate() {
-        let mut tokens = ProbeTokens::reserve(
-            lease.limiter(),
-            batch.len() as u32,
-            index != 0,
-            request_deadline(),
-        )
-        .await?;
-        for check in batch {
-            tokens.consume();
-            let Probe::Membership(name, id) = *check else {
-                if !owner::verify_admitted_owner(lease, subject).await? {
-                    return Ok(connection_required());
-                }
-                continue;
-            };
-            match lease
-                .client()
-                .client
-                .targeted_supergroup_membership(id)
-                .await
-            {
-                Ok(GroupMembership::Joined { .. }) => group_refs.push(name.to_owned()),
-                Ok(GroupMembership::NotJoined) => {}
-                Ok(GroupMembership::Inconclusive) => complete = false,
-                Err(Error::Auth(_)) => return Ok(connection_required()),
-                Err(error) => return Err(from_telegram(error)),
-            }
-        }
-    }
-    let status = match (group_refs.is_empty(), complete) {
-        (false, _) => EligibilityStatus::Eligible,
-        (true, true) => EligibilityStatus::None,
-        (true, false) => EligibilityStatus::Unknown,
+    groups: &[Target<'_>],
+    view: View,
+    stage: &mut CheckStage,
+) -> Result<Option<Vec<MembershipRow>>, ApiError> {
+    let cost = 2 + groups.len() + groups.iter().filter(|g| g.username.is_some()).count();
+    let count = cost.min(lease.limiter().capacity() as usize) as u32;
+    let batch = ProbeTokens::reserve(lease.limiter(), count, false, request_deadline())
+        .await
+        .map_err(from_telegram)?;
+    let mut budget = Budget {
+        limiter: lease.limiter(),
+        batch,
+        remaining: cost as u32,
     };
-    Ok(WriterEligibility {
-        status,
-        group_refs,
-        complete,
-    })
+    *stage = CheckStage::Identity;
+    budget.admit().await.map_err(from_telegram)?;
+    if !owner::verify_admitted_owner(lease, subject).await? {
+        return Ok(None);
+    }
+    let mut results = Vec::with_capacity(groups.len());
+    let mut first_issue = None;
+    for target in groups {
+        let client = &lease.client().client;
+        let evidence = if view == View::Aggregate && target.username.is_none() {
+            // Preserve the v0.40 aggregate classifier and its error semantics.
+            *stage = CheckStage::Membership;
+            budget.admit().await.map_err(from_telegram)?;
+            client
+                .targeted_supergroup_membership(target.id)
+                .await
+                .map(|group| match group {
+                    GroupMembership::Joined { .. } => MembershipEvidence::Member,
+                    GroupMembership::NotJoined => MembershipEvidence::NotMember,
+                    GroupMembership::Inconclusive => MembershipEvidence::Inconclusive,
+                })
+        } else {
+            *stage = CheckStage::Membership;
+            if target.username.is_some() {
+                *stage = CheckStage::Resolution;
+                budget.admit().await.map_err(from_telegram)?;
+            }
+            client
+                .supergroup_membership_evidence(target.id, target.username, async || {
+                    *stage = CheckStage::Membership;
+                    budget.admit().await
+                })
+                .await
+        };
+        let row = match evidence {
+            Ok(evidence) => row_from_evidence(target.name, evidence),
+            Err(Error::Auth(_)) => return Ok(None),
+            Err(Error::Timeout { .. }) if view == View::PerGroup => {
+                unavailable(target.name, MembershipReason::Timeout)
+            }
+            Err(Error::TelegramApi(_)) if view == View::PerGroup => {
+                unavailable(target.name, MembershipReason::UpstreamUnavailable)
+            }
+            Err(error) => return Err(from_telegram(error)),
+        };
+        if row.reason.is_some() {
+            first_issue.get_or_insert(*stage);
+        }
+        results.push(row);
+    }
+    *stage = CheckStage::Identity;
+    budget.admit().await.map_err(from_telegram)?;
+    if !owner::verify_admitted_owner(lease, subject).await? {
+        return Ok(None);
+    }
+    *stage = first_issue.unwrap_or(CheckStage::Membership);
+    Ok(Some(results))
+}
+
+fn row_from_evidence(name: &str, evidence: MembershipEvidence) -> MembershipRow {
+    use MembershipEvidence as Evidence;
+    let (membership, join_action) = match evidence {
+        Evidence::Member => (Membership::Member, JoinAction::None),
+        Evidence::NotMember => (Membership::NotMember, JoinAction::Manual),
+        Evidence::AccessDenied => return unavailable(name, MembershipReason::AccessDenied),
+        Evidence::Inconclusive => return unavailable(name, MembershipReason::Inconclusive),
+        Evidence::UnresolvedPeer => return unavailable(name, MembershipReason::UnresolvedPeer),
+        Evidence::TargetMismatch => return unavailable(name, MembershipReason::TargetMismatch),
+    };
+    MembershipRow {
+        group_ref: name.to_owned(),
+        membership,
+        join_action,
+        reason: None,
+    }
+}
+
+fn unavailable(name: &str, reason: MembershipReason) -> MembershipRow {
+    let join_action = match reason {
+        MembershipReason::UpstreamUnavailable | MembershipReason::Timeout => JoinAction::None,
+        _ => JoinAction::Manual,
+    };
+    MembershipRow {
+        group_ref: name.to_owned(),
+        membership: Membership::Unavailable,
+        reason: Some(reason),
+        join_action,
+    }
 }

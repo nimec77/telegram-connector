@@ -9,16 +9,26 @@ use std::future::Future;
 
 pub(super) struct FinalSendAdapter {
     handle: SenderPoolHandle,
+    #[cfg(test)]
+    pub(super) fixture: Option<super::client_fixture::WireScript>,
 }
 impl FinalSendAdapter {
     pub(super) fn new(handle: SenderPoolHandle) -> Self {
-        Self { handle }
+        Self {
+            handle,
+            #[cfg(test)]
+            fixture: None,
+        }
     }
     pub(super) async fn submit(
         &self,
         dc_id: i32,
         body: Vec<u8>,
     ) -> Result<Vec<u8>, InvocationError> {
+        #[cfg(test)]
+        if let Some(script) = &self.fixture {
+            return script.reply(body);
+        }
         self.handle.raw_invoke_in_dc(dc_id, body).await
     }
 }

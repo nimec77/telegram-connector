@@ -157,7 +157,8 @@ impl TelegramClient {
             {
                 return Ok(id.load(std::sync::atomic::Ordering::SeqCst));
             }
-            Ok(current_self(self).await?.id)
+            let users = self.read_once(&self_query()).await;
+            Ok(validate_self(users)?.id)
         })
         .await
     }
@@ -501,21 +502,28 @@ fn authorized(auth: tl::enums::auth::Authorization) -> Result<State, Error> {
 // This is the exact get_me() RPC. Inspect cardinality ourselves as the SDK panics
 // on an empty or ambiguous response.
 async fn current_self(rpc: &impl LoginRpc) -> Result<tl::types::User, Error> {
-    let users = rpc
-        .request(&tl::functions::users::GetUsers {
-            id: vec![tl::enums::InputUser::UserSelf],
-        })
-        .await
-        .map_err(|error| match &error {
-            // A retained session check can permanently end website access.
-            // Unclassified errors give no evidence that Telegram revoked it.
-            InvocationError::Rpc(rpc)
-                if matches!(rpc.code, 401 | 420) || rpc.name == "AUTH_KEY_DUPLICATED" =>
-            {
-                rpc_error(error)
-            }
-            _ => unavailable(),
-        })?;
+    validate_self(rpc.request(&self_query()).await)
+}
+
+fn self_query() -> tl::functions::users::GetUsers {
+    tl::functions::users::GetUsers {
+        id: vec![tl::enums::InputUser::UserSelf],
+    }
+}
+
+fn validate_self(
+    users: Result<Vec<tl::enums::User>, InvocationError>,
+) -> Result<tl::types::User, Error> {
+    let users = users.map_err(|error| match &error {
+        // A retained session check can permanently end website access.
+        // Unclassified errors give no evidence that Telegram revoked it.
+        InvocationError::Rpc(rpc)
+            if matches!(rpc.code, 401 | 420) || rpc.name == "AUTH_KEY_DUPLICATED" =>
+        {
+            rpc_error(error)
+        }
+        _ => unavailable(),
+    })?;
     let [user] = users.try_into().map_err(|_| unavailable())?;
     personal(user)
 }

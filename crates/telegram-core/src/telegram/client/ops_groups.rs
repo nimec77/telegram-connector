@@ -124,8 +124,7 @@ impl TelegramClient {
                 .map_err(|_| Error::TelegramApi("Group peer unavailable".into()))?;
             let reference = cached.unwrap_or_else(|| peer.to_ambient_ref());
             let reply = self
-                .client
-                .invoke(&tl::functions::channels::GetChannels {
+                .read_once(&tl::functions::channels::GetChannels {
                     id: vec![reference.into()],
                 })
                 .await;

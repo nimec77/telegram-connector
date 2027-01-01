@@ -86,7 +86,7 @@ edge. The application caps bodies at 16 KiB and uses `hosted.request_seconds`
 | Edge | Allowed traffic |
 | --- | --- |
 | Public browser | GET `/account`, `/account.js`, `/account.css`, `/auth/telegram/start`. The account page calls the login, retain, decision, session, owner account, group picker, grant and unlink methods listed in OpenAPI. |
-| Private backend | Basic-authenticated POST to `/v1/telegram/transactions`, `/v1/telegram/token`, `/v1/telegram/writer-eligibility` and `/v1/telegram/revoke` over TLS. No browser Origin or cookies. Keep all three group-send routes blocked throughout disabled acceptance. |
+| Private backend | Basic-authenticated POST to `/v1/telegram/transactions`, `/v1/telegram/token`, `/v1/telegram/writer-eligibility`, `/v1/telegram/group-memberships` and `/v1/telegram/revoke` over TLS. No browser Origin or cookies. Keep all three group-send routes blocked throughout disabled acceptance. |
 | Internal health check | GET `/readyz`. Deny all other paths and methods. |
 
 A transaction is valid for five minutes. Opening the one-time link binds
@@ -161,8 +161,10 @@ a positive result delays detection until the next check after the cache expires.
 #### Check eligibility before writer consent
 
 Before creating a writer transaction, the confidential backend can call
-`POST /v1/telegram/writer-eligibility` in Telegram mode. Allow exactly this
-method and path on the private proxy. Block it on public and browser routes.
+`POST /v1/telegram/writer-eligibility` in Telegram mode. For a separate result
+for each permitted group, use [group-memberships](#check-each-permitted-group)
+instead. Allow only the required POST paths on the private proxy.
+Block both on public and browser routes.
 Forward the backend's Basic credentials, JSON content type and body over TLS.
 Preserve `Cache-Control: no-store` and `Retry-After`. Disable request logging,
 caching and automatic retries. The request accepts no query, group list,
@@ -190,33 +192,127 @@ Content-Type: application/json
 | `{"status":"unknown","group_refs":[],"complete":false}` | No proven match and at least one unresolved lookup. Offer a retry, without claiming nonmembership. |
 | `{"status":"connection_required","group_refs":[],"complete":false}` | A binding is missing, no longer current, or does not match this backend and owner. Offer a full retained sign-in. |
 
-For malformed replies, transport failures and non-200 responses, keep sending
-unavailable. HTTP 400 indicates malformed input, 401 invalid backend authentication
-or browser credentials, and 403 a disabled writer policy or no permitted groups.
-On 429 respect `Retry-After`, for example `{"error":{"code":"rate_limited","retry_after_seconds":12}}`.
-Retry 503 (`unavailable`) or 504 (`timeout`) later. Preserve the website login
-on lookup failures and use `session_status` separately for login validity.
+For either endpoint, discard all results on malformed replies, transport failures
+and non-200 responses. Keep sending unavailable. HTTP 400 indicates malformed
+input, 401 invalid backend authentication or browser credentials, 403 a disabled
+writer policy or no permitted groups, and 413 an oversized body.
+For HTTP 429, wait the number of seconds in `Retry-After`. For example,
+`Retry-After: 12` accompanies `{"error":{"code":"rate_limited","retry_after_seconds":12}}`.
+Retry 503 (`{"error":{"code":"unavailable"}}`) or 504
+(`{"error":{"code":"timeout"}}`) later. Preserve the website login on lookup
+failures and use `session_status` separately for login validity.
 
-The connector checks the current retained generation and binding before and
-after the lookup. It charges one account token per personal identity check
-(before and after) and per attempted supergroup, under one request deadline.
-The limiter reserves a batch before probing and refunds only unattempted checks.
-For two groups, allow four tokens per complete preflight. Smaller buckets may
-require a refill within the request deadline.
-At most 20 targets can be in both `group_text_clients` and the operator ceiling.
-Each probe requests one target. It never scans dialogs or loads messages.
-On a fresh session Telegram may lack a usable
-[peer reference](https://core.telegram.org/api/peers#access-hash).
-An unresolved reference leaves the result incomplete. Never infer a negative
-from a missing peer or substitute a bot or another account.
-
-The preflight creates no login, transaction, grant, token or send. It cannot
-join a group. After a match, start the normal `connect` flow for the same ID
+Neither check creates a login, transaction, grant, token, group join or send.
+After a match, start the normal `connect` flow for the same ID
 with scope `identity telegram.group_send`. The owner still chooses groups and
 approves sending. The picker rechecks live membership and clears old selections
 on retry. Cancellation posts `{"approve":false}` to the decision endpoint
 and returns `error=access_denied` with the original state to the registered
 callback. Consent and delivery each perform their own checks.
+
+#### Check each permitted group
+
+In v0.41.0, `POST /v1/telegram/group-memberships` accepts the same private
+request and [shared error handling](#check-eligibility-before-writer-consent)
+as `writer-eligibility`. The latter retains its v0.40.0 response shape.
+Choose one check per attempt. Use only the backend's verified owner ID and
+private binding. Never accept targets, usernames or invites from the caller.
+
+```http
+POST /v1/telegram/group-memberships HTTP/1.1
+Authorization: Basic <registered-backend-credentials>
+Content-Type: application/json
+
+{"telegram_user_id":"101","session_binding":"<private-43-character-binding>"}
+```
+
+HTTP 200 with `status: ok` includes one row per permitted supergroup (1–20),
+ordered lexicographically by typed `group_ref`. A failure limited to one target
+preserves other proven results. For example, only the first group qualifies
+for a separate writer handoff in this response.
+
+```json
+{
+  "status": "ok",
+  "complete": false,
+  "groups": [
+    {"group_ref": "supergroup:42", "membership": "member", "join_action": "none"},
+    {"group_ref": "supergroup:43", "membership": "not_member", "join_action": "manual"},
+    {"group_ref": "supergroup:44", "membership": "unavailable", "join_action": "manual", "reason": "unresolved_peer"}
+  ]
+}
+```
+
+| Membership | Reason | Join action | Backend action |
+| --- | --- | --- | --- |
+| `member` | Omitted | `none` | Membership is verified. Keep all consent and send checks. |
+| `not_member` | Omitted | `manual` | Nonmembership is verified. Offer a manual recheck after the owner acts independently. |
+| `unavailable` | `unresolved_peer`, `target_mismatch`, `access_denied` or `inconclusive` | `manual` | Verify the target and access independently. Never direct someone to join an unverified group. |
+| `unavailable` | `upstream_unavailable` or `timeout` | `none` | Retry the lookup later. |
+
+For `ok`, `complete` is true exactly when no row is `unavailable`. Reject
+duplicate references and inconsistent rows. Claim no matches only if every
+row is `not_member`. With no verified members and incomplete evidence,
+membership remains unknown. Replace the previous result on each check.
+No `join_action` value permits an automatic join.
+
+With a missing, mismatched, revoked or replaced binding, HTTP 200 returns
+`{"status":"connection_required","complete":false,"groups":[]}`. Offer a full
+retained sign-in. Omitting the binding, for example `{"telegram_user_id":"101"}`,
+produces this response without contacting Telegram. A malformed binding
+returns HTTP 400. A shared identity, policy, rate or deadline failure cannot
+produce partial results, even after a positive probe.
+
+#### Configure public group resolution
+
+Both checks work with existing direct-mode configuration and retained
+connections. No database migration is required. Upgrade the direct API before
+allowing the new private POST path or adding `group_usernames`. To improve
+resolution on fresh sessions, optionally add this map to a registered
+backend's entry in `telegram_auth.clients`. The following fictional entry
+pins one public username to an independently verified typed ID.
+
+```json
+{
+  "name": "Example backend",
+  "redirect_uri": "https://app.example.org/callback",
+  "secret_env": "EXAMPLE_CONNECTOR_CLIENT_SECRET",
+  "group_usernames": {"supergroup:42": "example_public_group"}
+}
+```
+
+Use up to 20 distinct canonical keys from this client's `hosted.group_text_clients`
+list. Supply unique bare usernames of 1–32 ASCII letters, digits or underscores,
+with no initial digit, `@`, URL or invite. The map never expands permissions.
+Only targets within the current `hosted.eligible_groups` ceiling are checked.
+Keep any private group out of the username map.
+
+For each configured target, the connector calls `contacts.resolveUsername`
+in the same retained session on every check. It requires a full, non-minimal
+supergroup matching the exact pinned ID and a usable session-local
+[peer reference](https://core.telegram.org/api/peers#access-hash) before
+calling `channels.getChannels` for that target. A renamed, reassigned or
+ambiguous username cannot redirect the lookup. Verify the pinned ID again
+before changing a username. Without a mapping, the connector attempts one
+targeted lookup using that account's cached reference or, if absent, the
+pinned ID without a stored access hash.
+For `group-memberships`, an unresolved peer, inaccessible private group or
+ambiguous reply leaves membership unavailable. The older `writer-eligibility`
+route preserves its v0.40.0 aggregate behavior for unmapped targets, including
+treating a private denial with a cached nonzero reference as ineligible. Use
+the new route for individual membership claims. Neither check scans dialogs,
+reads messages, imports invites or uses a bot or another account's access hash.
+
+Both checks verify the current retained generation, binding and live personal
+identity before and after probing. Budget one account token per identity check
+and per attempted Telegram lookup under one request deadline. Two targets
+require up to four tokens without usernames or six with both usernames pinned.
+The limiter refunds only unattempted checks. Smaller buckets may require a
+refill within the deadline. The bounded stderr queue emits best-effort
+`telegram_group_check` records with a fixed stage and outcome. An incomplete
+result reports the first unresolved stage without identifying the target.
+Keep identifiers, group names, usernames, credentials,
+headers, request and response bodies and raw upstream errors out of telemetry.
 
 #### Manage sending access
 
