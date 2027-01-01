@@ -11,6 +11,14 @@ The local changes let a pool update its home connection's existing timer and
 observe connection activity without exposing requests or responses. The
 standard interval is 60 seconds and the disconnect delay remains 75 seconds.
 
+Connector submits a bare `channels.joinChannel` once through `raw_invoke_in_dc`
+to bypass the pool's RPC retry policy. The sender also suppresses MTProto
+bad-message retransmission for that constructor, including container errors.
+The caller treats the dropped reply as uncertain and can only reconcile by
+reading membership. Do not wrap this RPC in another TL constructor. The
+loopback test `bad_message_recovery_never_resubmits_a_public_join` covers
+codes 16, 17 and 48 and checks ordinary read recovery on the same socket.
+
 ## Reviewing a refresh
 
 Export the approved commit into an empty temporary directory from a clean

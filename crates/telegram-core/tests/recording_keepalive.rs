@@ -77,6 +77,12 @@ impl mtp::Mtp for FixtureMtp {
         payload: &mut [u8],
     ) -> Result<Vec<mtp::Deserialization>, mtp::DeserializeError> {
         let result = match self.request.take() {
+            Some(msg_id) if payload.starts_with(b"bad!") => {
+                mtp::Deserialization::BadMessage(mtp::BadMessage {
+                    msg_id,
+                    code: i32::from_bytes(&payload[4..])?,
+                })
+            }
             Some(msg_id) => mtp::Deserialization::RpcError(mtp::RpcResultError {
                 msg_id,
                 error: tl::types::RpcError::from_bytes(payload)?,
@@ -258,6 +264,48 @@ async fn rpc_errors_are_categorized_before_retries_and_without_payloads() {
         assert!(matches!(events.try_recv(), Ok(Event::Write(_))));
         assert_eq!(events.try_recv(), Ok(Event::Read(read)));
         assert_eq!(events.try_recv(), Ok(expected));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bad_message_recovery_never_resubmits_a_public_join() {
+    use grammers_mtsender::InvocationError;
+
+    let bad_message = |code: i32| [*b"bad!", code.to_le_bytes()].concat();
+    for code in [16, 17, 48] {
+        let (mut sender, mut peer) = open(None).await;
+        let join = tl::functions::channels::JoinChannel {
+            channel: tl::types::InputChannel {
+                channel_id: 42,
+                access_hash: 71,
+            }
+            .into(),
+        };
+        let reject = async {
+            assert_eq!(&packet(&mut peer, true).await[20..], join.to_bytes());
+            deliver(&mut peer, bad_message(code)).await;
+            packet(&mut peer, false).await;
+            panic!("sender retried a public join on MTProto error {code}");
+        };
+        let result = io(async {
+            tokio::select! {
+                result = sender.invoke(&join) => result,
+                () = reject => unreachable!(),
+            }
+        })
+        .await;
+        assert!(matches!(result, Err(InvocationError::Dropped(_))));
+
+        // The same sender still recovers an ordinary read on the same signal.
+        let read = tl::functions::help::GetConfig {};
+        let retry = async {
+            for error in [code, 32] {
+                assert_eq!(&packet(&mut peer, false).await[20..], read.to_bytes());
+                deliver(&mut peer, bad_message(error)).await;
+            }
+        };
+        let ((), result) = io(async { tokio::join!(retry, sender.invoke(&read)) }).await;
+        assert!(matches!(result, Err(InvocationError::Dropped(_))));
     }
 }
 

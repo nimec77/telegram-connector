@@ -14,7 +14,7 @@ use grammers_mtproto::transport::Transport;
 use grammers_mtproto::{MAX_REQUEST_SIZE, mtp};
 use grammers_mtproto::{MsgId, authentication, connection};
 use grammers_session::updates::UpdatesLike;
-use grammers_tl_types::{self as tl, Deserializable, RemoteCall};
+use grammers_tl_types::{self as tl, Deserializable, Identifiable, RemoteCall};
 use tl::Serializable;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
@@ -495,7 +495,17 @@ impl<T: Transport, M: mtp::Mtp> Sender<T, M> {
                 RequestState::Sent(pair)
                     if pair.msg_id == bad_msg.msg_id || pair.container_msg_id == bad_msg.msg_id =>
                 {
-                    // TODO add a test to make sure we resend the request
+                    // Connector submits a bare channels.joinChannel under a one-use
+                    // authorization gate. Never reserialize it, even for a rejected
+                    // container, clock correction or salt change.
+                    let join = tl::functions::channels::JoinChannel::CONSTRUCTOR_ID;
+                    if self.requests[i].body.starts_with(&join.to_le_bytes()) {
+                        let req = self.requests.swap_remove(i);
+                        drop(req.result.send(Err(InvocationError::Dropped(
+                            "join response unavailable",
+                        ))));
+                        continue;
+                    }
                     if bad_msg.retryable() {
                         info!(
                             request = ?pair.msg_id,

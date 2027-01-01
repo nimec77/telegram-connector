@@ -32,6 +32,7 @@ mod ops_avatars;
 mod ops_groups;
 mod ops_history;
 mod ops_history_range;
+mod ops_joins;
 mod ops_media;
 mod ops_memberships;
 mod ops_message;
@@ -101,6 +102,7 @@ mod session_upgrade_tests;
 #[cfg(feature = "image-preview")]
 pub use ops_avatars::AuthorPhoto;
 pub use ops_groups::GroupMembership;
+pub use ops_joins::{JoinCheck, JoinResult, PublicJoin};
 pub use ops_memberships::MembershipEvidence;
 pub use qr_login::{DirectLogin, LoginStep};
 pub(crate) use resolve::username_to_resolve;

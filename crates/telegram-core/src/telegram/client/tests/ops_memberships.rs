@@ -15,13 +15,14 @@ fn resolve(peer: tl::enums::Peer, chats: Vec<tl::enums::Chat>) -> Result<PeerRef
     verified_reference(
         PeerId::channel(42).unwrap(),
         "Fixture_Alias",
-        tl::types::contacts::ResolvedPeer {
+        &tl::types::contacts::ResolvedPeer {
             peer,
             chats,
             users: vec![],
         }
         .into(),
     )
+    .map(|(peer, _)| peer)
 }
 
 #[test]

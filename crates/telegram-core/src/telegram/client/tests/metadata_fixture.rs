@@ -1,13 +1,14 @@
 //! Provider responses for offline hosted metadata route tests using a stalled sender.
-use super::TelegramClient;
 use super::raw_pager::HistoryFetch;
+use super::{JoinResult, TelegramClient};
 use crate::telegram::types::TranscriptionOutcome;
 use grammers_client::client::DialogIter;
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::{InvocationError, tl};
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 /// Scripted Telegram observations supplied to a stalled account.
@@ -21,6 +22,10 @@ pub struct MetadataFixture {
     pub transcription: Option<TranscriptionOutcome>,
     pub discovery: Option<tl::enums::contacts::Found>,
     pub group_probe: Option<Arc<GroupProbeGate>>,
+    /// Consume at most one result per authorized join enqueue.
+    pub join_results: Option<Arc<Mutex<VecDeque<JoinResult>>>>,
+    /// Flip the single target's next membership read to joined.
+    pub joined_after: Option<Arc<AtomicBool>>,
 }
 
 /// Pause one membership response while a concurrent owner mutation completes.
@@ -157,7 +162,7 @@ impl MetadataFixture {
         &self,
         peer: grammers_session::types::PeerId,
     ) -> tl::enums::messages::Chats {
-        let chats = self
+        let mut chats: Vec<_> = self
             .dialogs
             .iter()
             .filter(|row| match row {
@@ -167,6 +172,14 @@ impl MetadataFixture {
             })
             .cloned()
             .collect();
+        if let [tl::enums::Chat::Channel(group)] = chats.as_mut_slice()
+            && self
+                .joined_after
+                .as_ref()
+                .is_some_and(|joined| joined.load(Ordering::Acquire))
+        {
+            group.left = false;
+        }
         tl::types::messages::Chats { chats }.into()
     }
 }

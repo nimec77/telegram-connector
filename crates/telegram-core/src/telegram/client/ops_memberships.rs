@@ -56,16 +56,8 @@ impl TelegramClient {
         username: Option<&Username>,
         admit_membership: impl AsyncFnOnce() -> Result<(), Error>,
     ) -> Result<MembershipEvidence, Error> {
-        // Validate before converting to the SDK's encoded peer ID.
-        if !(1..=997_852_516_352).contains(&id) {
-            return Err(Error::InvalidInput("Invalid supergroup".into()));
-        }
-        let peer =
-            PeerId::channel(id).ok_or_else(|| Error::InvalidInput("Invalid supergroup".into()))?;
+        let peer = supergroup_id(id, username)?;
         let reference = if let Some(name) = username {
-            if !Username::is_valid_shape(name.as_str()) {
-                return Err(Error::InvalidInput("Invalid group username".into()));
-            }
             let reply = with_timeout(
                 "resolve_group_username",
                 self.timeouts.resolve_secs,
@@ -76,8 +68,8 @@ impl TelegramClient {
                 Ok(data) => data,
                 Err(error) => return classify(error, false),
             };
-            match verified_reference(peer, name.as_str(), resolved) {
-                Ok(reference) => reference,
+            match verified_reference(peer, name.as_str(), &resolved) {
+                Ok((reference, _)) => reference,
                 Err(evidence) => return Ok(evidence),
             }
         } else {
@@ -102,7 +94,7 @@ impl TelegramClient {
         }
     }
 
-    async fn resolve_group_name(
+    pub(super) async fn resolve_group_name(
         &self,
         name: &str,
     ) -> Result<tl::enums::contacts::ResolvedPeer, InvocationError> {
@@ -119,7 +111,7 @@ impl TelegramClient {
         .await
     }
 
-    async fn read_group(
+    pub(super) async fn read_group(
         &self,
         target: PeerRef,
     ) -> Result<tl::enums::messages::Chats, InvocationError> {
@@ -135,7 +127,21 @@ impl TelegramClient {
     }
 }
 
-fn classify(error: InvocationError, verified_peer: bool) -> Result<MembershipEvidence, Error> {
+pub(super) fn supergroup_id(id: i64, username: Option<&Username>) -> Result<PeerId, Error> {
+    // Validate before converting to the SDK's encoded peer ID.
+    if !(1..=997_852_516_352).contains(&id) {
+        return Err(Error::InvalidInput("Invalid supergroup".into()));
+    }
+    if username.is_some_and(|name| !Username::is_valid_shape(name.as_str())) {
+        return Err(Error::InvalidInput("Invalid group username".into()));
+    }
+    PeerId::channel(id).ok_or_else(|| Error::InvalidInput("Invalid supergroup".into()))
+}
+
+pub(super) fn classify(
+    error: InvocationError,
+    verified_peer: bool,
+) -> Result<MembershipEvidence, Error> {
     use MembershipEvidence as Evidence;
     match error {
         InvocationError::Rpc(r) if r.code == 401 || r.name == "AUTH_KEY_DUPLICATED" => {
@@ -172,7 +178,7 @@ fn classify(error: InvocationError, verified_peer: bool) -> Result<MembershipEvi
     }
 }
 
-fn matching_group<'a>(
+pub(super) fn matching_group<'a>(
     chats: &'a [tl::enums::Chat],
     peer: PeerId,
     name: Option<&str>,
@@ -216,13 +222,13 @@ fn matching_group<'a>(
     Ok(group)
 }
 
-fn verified_reference(
+pub(super) fn verified_reference<'a>(
     peer: PeerId,
     name: &str,
-    resolved: tl::enums::contacts::ResolvedPeer,
-) -> Result<PeerRef, MembershipEvidence> {
+    resolved: &'a tl::enums::contacts::ResolvedPeer,
+) -> Result<(PeerRef, &'a tl::types::Channel), MembershipEvidence> {
     let tl::enums::contacts::ResolvedPeer::Peer(row) = resolved;
-    if !matches!(row.peer, tl::enums::Peer::Channel(c) if Some(c.channel_id) == peer.bare_id()) {
+    if !matches!(&row.peer, tl::enums::Peer::Channel(c) if Some(c.channel_id) == peer.bare_id()) {
         return Err(MembershipEvidence::TargetMismatch);
     }
     let group = matching_group(&row.chats, peer, Some(name))?;
@@ -230,10 +236,13 @@ fn verified_reference(
         .access_hash
         .filter(|h| *h != 0)
         .ok_or(MembershipEvidence::UnresolvedPeer)?;
-    Ok(PeerRef {
-        id: peer,
-        auth: PeerAuth::from_hash(hash),
-    })
+    Ok((
+        PeerRef {
+            id: peer,
+            auth: PeerAuth::from_hash(hash),
+        },
+        group,
+    ))
 }
 
 fn observe(
