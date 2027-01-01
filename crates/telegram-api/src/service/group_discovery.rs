@@ -147,7 +147,7 @@ async fn readable_groups(
         let mut tokens =
             ProbeTokens::reserve(lease.limiter(), batch.len() as u32, index != 0, deadline).await?;
         for (group, name, epoch) in batch {
-            tokens.unused -= 1;
+            tokens.consume();
             let Some(title) = joined_title(lease, *group).await? else {
                 continue;
             };
@@ -214,13 +214,13 @@ async fn joined_title(
 
 // Reserve the whole batch so retrying at Retry-After can make progress.
 // Cancellation or an early error pays only for checks that were attempted.
-struct ProbeTokens<'a> {
+pub(super) struct ProbeTokens<'a> {
     limiter: &'a RateLimiter,
     unused: u32,
 }
 
 impl<'a> ProbeTokens<'a> {
-    async fn reserve(
+    pub(super) async fn reserve(
         limiter: &'a RateLimiter,
         count: u32,
         continuation: bool,
@@ -250,6 +250,11 @@ impl<'a> ProbeTokens<'a> {
             limiter,
             unused: count,
         })
+    }
+
+    /// Charge one attempted lookup. Drop refunds only the unattempted suffix.
+    pub(super) fn consume(&mut self) {
+        self.unused -= 1;
     }
 }
 

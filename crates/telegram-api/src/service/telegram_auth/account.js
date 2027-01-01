@@ -11,11 +11,12 @@
       retain: 'Сохранить подключение',
       replacement: 'Замена завершит старый сеанс и удалит все разрешения приложений. Их придётся выдать заново.',
       replace: 'Заменить сеанс и удалить разрешения',
-      'group-title': 'Выберите группы',
+      'group-title': 'Группы для отправки',
       'group-note': 'Приложение сможет отправлять текст от вашего имени. Новый выбор заменит прежний список. Для неотмеченных групп доступ будет отозван.',
+      'check-groups': 'Проверить группы снова',
       deny: 'Отказать',
       'disconnect-title': 'Право на отправку сообщений',
-      'disconnect-note': 'После отзыва права на отправку вы останетесь в системе на сайтах, которым разрешили проверять этот сеанс. Чтобы выйти, отключите Telegram ниже или завершите сеанс в Telegram в разделе «Настройки → Устройства».',
+      'disconnect-note': 'Отзыв права на отправку сохраняет вход на сайты. Приложения по-прежнему смогут проверять сеанс и участие в доступных им группах. Чтобы выйти, отключите Telegram ниже или завершите сеанс в Telegram в разделе «Настройки → Устройства».',
       'unlink-title': 'Отключить Telegram',
       'unlink-note': 'Все приложения потеряют доступ. Проверьте в Telegram раздел «Настройки → Устройства» и завершите сеанс, если он остался активным.',
       unlink: 'Удалить все разрешения и отключить Telegram',
@@ -26,6 +27,7 @@
       el(id).setAttribute('lang', 'ru');
     }
     el('groups').setAttribute('aria-label', 'Доступные группы');
+    el('picker').setAttribute('lang', 'ru');
   }
   const login = '/v1/telegram/login';
   const grantPath = id => '/v1/account/group-send-grants/' + encodeURIComponent(id);
@@ -43,16 +45,25 @@
     show('scan', false);
   }
 
+  function clearPicker() {
+    grant = undefined;
+    choices = [];
+    el('groups').replaceChildren();
+    write('selection', '');
+    show('picker', false);
+    show('approve', true);
+    el('approve').disabled = true;
+  }
+
   function clearView() {
     clearQr();
-    session = grant = undefined;
-    choices = [];
-    el('approve').disabled = true;
+    clearPicker();
+    session = undefined;
     for (const id of ['phone', 'code', 'password']) el(id).value = '';
-    for (const id of ['app', 'identity', 'error', 'status', 'selection']) write(id, '');
-    for (const id of ['clients', 'groups']) el(id).replaceChildren();
+    for (const id of ['app', 'identity', 'error', 'status']) write(id, '');
+    el('clients').replaceChildren();
     for (const id of ['ready', 'code-form', 'password-form', 'safety', 'verified', 'consent',
-      'request', 'replace', 'replacement', 'retry', 'logout', 'cancel', 'manage', 'picker']) show(id, false);
+      'request', 'replace', 'replacement', 'retry', 'logout', 'cancel', 'manage']) show(id, false);
   }
 
   function leave(url) {
@@ -65,11 +76,11 @@
   async function api(path, method = 'GET', body) {
     const request = controller;
     const headers = {};
-    if (method !== 'GET') {
+    if (method !== 'GET' || path === '/v1/account/groups' || path.startsWith('/v1/account/group-send-grants/')) {
       if (!session?.csrf_token) throw {status:401};
       headers['X-CSRF-Token'] = session.csrf_token;
-      headers['Content-Type'] = 'application/json';
     }
+    if (method !== 'GET') headers['Content-Type'] = 'application/json';
     const timeout = setTimeout(() => request.abort(), 35000);
     try {
       // Fetch §3.2 would send Origin: null for a no-referrer POST in same-origin mode.
@@ -80,6 +91,7 @@
         body: body === undefined ? undefined : JSON.stringify(body),
       });
       if (!response.ok) throw {status:response.status, wait:Number(response.headers.get('Retry-After'))};
+      if (method === 'GET' && response.status !== 200) throw {status:503};
       const data = response.status === 204 ? null : await response.json();
       if (request.signal.aborted) throw {status:504};
       return data;
@@ -104,8 +116,7 @@
       if (error?.status === 401) clearView();
       write('status', '');
       clearQr();
-      grant = undefined;
-      el('approve').disabled = true;
+      clearPicker();
       const wait = Number.isSafeInteger(error?.wait) && error.wait > 0 ? error.wait + ' seconds' : 'a moment';
       write('error', ({
         400:'Check your input and try again.',
@@ -154,10 +165,20 @@
     poll = setTimeout(refresh, Math.max(600, Math.min(ms, 2000)));
   }
 
+  function validGroupRefs(refs) {
+    if (!Array.isArray(refs) || refs.length > 20 || new Set(refs).size !== refs.length) return false;
+    return refs.every(ref => {
+      const match = typeof ref === 'string' && /^supergroup:([1-9][0-9]{0,11})$/.exec(ref);
+      return match && Number(match[1]) <= 997_852_516_352;
+    });
+  }
+
   async function currentGrant(id) {
     const current = await api(grantPath(id));
-    if (!current.generation || current.generation !== session.generation ||
-        !Number.isSafeInteger(current.revision) || current.revision < 0) throw {status:409};
+    if (typeof current?.generation !== 'string' || !current.generation.trim() ||
+        !Number.isSafeInteger(current.revision) || current.revision < 0 ||
+        !validGroupRefs(current.group_refs)) throw {status:503};
+    if (current.generation !== session.generation) throw {status:409};
     return {generation:current.generation, expected_revision:current.revision};
   }
 
@@ -166,38 +187,77 @@
   }
 
   function updateSelection() {
+    if (!grant) return;
     const count = selected().length;
-    el('approve').disabled = !grant || !count || count > 20;
-    if (russian) {
-      write('selection', choices.length ? 'Выбрано групп — ' + count + ' из ' + choices.length + '. Максимум 20.' : 'Нет доступных групп.');
-      return;
-    }
-    write('selection', choices.length ? count + ' selected. Choose up to 20 groups.' : 'No groups are available.');
+    el('approve').disabled = !count || count > 20;
+    write('selection', russian ? 'Выбрано групп — ' + count + ' из ' + choices.length + '. Максимум 20.'
+      : count + ' selected. Choose up to 20 groups.');
   }
 
-  async function pickGroups() {
-    const current = await currentGrant(session.client_id);
-    const data = await api('/v1/account/groups');
-    if (data.generation && data.generation !== current.generation) throw {status:409};
-    for (const group of data.groups) {
-      const label = document.createElement('label');
-      const box = document.createElement('input');
-      box.type = 'checkbox';
-      box.value = group.group_ref;
-      box.checked = false;
-      box.onchange = updateSelection;
+  // Accept only the direct consent response, never the broader owner directory.
+  function validGroups(data) {
+    return Array.isArray(data?.groups) && Object.keys(data).length === 1 && data.groups.length <= 20 &&
+      data.groups.every(group => typeof group?.name === 'string' && Object.keys(group).length === 2) &&
+      validGroupRefs(data.groups.map(group => group.group_ref));
+  }
+
+  function addGroup(group) {
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.value = group.group_ref;
+    box.checked = false;
+    box.onchange = updateSelection;
+    label.append(box);
+    if (group.name.trim()) {
       const name = document.createElement('span');
       name.dir = 'auto';
       name.textContent = group.name;
-      const ref = document.createElement('code');
-      ref.textContent = group.group_ref;
-      label.append(box, name, ref);
-      el('groups').append(label);
-      choices.push(box);
+      label.append(name);
     }
-    grant = current;
-    updateSelection();
+    const ref = document.createElement('code');
+    ref.textContent = group.group_ref;
+    label.append(ref);
+    el('groups').append(label);
+    choices.push(box);
+  }
+
+  async function pickGroups() {
+    const request = controller;
+    clearPicker();
     show('picker', true);
+    show('group-note', false);
+    show('approve', false);
+    el('check-groups').disabled = true;
+    write('selection', russian ? 'Проверяем группы в Telegram…' : 'Checking your Telegram groups…');
+    try {
+      const current = await currentGrant(session.client_id);
+      if (request !== controller) return;
+      const data = await api('/v1/account/groups');
+      if (request !== controller) return;
+      if (data?.generation && data.generation !== current.generation) throw {status:409};
+      if (!validGroups(data)) throw {status:503};
+      if (!data.groups.length) {
+        write('selection', russian
+          ? 'Для этого аккаунта не найдено подходящих групп. Если вступите в такую группу в Telegram, проверьте список снова.'
+          : 'No matching groups were found for this account. If you join a supported group in Telegram, check again here.');
+        return;
+      }
+      data.groups.forEach(addGroup);
+      grant = current;
+      updateSelection();
+      show('group-note', true);
+      show('approve', true);
+    } catch (error) {
+      if (request !== controller) return;
+      if ([401, 403, 409].includes(error?.status)) throw error;
+      const wait = Number.isSafeInteger(error?.wait) && error.wait > 0 ? error.wait : 0;
+      write('selection', russian
+        ? 'Не удалось проверить группы в Telegram. ' + (wait ? 'Повторите через ' + wait + ' с.' : 'Попробуйте позже.')
+        : 'We couldn’t check your Telegram groups. ' + (wait ? 'Please wait ' + wait + ' seconds.' : 'Try again in a moment.'));
+    } finally {
+      if (request === controller) el('check-groups').disabled = false;
+    }
   }
 
   async function manageApps() {
@@ -242,8 +302,8 @@
     }
     if (app && persistent) {
       write('rights', russian
-        ? 'Приложение получит ваш Telegram ID и сможет проверять, активен ли сеанс, без права отправлять сообщения.'
-        : 'The app will receive your Telegram ID and can check whether this session is active. This grants no permission to send messages.');
+        ? 'Приложение получит ваш Telegram ID и сможет проверять, активен ли сеанс. Если для приложения включена отправка, оно также сможет узнать, в каких из поддерживаемых групп вы состоите. Вход выполняется без права отправлять сообщения.'
+        : 'The app will receive your Telegram ID and can check whether this session is active. If sending is enabled for the app, it can also check which supported groups you belong to. This grants no permission to send messages.');
     }
     show('ready', view.step === 'ready');
     show('code-form', view.step === 'code');
@@ -264,6 +324,8 @@
       return;
     }
     show('consent', true);
+    write('deny', writer ? (russian ? 'Отменить и вернуться в приложение' : 'Cancel and return to app')
+      : (russian ? 'Отказать' : 'Deny request'));
     write('approve', writer ? 'Approve selected groups' : 'Share my Telegram ID');
     write('consent-note', writer ? 'You must keep a connection before choosing groups.'
       : view.retained ? 'Your existing connection will stay active.' : 'This temporary session will be retired after sign-in.');
@@ -349,6 +411,9 @@
   el('start-qr').onclick = () => start(login, {method:'qr'});
   el('retain').onclick = () => keep(false);
   el('replace').onclick = () => keep(true);
+  el('check-groups').onclick = () => {
+    if (!el('picker').hidden && !el('check-groups').disabled) return run(pickGroups);
+  };
   el('approve').onclick = () => decide(true);
   el('deny').onclick = () => decide(false);
   el('cancel').onclick = () => remove(login);

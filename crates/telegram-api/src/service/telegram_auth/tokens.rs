@@ -171,6 +171,22 @@ async fn login_binding(
     Ok(Some(URL_SAFE_NO_PAD.encode(digest(&seed))))
 }
 
+/// Match a retained connection locally, without verifying or revoking a login.
+pub(super) async fn bound_generation(
+    hosted: &Hosted,
+    client: &str,
+    subject: &str,
+    binding: &str,
+) -> Result<Option<AccountGeneration>, ApiError> {
+    let Some(generation) = hosted.store.active(DIRECT_ISSUER, subject).await? else {
+        return Ok(None);
+    };
+    let matched = login_binding(hosted, client, generation.id())
+        .await?
+        .is_some_and(|expected| same_token(&expected, binding));
+    Ok(matched.then_some(generation))
+}
+
 pub(super) async fn session_status(
     hosted: &Hosted,
     client: &str,
@@ -178,19 +194,9 @@ pub(super) async fn session_status(
     binding: &str,
     verify: impl AsyncFnOnce(&Hosted, &str, &AccountGeneration) -> Result<bool, ApiError>,
 ) -> Result<bool, ApiError> {
-    let Some(generation) = hosted.store.active(DIRECT_ISSUER, subject).await? else {
+    let Some(generation) = bound_generation(hosted, client, subject, binding).await? else {
         return Ok(false);
     };
-    let matches = async || {
-        Ok::<_, ApiError>(
-            login_binding(hosted, client, generation.id())
-                .await?
-                .is_some_and(|expected| same_token(&expected, binding)),
-        )
-    };
-    if !matches().await? {
-        return Ok(false);
-    }
     // No database or transition lock spans the live self lookup. Temporary
     // transport failures leave the binding intact for a later check.
     let status = verify(hosted, subject, &generation).await;
@@ -211,7 +217,11 @@ pub(super) async fn session_status(
     }
     // Unlink can also cancel account opening. Report the lost binding even
     // when the live lookup failed, and preserve errors for a current binding.
-    if !matches().await? {
+    if bound_generation(hosted, client, subject, binding)
+        .await?
+        .as_ref()
+        != Some(&generation)
+    {
         return Ok(false);
     }
     status

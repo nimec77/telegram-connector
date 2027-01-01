@@ -1,5 +1,7 @@
 //! Actual HTTP handoff over numeric loopback. Only Telegram and directory I/O are replaced.
 
+mod eligibility;
+
 use super::login::{Action, Session, Start};
 use super::*;
 use crate::identity::{DIRECT_ISSUER, unix_now};
@@ -109,12 +111,21 @@ impl Server {
     }
 
     async fn with_directory(enabled: bool, open: login::Open, groups: &[&str]) -> Self {
+        Self::with_clients(enabled, open, groups, &[]).await
+    }
+
+    async fn with_clients(
+        enabled: bool,
+        open: login::Open,
+        groups: &[&str],
+        other: &[&str],
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config: HostedConfig = serde_json::from_value(json!({
             "data_root":root.path(),"telegram":{"api_id":1,"api_hash":"fictional"},
             "registered_clients":["app","other"], "sending_enabled":enabled,
             "eligible_groups":groups,
-            "group_text_clients":{"app":["supergroup:42","supergroup:43"],"other":[]}
+            "group_text_clients":{"app":["supergroup:42","supergroup:43"],"other":other}
         }))
         .unwrap();
         if enabled {
@@ -597,6 +608,11 @@ async fn explicit_retention_grant_and_unlink_have_distinct_effects() {
     .await;
     let generation = &view["generation"];
     assert!(generation.is_string());
+    let csrf = std::mem::replace(&mut browser.csrf, fresh());
+    for route in ["/v1/account/groups", "/v1/account/group-send-grants/app"] {
+        assert_eq!(browser.get(route).await.status(), 403, "stale picker tab");
+    }
+    browser.csrf = csrf;
     let path = "/v1/account/group-send-grants/app";
     assert_eq!(body(browser.get(path).await).await["revision"], 0);
     let grant =
@@ -812,7 +828,7 @@ async fn failure_before_first_rpc_never_creates_a_remote_logout_job() {
 #[tokio::test]
 async fn basic_endpoints_advertise_the_right_challenge() {
     let server = Server::new(false).await;
-    for op in ["transactions", "token", "revoke"] {
+    for op in ["transactions", "token", "revoke", "writer-eligibility"] {
         let response = server
             .http
             .post(format!("{}/v1/telegram/{op}", server.url))
@@ -854,6 +870,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "explicit_retention_grant_and_unlink_have_distinct_effects",
             "expired_code_and_logged_out_browser_cannot_restore_a_connection",
             "persistent_login_requires_consent_and_follows_one_generation",
+            "eligibility_reports_only_proven_matches_without_granting_anything",
         ])
         .env("RUST_LOG", "trace")
         .output()
@@ -866,7 +883,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
         .trim_end()
         .rsplit_once('\n')
         .expect("child test summary");
-    assert!(summary.starts_with("test result: ok. 5 passed;"));
+    assert!(summary.starts_with("test result: ok. 6 passed;"));
     for text in [stderr.as_ref(), diagnostics] {
         for secret in [
             SECRET,
@@ -883,6 +900,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "refresh_token",
             "session_binding",
             "supergroup:42",
+            "private title",
             "urn:telegram-connector",
             "code_verifier",
             "authorization_code",

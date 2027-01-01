@@ -8,8 +8,9 @@ use crate::contracts::{
     ErrorCode, GroupSendGrant, ReplaceGroupSendGrant, Scope, SessionInfo, SessionKind,
 };
 use crate::identity::DIRECT_ISSUER;
-use crate::service::accounts::{self, AccountInfo};
+use crate::service::accounts::{self, AccountInfo, ActiveAccount};
 use crate::service::http_error::from_telegram;
+use crate::service::registry::AccountLease;
 use crate::service::{AccountGeneration, json_error, request_deadline};
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -57,6 +58,14 @@ pub(super) async fn live_owner(
         .open_account(DIRECT_ISSUER, subject, generation, &context)
         .await?;
     lease.limiter().acquire(1).await.map_err(from_telegram)?;
+    verify_admitted_owner(&lease, subject).await
+}
+
+/// The caller has charged this self lookup individually or as part of a batch.
+pub(super) async fn verify_admitted_owner(
+    lease: &AccountLease<ActiveAccount>,
+    subject: &str,
+) -> Result<bool, ApiError> {
     match lease.client().client.personal_account_id().await {
         Ok(id) => Ok(id.to_string() == subject),
         Err(telegram_core::error::Error::Auth(_)) => Ok(false),
@@ -194,7 +203,7 @@ pub(super) async fn grant(
     Path(client): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<GroupSendGrant>, ApiError> {
-    let slot = state.direct()?.slot(&headers, false)?;
+    let slot = state.direct()?.picker_slot(&headers)?;
     let hosted = state.hosted()?;
     if !hosted.config.group_text_clients.contains_key(&client) {
         return Err(ApiError::new(ErrorCode::UnavailableResource));
@@ -299,7 +308,7 @@ pub(super) async fn groups(
     State(state): State<Arc<ServiceState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let slot = state.direct()?.slot(&headers, false)?;
+    let slot = state.direct()?.picker_slot(&headers)?;
     let flow = slot.flow.try_lock().map_err(|_| conflict())?;
     let generation = flow.retained()?;
     let request = flow

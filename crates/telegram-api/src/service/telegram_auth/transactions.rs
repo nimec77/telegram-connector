@@ -53,12 +53,12 @@ fn digest(value: &str) -> [u8; 32] {
     Sha256::digest(value.as_bytes()).into()
 }
 
-fn opaque(value: &str) -> bool {
+pub(super) fn opaque(value: &str) -> bool {
     value.len() == 43 && URL_SAFE_NO_PAD.decode(value).is_ok_and(|b| b.len() == 32)
 }
 
 impl Direct {
-    fn authenticate(&self, headers: &HeaderMap) -> Result<String, ApiError> {
+    pub(super) fn authenticate(&self, headers: &HeaderMap) -> Result<String, ApiError> {
         if headers.contains_key(header::COOKIE) || headers.contains_key(header::ORIGIN) {
             return Err(unauthenticated());
         }

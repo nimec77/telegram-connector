@@ -1,6 +1,7 @@
 //! Separate trust boundary for a first-party Telegram client and restricted backends.
 
 mod browser;
+mod eligibility;
 mod login;
 mod owner;
 pub(super) mod store;
@@ -23,6 +24,7 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 const OWNER: &str = "telegram-owner";
+pub(super) const ELIGIBILITY_PATH: &str = "/v1/telegram/writer-eligibility";
 
 /// Confidential backends and the canonical origin of the direct-mode account UI.
 #[derive(Deserialize)]
@@ -246,6 +248,7 @@ pub(super) fn router(state: Arc<ServiceState>) -> Router {
         )
         .route("/auth/telegram/start", get(transactions::start))
         .route("/v1/telegram/transactions", post(transactions::create))
+        .route(ELIGIBILITY_PATH, post(eligibility::check))
         .route(
             "/v1/telegram/login",
             get(login::inspect)

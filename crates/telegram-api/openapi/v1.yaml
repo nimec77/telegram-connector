@@ -130,6 +130,62 @@ paths:
           $ref: "#/components/responses/Throttled"
         "503":
           $ref: "#/components/responses/Unavailable"
+  /v1/telegram/writer-eligibility:
+    post:
+      operationId: checkTelegramWriterEligibility
+      summary: Check the signed-in owner's eligible supergroups before requesting writer consent
+      description: |
+        Telegram mode only. Allow this route only on the private backend proxy. Derive the ID
+        and binding from the backend's verified session. Never forward browser credentials.
+        Only the authenticated client's configured supergroups within the deployment ceiling
+        are checked, with a live personal identity check before and after the probes.
+        This operation starts no handoff, grants no rights and sends no messages.
+        Only eligible may lead to a separate writer handoff. Never treat unknown or an HTTP
+        error as proof that the person belongs to no supported group.
+      security:
+        - TelegramBackend: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TelegramWriterEligibilityRequest'}
+      responses:
+        '200':
+          description: |
+            Eligible lists only verified matches. If complete is false, other memberships are
+            unresolved. None requires complete negative evidence. Retry unknown later.
+            Connection_required covers missing, mismatched, revoked or replaced connections.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TelegramWriterEligibility'}
+              examples:
+                matched:
+                  value: {status: eligible, group_refs: ['supergroup:42', 'supergroup:43'], complete: true}
+                partial:
+                  value: {status: eligible, group_refs: ['supergroup:42'], complete: false}
+                empty:
+                  value: {status: none, group_refs: [], complete: true}
+                unresolved:
+                  value: {status: unknown, group_refs: [], complete: false}
+                missing:
+                  value: {status: connection_required, group_refs: [], complete: false}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403':
+          description: Sending is disabled or no supergroups are permitted for the client.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '413': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '504':
+          description: The account or membership check exceeded its deadline. Retry later.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+              example: {error: {code: timeout}}
+        default: {$ref: '#/components/responses/Error'}
   /v1/telegram/transactions:
     post:
       operationId: createTelegramTransaction
@@ -667,7 +723,9 @@ paths:
       description: |
         Requires a same-origin owner session. In OIDC mode use telegram.link and optional pagination.
         In Telegram mode omit the query. A retained owner with a bound writer request sees only the
-        joined supergroups allowed for that client. Listing groups never starts recording.
+        joined supergroups allowed for that client. The direct picker sends its current
+        X-CSRF-Token on group and grant reads to detect an owner cookie change between tabs.
+        Listing groups never starts recording.
       security:
         - BrowserSession: []
         - TelegramOwner: []
@@ -2794,6 +2852,38 @@ components:
       type: string
       pattern: '^[1-9][0-9]{0,18}$'
       description: Canonical positive decimal Telegram user ID verified by the personal client.
+    TelegramWriterEligibilityRequest:
+      type: object
+      additionalProperties: false
+      required: [telegram_user_id]
+      properties:
+        telegram_user_id: {$ref: '#/components/schemas/TelegramUserId'}
+        session_binding:
+          $ref: '#/components/schemas/TelegramSecret'
+          writeOnly: true
+          description: |
+            The same backend's persistent identity binding. Omission returns connection_required
+            without consulting Telegram. A malformed value is a bad request.
+    TelegramWriterEligibility:
+      type: object
+      additionalProperties: false
+      required: [status, group_refs, complete]
+      properties:
+        status: {type: string, enum: [eligible, none, unknown, connection_required]}
+        group_refs: {$ref: '#/components/schemas/GroupSendRefs'}
+        complete: {type: boolean}
+      oneOf:
+        - properties:
+            status: {const: eligible}
+            group_refs: {minItems: 1}
+        - properties:
+            status: {const: none}
+            group_refs: {maxItems: 0}
+            complete: {const: true}
+        - properties:
+            status: {enum: [unknown, connection_required]}
+            group_refs: {maxItems: 0}
+            complete: {const: false}
     TelegramRequestedScope:
       type: string
       enum: [identity, 'identity telegram.group_send']
@@ -2858,7 +2948,9 @@ components:
         sending_enabled: {type: boolean, const: false}
         session_binding:
           $ref: '#/components/schemas/TelegramSecret'
-          description: Only for approved persistent sign-in. Permits a session_status check by this backend.
+          description: |
+            Only for approved persistent sign-in. Permits session_status and, for an enabled
+            writer backend, scoped membership checks through /v1/telegram/writer-eligibility.
       examples:
         - {telegram_user_id: '101', scope: identity, group_refs: [], sending_enabled: false}
     TelegramWriterTokens:
