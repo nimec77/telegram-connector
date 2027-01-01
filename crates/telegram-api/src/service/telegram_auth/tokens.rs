@@ -193,9 +193,9 @@ pub(super) async fn session_status(
     }
     // No database or transition lock spans the live self lookup. Temporary
     // transport failures leave the binding intact for a later check.
-    let active = verify(hosted, subject, &generation).await?;
+    let status = verify(hosted, subject, &generation).await;
     let _transition = hosted.transition.lock().await;
-    if !active {
+    if matches!(status, Ok(false)) {
         hosted
             .store
             .db
@@ -209,8 +209,12 @@ pub(super) async fn session_status(
             .map_err(db_failure)?;
         return Ok(false);
     }
-    // An unlink or replacement while the lookup was in flight wins.
-    matches().await
+    // Unlink can also cancel account opening. Report the lost binding even
+    // when the live lookup failed, and preserve errors for a current binding.
+    if !matches().await? {
+        return Ok(false);
+    }
+    status
 }
 
 #[derive(Serialize)]

@@ -338,6 +338,79 @@ impl Browser<'_> {
 }
 
 #[tokio::test]
+async fn persistent_login_requires_one_preference_and_identity_sign_in() {
+    let server = Server::new(true).await;
+    let mut request = json!({
+        "purpose":"sign_in", "scope":"identity", "redirect_uri":CALLBACK,
+        "state":fresh(), "code_challenge":fresh(), "code_challenge_method":"S256"
+    });
+    let create = |value: &str| server.backend("transactions").header("Prefer", value);
+    for invalid in [
+        create("respond-async"),
+        create("persistent-session, respond-async"),
+        create("persistent-session").header("Prefer", "persistent-session"),
+    ] {
+        assert_eq!(invalid.json(&request).send().await.unwrap().status(), 400);
+    }
+    let persistent = |body: &Value| create("persistent-session").json(body).send();
+    request["scope"] = json!(transactions::WRITER);
+    assert_eq!(persistent(&request).await.unwrap().status(), 400);
+    request["scope"] = json!("identity");
+    request["purpose"] = json!("connect");
+    request["expected_telegram_user_id"] = json!("101");
+    assert_eq!(persistent(&request).await.unwrap().status(), 400);
+    // Rejecting the preference must not consume the client's state.
+    assert_eq!(
+        server
+            .backend("transactions")
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+}
+
+#[tokio::test]
+async fn persistent_login_status_requires_an_exact_private_form() {
+    let server = Server::new(false).await;
+    let binding = fresh();
+    let form = [
+        ("grant_type", "session_status"),
+        ("telegram_user_id", "101"),
+        ("session_binding", binding.as_str()),
+    ];
+    let check = |fields: &[(&str, &str)]| server.backend("token").form(fields);
+    for (name, value) in [("Origin", ORIGIN), ("Cookie", "session=browser")] {
+        assert_eq!(
+            check(&form)
+                .header(name, value)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    let [grant, user, proof] = form;
+    for invalid in [
+        &[grant, user][..],
+        &[grant, user, ("session_binding", "invalid")],
+        &[grant, ("telegram_user_id", "01"), proof],
+        &[grant, user, proof, proof],
+        &[grant, user, proof, ("refresh_token", &binding)],
+        &[grant, user, proof, ("extra", "field")],
+    ] {
+        assert_eq!(check(invalid).send().await.unwrap().status(), 400);
+    }
+    assert_eq!(
+        body(check(&form).send().await.unwrap()).await,
+        json!({"active":false})
+    );
+}
+
+#[tokio::test]
 async fn persistent_login_requires_consent_and_follows_one_generation() {
     let server = Server::new(false).await;
     let mut browser = server.start(None, "identity", true).await;
@@ -780,6 +853,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "foreign_qr_does_not_disclose_or_link_and_cancel_invalidates_attempt",
             "explicit_retention_grant_and_unlink_have_distinct_effects",
             "expired_code_and_logged_out_browser_cannot_restore_a_connection",
+            "persistent_login_requires_consent_and_follows_one_generation",
         ])
         .env("RUST_LOG", "trace")
         .output()
@@ -792,7 +866,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
         .trim_end()
         .rsplit_once('\n')
         .expect("child test summary");
-    assert!(summary.starts_with("test result: ok. 4 passed;"));
+    assert!(summary.starts_with("test result: ok. 5 passed;"));
     for text in [stderr.as_ref(), diagnostics] {
         for secret in [
             SECRET,
@@ -807,6 +881,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "telegram_user_id",
             "access_token",
             "refresh_token",
+            "session_binding",
             "supergroup:42",
             "urn:telegram-connector",
             "code_verifier",
