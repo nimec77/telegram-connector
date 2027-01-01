@@ -13,6 +13,7 @@ use tokio::sync::Mutex;
 pub(super) const LINK_RETENTION_SECONDS: u64 = 86_400;
 const SESSION_FILE: &str = "session.db";
 const DIRECT_MARKER: &str = "telegram-direct.v1";
+const JOIN_MARKER: &str = "telegram-joins.v1";
 
 const SCHEMA: &str = "
 BEGIN IMMEDIATE;
@@ -179,24 +180,36 @@ enum StoreMode {
     Direct,
 }
 
+fn marker_present(root: &Path, name: &str) -> Result<bool, StorageError> {
+    match fs::symlink_metadata(root.join(name)) {
+        Ok(entry) if entry.is_file() && entry.len() == 0 => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(StorageError::Unavailable),
+    }
+}
+
+fn persist_marker(root: &Path, name: &str) -> Result<(), StorageError> {
+    let unavailable = |_| StorageError::Unavailable;
+    let file = tempfile::NamedTempFile::new_in(root).map_err(unavailable)?;
+    file.as_file().sync_all().map_err(unavailable)?;
+    file.persist_noclobber(root.join(name))
+        .map_err(|_| StorageError::Unavailable)?;
+    #[cfg(unix)]
+    File::open(root)
+        .and_then(|directory| directory.sync_all())
+        .map_err(unavailable)?;
+    Ok(())
+}
+
 impl StoreMode {
     // Run under the root lock, before creating accounts.db or touching old sessions.
     // The marker also protects a partially initialized root or a missing database.
     fn claim_root(self, root: &Path) -> Result<bool, StorageError> {
-        let marker = root.join(DIRECT_MARKER);
-        match fs::symlink_metadata(&marker) {
-            Ok(entry) => {
-                if self != Self::Direct
-                    || !entry.is_file()
-                    || entry.len() != 0
-                    || !root.join("accounts.db").is_file()
-                {
-                    return Err(StorageError::Unavailable);
-                }
-                return Ok(false);
+        if marker_present(root, DIRECT_MARKER)? {
+            if self != Self::Direct || !root.join("accounts.db").is_file() {
+                return Err(StorageError::Unavailable);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(StorageError::Unavailable),
+            return Ok(false);
         }
         if self != Self::Direct {
             return Ok(false);
@@ -207,14 +220,7 @@ impl StoreMode {
                 return Err(StorageError::Unavailable);
             }
         }
-        let file = tempfile::NamedTempFile::new_in(root).map_err(unavailable)?;
-        file.as_file().sync_all().map_err(unavailable)?;
-        file.persist_noclobber(marker)
-            .map_err(|_| StorageError::Unavailable)?;
-        #[cfg(unix)]
-        File::open(root)
-            .and_then(|directory| directory.sync_all())
-            .map_err(unavailable)?;
+        persist_marker(root, DIRECT_MARKER)?;
         Ok(true)
     }
 }
@@ -273,6 +279,10 @@ impl AccountStore {
             .parent()
             .ok_or(StorageError::Unavailable)?
             .to_owned();
+        let has_join_marker = marker_present(&root, JOIN_MARKER)?;
+        if has_join_marker && mode != StoreMode::Direct {
+            return Err(StorageError::Unavailable);
+        }
         let fresh_direct = mode.claim_root(&root)?;
         let path = prepare_private_database(&root.join("accounts.db"))
             .await
@@ -297,7 +307,9 @@ impl AccountStore {
         drop(rows);
         match (mode, fresh_direct, version) {
             (StoreMode::Direct, true, 0) => {}
-            (StoreMode::Direct, false, 5) => super::telegram_auth::store::validate(&db).await?,
+            (StoreMode::Direct, false, 5 | 6) if has_join_marker == (version == 6) => {
+                super::telegram_auth::store::validate(&db).await?;
+            }
             (StoreMode::Reader | StoreMode::Writer, false, 0..=4) => {}
             _ => return Err(StorageError::Unavailable),
         }
@@ -335,6 +347,14 @@ impl AccountStore {
         }
         if fresh_direct {
             super::telegram_auth::store::initialize(&db).await?;
+        }
+        if mode == StoreMode::Direct {
+            // Recovery owns the root lock and runs even when joins are disabled.
+            // Refuse incomplete evidence before recovering or deleting sessions.
+            super::telegram_auth::join_ledger::prepare(&db, version < 6, || {
+                persist_marker(&root, JOIN_MARKER)
+            })
+            .await?;
         }
         let store = Self {
             mode,

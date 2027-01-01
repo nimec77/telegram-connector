@@ -103,6 +103,7 @@ pub(super) fn http_rate_limited(journal: &GroupJournal, retry_after_seconds: Opt
 }
 
 pub(super) enum Record {
+    JoinHttp(JoinRoute, axum::http::StatusCode),
     GroupCheck(GroupCheck),
     Timing(Box<Sample>),
     Connection(Box<connection::Snapshot>),
@@ -117,6 +118,11 @@ pub(super) enum Record {
 impl Record {
     fn line(&self) -> Result<String, serde_json::Error> {
         match self {
+            Self::JoinHttp(route, status) => serde_json::to_string(&serde_json::json!({
+                "event": "telegram_join_http",
+                "stage": route,
+                "status": status.as_u16(),
+            })),
             Self::GroupCheck(check) => serde_json::to_string(&serde_json::json!({
                 "event":"telegram_group_check",
                 "stage":check.stage,
@@ -152,6 +158,15 @@ impl Record {
     pub(super) fn timing_json(&self) -> serde_json::Value {
         serde_json::from_str(&self.line().expect("serialize timing record")).expect("timing JSON")
     }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum JoinRoute {
+    Intent,
+    Review,
+    Decision,
+    Status,
 }
 
 // Only closed, low-cardinality fields may reach the process-wide stderr sink.

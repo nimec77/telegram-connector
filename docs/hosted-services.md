@@ -17,7 +17,8 @@ independent of the workspace release number. [REST OpenAPI contract](../crates/t
 Choose one mode per API process. Omitting `auth_mode` or setting it to
 `"oidc"` uses the original provider, browser callback, discovery and gateway
 routes described below. Missing OIDC settings or failed discovery stop startup.
-A separate `"telegram"` instance serves the connector-owned sign-in page and
+A separate `"telegram"` instance serves the connector-owned sign-in page,
+optional [public group joins](#join-selected-public-supergroups) and
 personal supergroup writer. It has no discovery, token exchange with an issuer,
 recording, broad API, upload or MCP routes. It can verify an identity while all
 sending is disabled. See the [OpenAPI operations](../crates/telegram-api/openapi/v1.yaml)
@@ -67,10 +68,31 @@ query or fragment. Omit all OIDC settings, its secret and the dispatch key.
 Never provision another service's session or copy any recorder database.
 
 Run `telegram-api /private/path/direct.json` and check `GET /readyz` for 204.
-The process takes the exclusive root lock before checking the
-`telegram-direct.v1` marker and schema 5. Existing OIDC reader and writer roots
-remain on their own upgrade path. A mixed or partially restored root requires
-operator investigation. Never edit a marker or version to bypass this check.
+The process takes the exclusive root lock before checking the direct-mode
+markers and [schema 6](#upgrade-the-direct-account-database). Existing OIDC
+reader and writer roots remain on their own upgrade path. Investigate any
+mixed or partially restored root before proceeding.
+
+### Upgrade the direct account database
+
+Before running v0.42.0, stop admissions, drain the direct API and verify a
+consistent encrypted backup of the entire data root and its separate keys.
+First startup migrates direct `accounts.db` from schema 5 to 6 under the root
+lock, **even with joins disabled**. Existing registrations need no new settings.
+Schema 6 requires both the existing `telegram-direct.v1` marker and an
+independent `telegram-joins.v1` marker, an empty private regular file. Never
+remove or edit either marker, restore individual files or copy a stale
+`accounts.db` over current evidence. The migration adds join operations, an
+account-wide join cooldown and a clock floor. Keep the clock synchronized.
+An incompatible schema, incomplete ledger, damaged evidence or clock rollback
+can block startup or further operations.
+
+Earlier binaries refuse schema 6. To suspend joins, withdraw the join routes,
+drain the API and remove `join_groups` before restarting on the same root.
+Preserve both join and send history. Prefer fixing forward with writes disabled.
+Only revert to an isolated pre-upgrade backup if no later operations, account
+changes or revocations can be lost. Never overwrite newer evidence, restore
+revoked sessions, delete unresolved rows or lower the database version.
 
 ### HTTPS edge and login
 
@@ -87,7 +109,13 @@ edge. The application caps bodies at 16 KiB and uses `hosted.request_seconds`
 | --- | --- |
 | Public browser | GET `/account`, `/account.js`, `/account.css`, `/auth/telegram/start`. The account page calls the login, retain, decision, session, owner account, group picker, grant and unlink methods listed in OpenAPI. |
 | Private backend | Basic-authenticated POST to `/v1/telegram/transactions`, `/v1/telegram/token`, `/v1/telegram/writer-eligibility`, `/v1/telegram/group-memberships` and `/v1/telegram/revoke` over TLS. No browser Origin or cookies. Keep all three group-send routes blocked throughout disabled acceptance. |
+| Optional joins, private backend only | Basic-authenticated POST to `/v1/telegram/group-join-intents` and `/v1/telegram/group-join-status` over TLS. Reject browser traffic. |
+| Optional joins, public browser | GET `/account/join` and `/account/join.js`, plus existing GET `/account.css` and `/v1/session`. Allow same-origin owner POST to `/v1/telegram/group-join-review` and `/v1/telegram/group-join-decision` with CSRF protection. |
 | Internal health check | GET `/readyz`. Deny all other paths and methods. |
+
+Keep both optional join route sets closed until separately approved. For these
+routes reject all query strings, disable automatic retries at every hop and
+forward JSON only for POST. Never send backend credentials to the public page.
 
 A transaction is valid for five minutes. Opening the one-time link binds
 the request to a host-only Secure, HttpOnly, SameSite=Lax attempt cookie and
@@ -266,7 +294,7 @@ produce partial results, even after a positive probe.
 #### Configure public group resolution
 
 Both checks work with existing direct-mode configuration and retained
-connections. No database migration is required. Upgrade the direct API before
+connections. Neither check needs a separate migration. Upgrade the direct API before
 allowing the new private POST path or adding `group_usernames`. To improve
 resolution on fresh sessions, optionally add this map to a registered
 backend's entry in `telegram_auth.clients`. The following fictional entry
@@ -313,6 +341,196 @@ refill within the deadline. The bounded stderr queue emits best-effort
 result reports the first unresolved stage without identifying the target.
 Keep identifiers, group names, usernames, credentials,
 headers, request and response bodies and raw upstream errors out of telemetry.
+
+#### Join selected public supergroups
+
+In v0.42.0 a registered backend can ask the verified owner to review a
+selection. Only the owner can authorize a join on the Connector's HTTPS page.
+Membership reads retain their v0.41.0 behavior. No link, login, existing grant
+or backend request constitutes consent. Joining can disclose membership or a
+request to other people. It creates no login, writer grant, token or message.
+The bounded diagnostics queue reports only the join HTTP stage and status
+under `telegram_join_http`. A successful HTTP response alone cannot establish
+membership. Never record the authorization URL, callback parameters, request
+or response bodies, identities or group names.
+
+**Operator setup.** Leave `telegram_auth.clients.<id>.join_groups` omitted or
+set to `[]` to keep joins off. In an independently approved direct writer
+deployment, verify each bare public username and numeric ID before configuring
+them. This fictional registration illustrates two approved targets.
+
+```json
+{
+  "name": "Example backend",
+  "redirect_uri": "https://app.example.org/callback",
+  "secret_env": "EXAMPLE_CONNECTOR_CLIENT_SECRET",
+  "group_usernames": {"supergroup:42": "example_one", "supergroup:43": "example_two"},
+  "join_groups": ["supergroup:42", "supergroup:43"]
+}
+```
+
+Each of the 1–20 distinct canonical refs must be pinned in this client's
+[`group_usernames`](#configure-public-group-resolution), listed in its
+`hosted.group_text_clients` entry and allowed by the `hosted.eligible_groups`
+ceiling. Invalid lists fail startup. The writer master switch
+(`hosted.sending_enabled`) and stable `TELEGRAM_API_GROUP_SEND_KEY` are also
+required for operation. Enable the two [join route sets](#https-edge-and-login)
+only after reviewing these capabilities. Without verified pins, keep joins
+off and offer a manual recheck.
+
+Only public supergroups qualify. The pinned [layer 233 schema](https://codeberg.org/Lonami/grammers/src/commit/e61cf8585e1e9969ab81eda9fb4725a1500e2d86/grammers-tl-types/tl/api.tl)
+shows that an ordinary `chatInvite` preview from
+[`messages.checkChatInvite`](https://core.telegram.org/method/messages.checkChatInvite)
+omits the numeric target ID. A matching title cannot establish the pin.
+Private invitations remain manual. The Connector accepts no invite or foreign
+access hash, never calls [`messages.importChatInvite`](https://core.telegram.org/method/messages.importChatInvite),
+never pays, bypasses administrators or continues through a WebView.
+
+**Create the intent.** Offer selection only for confirmed nonmembers of
+independently enabled groups. Require a full retained sign-in first. The
+backend takes the verified ID and binding from its own current session.
+Persist the exact selection, a fresh `state` (32 random bytes in unpadded
+base64url) and the operation ID against the initiating browser session before
+POST. Use current Unix seconds, a hyphen and 16 random bytes as 32 lowercase
+hex digits. New IDs can be up to 120 seconds old or 30 seconds ahead. Use
+the exact registered callback. All values below are synthetic.
+
+```http
+POST /v1/telegram/group-join-intents HTTP/1.1
+Authorization: Basic <registered-backend-credentials>
+Content-Type: application/json
+
+{
+  "telegram_user_id": "101",
+  "session_binding": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "operation_id": "1798329600-6b8238aa3af34bbf9b04a1fa5851343c",
+  "state": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+  "redirect_uri": "https://app.example.org/callback",
+  "group_refs": ["supergroup:42", "supergroup:43"]
+}
+```
+
+HTTP 201 returns the review URL and a five-minute expiry in Unix seconds.
+
+```json
+{
+  "authorization_url": "https://connect.example.org/account/join#QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+  "expires_at": 1798329900
+}
+```
+
+**Review and decide.** Open only the exact configured HTTPS origin and
+`/account/join` path in the owner's browser. Keep the fragment out of storage,
+logs and analytics. The page clears it from history, fetches `GET /v1/session`
+and posts `{"intent":"<fragment>"}` to `/v1/telegram/group-join-review`.
+If necessary, sign in separately at `/account` with the same retained account,
+then return and review again before expiry. Replacing the connection invalidates
+the request. Both browser POSTs require the owner cookie, exact Origin and
+current `X-CSRF-Token`. Never relay these through the app.
+After a throttled review the owner can try the read again once `Retry-After`
+has elapsed. This never extends the original expiry.
+
+The owner sees the app name and ID, Telegram user ID and each selected group's
+typed ref, pinned username, verified title when actionable and proposed action.
+Only `join` and `request_approval` can proceed. `already_member` and
+`unavailable` stay inactive. The page submits
+`{"confirmation":"<one-use-value>","approve":true}` to
+`/v1/telegram/group-join-decision` only on an affirmative choice. Cancel sends
+`approve: false` and performs no join. HTTP 200 returns `redirect_uri` with
+`state` and `operation_id`. Decline adds `error=access_denied`. Verify the
+initiating session, owner, state and ID once, including on decline. The
+callback carries no authorization code or membership proof.
+
+Before each write the Connector rechecks the owner, session generation,
+binding and policy. It resolves the public username and checks membership
+in that same session. The exact full supergroup ID, usable
+[peer reference](https://core.telegram.org/api/peers#access-hash), title and
+approval requirement must still match the review. Changed or unverified
+targets are skipped. The Connector records dispatch durably before submitting
+[`channels.joinChannel`](https://core.telegram.org/method/channels.joinChannel)
+once through the [non-retrying sender](../vendor/grammers-mtsender/README.md).
+Exactly-once delivery at Telegram cannot be guaranteed. Cancellation, expiry,
+revocation or flood limits stop further submissions. Successes are never undone.
+
+**Recover by status.** After the callback or any lost reply use the original
+ID on the private backend. Never automatically repeat creation or a decision.
+
+```http
+POST /v1/telegram/group-join-status HTTP/1.1
+Authorization: Basic <registered-backend-credentials>
+Content-Type: application/json
+
+{
+  "telegram_user_id": "101",
+  "session_binding": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "operation_id": "1798329600-6b8238aa3af34bbf9b04a1fa5851343c"
+}
+```
+
+HTTP 200 includes one row per originally selected ref in lexicographic order.
+Check the operation ID and exact set of refs. Discard malformed replies,
+duplicates, missing rows and extra targets. In this example the second group
+still requires administrator approval.
+
+```json
+{
+  "operation_id": "1798329600-6b8238aa3af34bbf9b04a1fa5851343c",
+  "expires_at": 1798329900,
+  "state": "finished",
+  "groups": [
+    {"group_ref": "supergroup:42", "outcome": "joined", "membership": "member"},
+    {"group_ref": "supergroup:43", "outcome": "pending_approval", "membership": "not_member"}
+  ]
+}
+```
+
+`awaiting` means undecided, `approved` means work may be in progress, and
+`declined` or `expired` ends an unapproved intent. These states return
+`membership: not_checked`. Only `finished` triggers live membership checks.
+Submissions have ended, but some groups can remain unresolved. Keep current
+`member`, `not_member` or `unavailable` evidence separate from each outcome.
+
+| Outcome | Consumer handling |
+| --- | --- |
+| `not_attempted` | No recorded dispatch. Check the operation state before offering any further action. |
+| `dispatching` | Submission may have occurred. Check status later. |
+| `joined`, `already_member` | Membership was confirmed. Use fresh evidence before separate writer consent. |
+| `pending_approval` | Telegram RPC 400 `INVITE_REQUEST_SENT` records an administrator request. Wait for membership. |
+| `delivery_unknown` | Submission or its effect is uncertain. Reconcile only by reading status. |
+| `manual_required` | Unsupported continuation. Leave it to the owner in Telegram. |
+| `unavailable` | Could not safely verify the target or action. Never redirect to an unverified group. |
+| `refused` | Telegram refused the operation. Do not bypass restrictions. |
+| `rate_limited` | Observe the account cooldown before checking again. |
+
+An accepted join without verified membership is `delivery_unknown`. A negative
+check immediately after an approval request leaves `pending_approval` intact.
+Only verified membership resolves either to `joined`. Negative or inconclusive
+evidence keeps these targets blocked even under a fresh ID. Restart expires
+awaiting intents and finishes approved work, marking interrupted dispatches
+`delivery_unknown`. Unresolved evidence survives expiry, unlink and restart.
+Resolved operations remain available for 24 hours after settlement or the
+end of an applicable account cooldown, whichever is later. Access requires
+the original client, owner, binding, generation and policy. A policy or connection change
+can make evidence inaccessible while an unresolved overlap still blocks new
+requests for that account, including through other registered apps.
+
+| HTTP error | Consumer handling |
+| --- | --- |
+| 400 or 413 | Correct malformed or oversized input. Reject unknown fields, empty selections, duplicates and caller-provided locators. |
+| 401 or 403 | Check backend authentication, owner proof, current retained connection and policy. A mismatched binding returns 403. |
+| 404 or 409 | Operation hidden, stale, replayed or overlapping. Changing the selection under an existing ID fails. Never infer that nothing was submitted. |
+| 429 | Honor `Retry-After` in seconds. Flood waits apply across the owner's join operations, including finished status checks, and survive restart. |
+| 503, 504 or lost response | Preserve the original ID. Check status later without resubmitting. |
+
+Each HTTP call has one `hosted.request_seconds` budget. Dispatch also stops at
+the earlier of owner and intent expiry. Budget one account token per Telegram
+call. Review and a finished status each cost up to two identity checks plus
+two reads per group. Allow up to eight calls per actionable group on approval,
+including identity checks, resolution, submission and membership recheck.
+Limit intent requests to 128 per client per five minutes. The ledger holds up
+to 128 operations per owner and 10,000 per root. Avoid tight status polling.
+Log only coarse stage and outcome categories, never IDs, group details,
+URLs, credentials, headers, bodies or Telegram replies.
 
 #### Manage sending access
 

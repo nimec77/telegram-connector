@@ -90,7 +90,7 @@ async fn fresh_native_root_refuses_unrelated_files_and_recovers_only_its_schema(
     let mut rows = db.query("PRAGMA user_version", ()).await.unwrap();
     assert_eq!(
         rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
-        5
+        6
     );
     drop(rows);
     db.execute_batch("PRAGMA user_version = 4;").await.unwrap();
@@ -104,6 +104,190 @@ async fn fresh_native_root_refuses_unrelated_files_and_recovers_only_its_schema(
         AccountStore::open_config(root.path(), false).await,
         Err(StorageError::Unavailable)
     ));
+}
+
+#[tokio::test]
+async fn upgrade_native_v5_keeps_active_owner_and_writer_evidence() {
+    let root = tempfile::tempdir().expect("private root");
+    let old = AccountStore::open(root.path()).await.expect("v4 schema");
+    let db = old.db.lock().await;
+    crate::service::telegram_auth::store::initialize(&db)
+        .await
+        .expect("v5 direct schema");
+    let generation = "aa".repeat(16);
+    db.execute(
+        "INSERT INTO generations(id, issuer, subject, state, telegram_id)
+         VALUES (?1, ?2, '101', 'active', 101)",
+        params![generation.as_str(), DIRECT_ISSUER],
+    )
+    .await
+    .expect("active native owner");
+    db.execute(
+        "INSERT INTO group_send_meta VALUES (1,zeroblob(32),100)",
+        (),
+    )
+    .await
+    .expect("existing writer metadata");
+    db.execute(
+        "INSERT INTO group_send_operations(issuer, subject, client, operation_id, generation,
+         group_ref, fingerprint, reserved_at, state)
+         VALUES (?1,'101','client','old',?2,'supergroup:42',zeroblob(32),100,'dispatching')",
+        params![DIRECT_ISSUER, generation.as_str()],
+    )
+    .await
+    .expect("existing writer operation");
+    drop(db);
+    drop(old);
+    fs::write(root.path().join(DIRECT_MARKER), []).expect("v5 marker");
+
+    let native = AccountStore::open_direct(root.path())
+        .await
+        .expect("upgrade");
+    assert!(root.path().join("telegram-joins.v1").is_file());
+    let active = native
+        .active(DIRECT_ISSUER, "101")
+        .await
+        .expect("lookup")
+        .expect("owner");
+    assert_eq!(active.id(), generation);
+    let db = native.db.lock().await;
+    let mut rows = db
+        .query(
+            "SELECT user_version FROM pragma_user_version
+         WHERE EXISTS (SELECT 1 FROM group_send_operations
+                       WHERE operation_id='old' AND state='dispatching')",
+            (),
+        )
+        .await
+        .expect("check writer operation");
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        6
+    );
+}
+
+#[tokio::test]
+async fn damaged_ledger_blocks_restart_before_session_cleanup() {
+    for damage in [
+        "DROP TABLE join_operations",
+        "DELETE FROM join_meta",
+        "DROP TABLE group_send_operations",
+        "DROP TABLE group_send_operations; CREATE TABLE group_send_operations(incompatible TEXT)",
+        "PRAGMA user_version=5",
+        "PRAGMA user_version=7",
+    ] {
+        let root = tempfile::tempdir().expect("private root");
+        let store = AccountStore::open_direct(root.path())
+            .await
+            .expect("native");
+        let starting = store.start_direct().await.expect("new session");
+        fs::write(starting.session_file(), b"private").expect("pending session");
+        store
+            .db
+            .lock()
+            .await
+            .execute_batch(damage)
+            .await
+            .expect("damage fixture");
+        drop(store);
+        assert!(
+            matches!(
+                AccountStore::open_direct(root.path()).await,
+                Err(StorageError::Unavailable)
+            ),
+            "accepted {damage}"
+        );
+        assert!(starting.session_file().exists());
+    }
+}
+
+#[tokio::test]
+async fn incompatible_partial_v5_upgrade_rolls_back_all_join_objects() {
+    let root = tempfile::tempdir().expect("private root");
+    let old = AccountStore::open(root.path()).await.expect("v4 schema");
+    let db = old.db.lock().await;
+    crate::service::telegram_auth::store::initialize(&db)
+        .await
+        .expect("direct schema");
+    db.execute_batch(
+        "CREATE TABLE join_cooldowns(incompatible TEXT);
+         INSERT INTO join_cooldowns VALUES('untouched');",
+    )
+    .await
+    .expect("partial restore");
+    drop(db);
+    drop(old);
+    fs::write(root.path().join(DIRECT_MARKER), []).expect("direct marker");
+    assert!(matches!(
+        AccountStore::open_direct(root.path()).await,
+        Err(StorageError::Unavailable)
+    ));
+    let db = Builder::new_local(root.path().join("accounts.db"))
+        .build()
+        .await
+        .expect("open")
+        .connect()
+        .expect("connect");
+    assert!(!root.path().join("telegram-joins.v1").exists());
+    let mut rows = db
+        .query(
+            "SELECT user_version FROM pragma_user_version
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM sqlite_schema WHERE name IN ('join_meta','join_operations')
+             ) AND EXISTS (SELECT 1 FROM join_cooldowns WHERE incompatible='untouched')",
+            (),
+        )
+        .await
+        .expect("migration rollback");
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn direct_marker_rejects_old_v5_database_only_restore() {
+    let old = tempfile::tempdir().expect("old private root");
+    let store = AccountStore::open(old.path()).await.expect("v4 schema");
+    let db = store.db.lock().await;
+    crate::service::telegram_auth::store::initialize(&db)
+        .await
+        .expect("v5 schema");
+    drop(db);
+    drop(store);
+    let legacy = fs::read(old.path().join("accounts.db")).expect("old direct database");
+    let root = tempfile::tempdir().expect("private root");
+    let fresh = AccountStore::open_direct(root.path()).await.expect("v6");
+    drop(fresh);
+    let path = root.path().join("accounts.db");
+    fs::write(&path, &legacy).expect("restore old v5 data only");
+    assert!(matches!(
+        AccountStore::open_direct(root.path()).await,
+        Err(StorageError::Unavailable)
+    ));
+    assert_eq!(fs::read(&path).expect("unchanged"), legacy);
+}
+
+#[tokio::test]
+async fn missing_or_malformed_join_marker_blocks_session_cleanup() {
+    for missing in [true, false] {
+        let root = tempfile::tempdir().expect("private root");
+        let store = AccountStore::open_direct(root.path()).await.expect("v6");
+        let login = store.start_direct().await.expect("pending login");
+        fs::write(login.session_file(), b"private").expect("session");
+        drop(store);
+        let marker = root.path().join("telegram-joins.v1");
+        if missing {
+            fs::rename(marker, root.path().join("misplaced")).expect("move marker");
+        } else {
+            fs::write(marker, b"invalid").expect("damage marker");
+        }
+        assert!(matches!(
+            AccountStore::open_direct(root.path()).await,
+            Err(StorageError::Unavailable)
+        ));
+        assert!(login.session_file().exists());
+    }
 }
 
 #[tokio::test]

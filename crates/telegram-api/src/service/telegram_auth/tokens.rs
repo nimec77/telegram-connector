@@ -151,7 +151,7 @@ pub(super) async fn bind_session(
         .ok_or_else(invalid)
 }
 
-async fn login_binding(
+pub(super) async fn login_binding(
     hosted: &Hosted,
     client: &str,
     generation: &str,

@@ -1,6 +1,7 @@
 //! Actual HTTP handoff over numeric loopback. Only Telegram and directory I/O are replaced.
 
 mod eligibility;
+mod joins;
 
 use super::login::{Action, Session, Start};
 use super::*;
@@ -130,6 +131,16 @@ impl Server {
         other: &[&str],
         usernames: Option<Value>,
     ) -> Self {
+        Self::options(enabled, open, groups, other, usernames, None).await
+    }
+    async fn options(
+        enabled: bool,
+        open: login::Open,
+        groups: &[&str],
+        other: &[&str],
+        usernames: Option<Value>,
+        joins: Option<Value>,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config: HostedConfig = serde_json::from_value(json!({
             "data_root":root.path(),"telegram":{"api_id":1,"api_hash":"fictional"},
@@ -151,6 +162,9 @@ impl Server {
         }});
         if let Some(usernames) = usernames {
             registration["clients"]["app"]["group_usernames"] = usernames;
+        }
+        if let Some(groups) = joins {
+            registration["clients"]["app"]["join_groups"] = groups;
         }
         let auth: TelegramAuthConfig = serde_json::from_value(registration).unwrap();
         let mut auth = success(auth.validate(&config, |name| {
@@ -894,6 +908,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "persistent_login_requires_consent_and_follows_one_generation",
             "eligibility_reports_only_proven_matches_without_granting_anything",
             "memberships_reassigned_name_cannot_fall_back_to_a_cached_match",
+            "join_two_groups_and_concurrent_decisions_submit_each_once_without_writer_rights",
         ])
         .env("RUST_LOG", "trace")
         .output()
@@ -906,7 +921,11 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
         .trim_end()
         .rsplit_once('\n')
         .expect("child test summary");
-    assert!(summary.starts_with("test result: ok. 7 passed;"));
+    assert!(summary.starts_with("test result: ok. 8 passed;"));
+    assert!(
+        stderr.contains(r#""event":"telegram_join_http""#),
+        "missing join diagnostics"
+    );
     assert!(
         stderr.contains(r#""stage":"resolution""#) && stderr.contains("target_mismatch"),
         "missing coarse locator outcome"
@@ -930,6 +949,12 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "private title",
             "fixture_alias",
             "other title",
+            "example_one",
+            "example_two",
+            "Fixture Group",
+            "authorization_url",
+            "group_refs",
+            "operation_id",
             "urn:telegram-connector",
             "code_verifier",
             "authorization_code",
