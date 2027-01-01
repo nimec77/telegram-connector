@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.42.0] - 2027-01-02
+
 ### Added
 
 - [Public supergroup join requests](https://github.com/nimec77/telegram-connector/blob/v0.42.0/docs/hosted-services.md#join-selected-public-supergroups) require a separate operator allowlist and explicit owner confirmation. Joining is off by default and grants no sending rights. The private status endpoint distinguishes pending administrator approval from uncertain delivery.
