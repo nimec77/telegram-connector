@@ -122,3 +122,51 @@ impl HistoryFetch for &TelegramClient {
         self.client.invoke(request).await
     }
 }
+
+impl MetadataFixture {
+    pub(super) fn resolve_group_name(
+        &self,
+        name: &str,
+    ) -> Result<tl::enums::contacts::ResolvedPeer, InvocationError> {
+        let chats: Vec<_> = self
+            .dialogs
+            .iter()
+            .filter(|row| {
+                matches!(row,tl::enums::Chat::Channel(c)
+            if c.username.as_deref().is_some_and(|s|s.eq_ignore_ascii_case(name)))
+            })
+            .cloned()
+            .collect();
+        let Some(tl::enums::Chat::Channel(c)) = chats.first() else {
+            return Err(InvocationError::Rpc(grammers_mtsender::RpcError {
+                code: 400,
+                name: "USERNAME_NOT_OCCUPIED".into(),
+                value: None,
+                caused_by: None,
+            }));
+        };
+        Ok(tl::types::contacts::ResolvedPeer {
+            peer: tl::types::PeerChannel { channel_id: c.id }.into(),
+            chats,
+            users: vec![],
+        }
+        .into())
+    }
+
+    pub(super) fn group_rows(
+        &self,
+        peer: grammers_session::types::PeerId,
+    ) -> tl::enums::messages::Chats {
+        let chats = self
+            .dialogs
+            .iter()
+            .filter(|row| match row {
+                tl::enums::Chat::Channel(c) => Some(c.id) == peer.bare_id(),
+                tl::enums::Chat::ChannelForbidden(c) => Some(c.id) == peer.bare_id(),
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        tl::types::messages::Chats { chats }.into()
+    }
+}

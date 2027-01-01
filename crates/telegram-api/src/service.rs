@@ -419,6 +419,7 @@ async fn private_response(
                 | "/v1/telegram/token"
                 | "/v1/telegram/revoke"
                 | telegram_auth::ELIGIBILITY_PATH
+                | telegram_auth::MEMBERSHIPS_PATH
         );
     let stream_setup = request.method() == Method::GET && request.uri().path() == "/v1/events";
     let mut response = next.run(request).await;

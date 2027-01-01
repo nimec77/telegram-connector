@@ -103,6 +103,7 @@ pub(super) fn http_rate_limited(journal: &GroupJournal, retry_after_seconds: Opt
 }
 
 pub(super) enum Record {
+    GroupCheck(GroupCheck),
     Timing(Box<Sample>),
     Connection(Box<connection::Snapshot>),
     Streams(usize, StreamDiagnostics),
@@ -116,6 +117,11 @@ pub(super) enum Record {
 impl Record {
     fn line(&self) -> Result<String, serde_json::Error> {
         match self {
+            Self::GroupCheck(check) => serde_json::to_string(&serde_json::json!({
+                "event":"telegram_group_check",
+                "stage":check.stage,
+                "outcome":check.outcome,
+            })),
             Self::Timing(sample) => serde_json::to_string(sample),
             Self::Connection(snapshot) => serde_json::to_string(snapshot),
             Self::Http429 {
@@ -145,6 +151,45 @@ impl Record {
     #[cfg(test)]
     pub(super) fn timing_json(&self) -> serde_json::Value {
         serde_json::from_str(&self.line().expect("serialize timing record")).expect("timing JSON")
+    }
+}
+
+// Only closed, low-cardinality fields may reach the process-wide stderr sink.
+pub(super) struct GroupCheck {
+    stage: CheckStage,
+    outcome: CheckOutcome,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CheckStage {
+    Authorization,
+    Request,
+    Policy,
+    Binding,
+    Account,
+    Identity,
+    Resolution,
+    Membership,
+    Revalidation,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CheckOutcome {
+    Complete,
+    ConnectionRequired,
+    Refused,
+    RateLimited,
+    Timeout,
+    Unavailable,
+    #[serde(untagged)]
+    Unresolved(crate::contracts::telegram_auth::MembershipReason),
+}
+
+pub(super) fn group_check(stage: CheckStage, outcome: CheckOutcome) {
+    if let Some(tx) = STDERR.as_ref() {
+        let _ = tx.try_send(Record::GroupCheck(GroupCheck { stage, outcome }));
     }
 }
 

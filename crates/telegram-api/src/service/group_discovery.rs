@@ -145,7 +145,9 @@ async fn readable_groups(
     let mut groups = Vec::with_capacity(candidates.len());
     for (index, batch) in candidates.chunks(capacity).enumerate() {
         let mut tokens =
-            ProbeTokens::reserve(lease.limiter(), batch.len() as u32, index != 0, deadline).await?;
+            ProbeTokens::reserve(lease.limiter(), batch.len() as u32, index != 0, deadline)
+                .await
+                .map_err(from_telegram)?;
         for (group, name, epoch) in batch {
             tokens.consume();
             let Some(title) = joined_title(lease, *group).await? else {
@@ -225,26 +227,24 @@ impl<'a> ProbeTokens<'a> {
         count: u32,
         continuation: bool,
         deadline: Instant,
-    ) -> Result<Self, ApiError> {
+    ) -> Result<Self, Error> {
         match limiter.acquire(count).await {
             Ok(()) => {}
             Err(error @ Error::RateLimit { .. }) if continuation => {
                 // The HTTP hint rounds up to whole seconds. Use the actual refill
                 // time for this one in-request wait against the original deadline.
-                let available = limiter
-                    .try_available_tokens()
-                    .map_err(|_| ApiError::new(ErrorCode::Unavailable))?;
+                let available = limiter.try_available_tokens()?;
                 let missing = (f64::from(count) - available).max(0.0);
                 let ready = Duration::try_from_secs_f64(missing / limiter.refill_rate())
                     .ok()
                     .and_then(|wait| Instant::now().checked_add(wait));
                 let Some(ready) = ready.filter(|time| *time < deadline) else {
-                    return Err(from_telegram(error));
+                    return Err(error);
                 };
                 sleep_until(ready).await;
-                limiter.acquire(count).await.map_err(from_telegram)?;
+                limiter.acquire(count).await?;
             }
-            Err(error) => return Err(from_telegram(error)),
+            Err(error) => return Err(error),
         }
         Ok(Self {
             limiter,
@@ -255,6 +255,10 @@ impl<'a> ProbeTokens<'a> {
     /// Charge one attempted lookup. Drop refunds only the unattempted suffix.
     pub(super) fn consume(&mut self) {
         self.unused -= 1;
+    }
+
+    pub(super) fn exhausted(&self) -> bool {
+        self.unused == 0
     }
 }
 

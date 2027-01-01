@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.0] - 2027-01-01
+
+### Added
+
+- The private [group membership check](https://github.com/nimec77/telegram-connector/blob/v0.41.0/docs/hosted-services.md#check-each-permitted-group) reports verified membership, nonmembership or unavailable evidence for each permitted supergroup. It preserves verified matches when another target cannot be checked.
+- Operators can pin public usernames to configured supergroup IDs for both membership and writer eligibility checks. Resolution uses the owner's retained session. Both checks are read-only.
+
 ## [0.40.0] - 2027-01-01
 
 ### Added

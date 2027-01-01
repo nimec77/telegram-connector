@@ -9,6 +9,7 @@ use telegram_core::telegram::client::stalled_client;
 use telegram_core::test_helpers::raw_tl_channel;
 
 const PATH: &str = "writer-eligibility";
+mod memberships;
 
 fn required() -> Value {
     json!({"status":"connection_required","group_refs":[],"complete":false})
@@ -120,11 +121,22 @@ async fn connect(hosted: &Hosted) -> (AccountGeneration, String) {
 
 impl Fixture {
     async fn start(groups: &[&str], memberships: &[(i64, bool)], tokens: u32) -> Self {
-        let server = Server::with_clients(
+        Self::configured(groups, memberships, tokens, None, |_| {}).await
+    }
+
+    async fn configured(
+        groups: &[&str],
+        memberships: &[(i64, bool)],
+        tokens: u32,
+        usernames: Option<Value>,
+        adjust: impl FnOnce(&mut MetadataFixture),
+    ) -> Self {
+        let server = Server::configured(
             true,
             |_, _| panic!("must not start a login"),
             groups,
             &["supergroup:42"],
+            usernames,
         )
         .await;
         let hosted = success(server.state.hosted());
@@ -132,7 +144,7 @@ impl Fixture {
         let owner = Arc::new(AtomicI64::new(101));
         let gate = Arc::new(GroupProbeGate::default());
         let (mut client, sender, session) = stalled_client().await;
-        client.set_metadata_fixture(MetadataFixture {
+        let mut observations = MetadataFixture {
             personal_id: Some(Arc::clone(&owner)),
             group_probe: Some(Arc::clone(&gate)),
             dialogs: memberships
@@ -146,7 +158,9 @@ impl Fixture {
                 })
                 .collect(),
             ..MetadataFixture::default()
-        });
+        };
+        adjust(&mut observations);
+        client.set_metadata_fixture(observations);
         let client = Arc::new(client);
         hosted
             .seed_account(generation.clone(), |limiter| {

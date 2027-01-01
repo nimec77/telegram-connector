@@ -2,6 +2,7 @@
 
 mod browser;
 mod eligibility;
+mod locators;
 mod login;
 mod owner;
 pub(super) mod store;
@@ -20,11 +21,13 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use telegram_core::telegram::types::Username;
 use tokio::sync::Semaphore;
 use url::Url;
 
 const OWNER: &str = "telegram-owner";
 pub(super) const ELIGIBILITY_PATH: &str = "/v1/telegram/writer-eligibility";
+pub(super) const MEMBERSHIPS_PATH: &str = "/v1/telegram/group-memberships";
 
 /// Confidential backends and the canonical origin of the direct-mode account UI.
 #[derive(Deserialize)]
@@ -41,6 +44,8 @@ struct Registration {
     name: String,
     redirect_uri: String,
     secret_env: String,
+    #[serde(default, deserialize_with = "locators::group_usernames")]
+    group_usernames: HashMap<String, Username>,
 }
 
 fn clients<'de, D: serde::Deserializer<'de>>(
@@ -70,6 +75,7 @@ struct Backend {
     name: String,
     redirect_uri: String,
     secret: SecretString,
+    group_usernames: HashMap<String, Username>,
 }
 
 pub(super) struct Direct {
@@ -133,11 +139,11 @@ impl TelegramAuthConfig {
         {
             return Err(invalid());
         }
+        locators::validate(&self.clients, config)?;
         let mut clients = HashMap::<String, Backend>::new();
-        for (id, reg) in self.clients {
+        for (id, mut reg) in self.clients {
             if id == OWNER
                 || !config.registered_clients.contains(&id)
-                || !config.group_text_clients.contains_key(&id)
                 || !id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
@@ -176,12 +182,15 @@ impl TelegramAuthConfig {
             {
                 return Err(invalid());
             }
+            reg.group_usernames
+                .retain(|target, _| config.group_send_allowed(&id, target));
             clients.insert(
                 id,
                 Backend {
                     name: reg.name,
                     redirect_uri: reg.redirect_uri,
                     secret,
+                    group_usernames: reg.group_usernames,
                 },
             );
         }
@@ -249,6 +258,7 @@ pub(super) fn router(state: Arc<ServiceState>) -> Router {
         .route("/auth/telegram/start", get(transactions::start))
         .route("/v1/telegram/transactions", post(transactions::create))
         .route(ELIGIBILITY_PATH, post(eligibility::check))
+        .route(MEMBERSHIPS_PATH, post(eligibility::memberships))
         .route(
             "/v1/telegram/login",
             get(login::inspect)

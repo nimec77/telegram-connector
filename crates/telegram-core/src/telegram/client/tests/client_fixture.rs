@@ -5,6 +5,31 @@ use crate::error::Error;
 #[cfg(feature = "image-preview")]
 use grammers_client::tl;
 use grammers_mtsender::SenderPool;
+#[cfg(test)]
+type WireStep = (Vec<u8>, Result<Vec<u8>, grammers_client::InvocationError>);
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct WireScript(std::sync::Mutex<std::collections::VecDeque<WireStep>>);
+
+#[cfg(test)]
+impl WireScript {
+    pub(crate) fn expect(
+        &self,
+        body: Vec<u8>,
+        reply: Result<Vec<u8>, grammers_client::InvocationError>,
+    ) {
+        self.0.lock().unwrap().push_back((body, reply));
+    }
+    pub(crate) fn reply(&self, body: Vec<u8>) -> Result<Vec<u8>, grammers_client::InvocationError> {
+        let (expected, reply) = self.0.lock().unwrap().pop_front().expect("unexpected RPC");
+        assert_eq!(body, expected);
+        reply
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+}
 #[cfg(feature = "image-preview")]
 use grammers_session::types::PeerId;
 

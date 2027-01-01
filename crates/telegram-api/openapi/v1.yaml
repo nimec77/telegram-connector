@@ -186,6 +186,78 @@ paths:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
               example: {error: {code: timeout}}
         default: {$ref: '#/components/responses/Error'}
+  /v1/telegram/group-memberships:
+    post:
+      operationId: checkTelegramGroupMemberships
+      summary: Check the signed-in owner's membership in each permitted supergroup
+      description: |
+        Telegram mode only. Allow only registered backends over private HTTPS. Use the
+        verified ID and retained binding from the same backend session. Reject Origin,
+        cookies, query strings and caller-supplied targets, usernames or invites.
+        Check only this client's configured supergroups within the deployment ceiling.
+        As for writer-eligibility, check the current binding, generation and live personal
+        identity before and after the probes under one rate-limited request deadline.
+        A configured public username must resolve to the pinned supergroup in this session.
+        Failure to prove a target or access it never proves nonmembership.
+        This read starts no login or handoff, grants no rights, joins no group and sends
+        no message. Writer consent and delivery retain their independent live checks.
+      security:
+        - TelegramBackend: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TelegramWriterEligibilityRequest'}
+      responses:
+        '200':
+          description: |
+            An ok result keeps confirmed rows even when other targets are unavailable.
+            Only member rows can qualify for a separate writer handoff. A missing, stale,
+            mismatched, replaced or revoked connection returns connection_required without
+            any rows. Any shared failure discards the entire result.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TelegramGroupMemberships'}
+              examples:
+                complete:
+                  value:
+                    status: ok
+                    complete: true
+                    groups:
+                      - {group_ref: 'supergroup:42', membership: member, join_action: none}
+                      - {group_ref: 'supergroup:43', membership: not_member, join_action: manual}
+                partial:
+                  value:
+                    status: ok
+                    complete: false
+                    groups:
+                      - {group_ref: 'supergroup:42', membership: member, join_action: none}
+                      - {group_ref: 'supergroup:43', membership: unavailable, join_action: manual, reason: unresolved_peer}
+                retry:
+                  value:
+                    status: ok
+                    complete: false
+                    groups:
+                      - {group_ref: 'supergroup:42', membership: unavailable, join_action: none, reason: timeout}
+                missing:
+                  value: {status: connection_required, complete: false, groups: []}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403':
+          description: Sending is disabled or no supergroups are permitted for the client.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '413': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '504':
+          description: The shared request deadline expired. Discard all results and retry later.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+              example: {error: {code: timeout}}
+        default: {$ref: '#/components/responses/Error'}
   /v1/telegram/transactions:
     post:
       operationId: createTelegramTransaction
@@ -2884,6 +2956,78 @@ components:
             status: {enum: [unknown, connection_required]}
             group_refs: {maxItems: 0}
             complete: {const: false}
+    TelegramGroupMemberships:
+      type: object
+      additionalProperties: false
+      required: [status, complete, groups]
+      properties:
+        status: {type: string, enum: [ok, connection_required]}
+        complete:
+          type: boolean
+          description: True only for an ok result without any unavailable rows.
+        groups:
+          type: array
+          description: One row per permitted group_ref in lexicographic order for ok, empty otherwise.
+          uniqueItems: true
+          maxItems: 20
+          items: {$ref: '#/components/schemas/TelegramGroupMembership'}
+      oneOf:
+        - properties:
+            status: {const: ok}
+            complete: {const: true}
+            groups:
+              minItems: 1
+              items:
+                properties:
+                  membership: {enum: [member, not_member]}
+        - properties:
+            status: {const: ok}
+            complete: {const: false}
+            groups:
+              minItems: 1
+              contains:
+                properties:
+                  membership: {const: unavailable}
+        - properties:
+            status: {const: connection_required}
+            complete: {const: false}
+            groups: {maxItems: 0}
+    TelegramGroupMembership:
+      type: object
+      additionalProperties: false
+      required: [group_ref, membership, join_action]
+      properties:
+        group_ref: {$ref: '#/components/schemas/GroupSendRef'}
+        membership: {type: string, enum: [member, not_member, unavailable]}
+        join_action:
+          type: string
+          enum: [none, manual]
+          description: |
+            Manual means verify independently outside this API. Never direct a user to
+            join an unverified target. Neither value authorizes an automatic join.
+        reason:
+          type: string
+          enum: [unresolved_peer, target_mismatch, access_denied, inconclusive, upstream_unavailable, timeout]
+          description: Present only for unavailable rows. Retry upstream_unavailable and timeout later.
+      oneOf:
+        - properties:
+            membership: {const: member}
+            join_action: {const: none}
+          not: {required: [reason]}
+        - properties:
+            membership: {const: not_member}
+            join_action: {const: manual}
+          not: {required: [reason]}
+        - required: [reason]
+          properties:
+            membership: {const: unavailable}
+            join_action: {const: manual}
+            reason: {enum: [unresolved_peer, target_mismatch, access_denied, inconclusive]}
+        - required: [reason]
+          properties:
+            membership: {const: unavailable}
+            join_action: {const: none}
+            reason: {enum: [upstream_unavailable, timeout]}
     TelegramRequestedScope:
       type: string
       enum: [identity, 'identity telegram.group_send']
@@ -2950,7 +3094,8 @@ components:
           $ref: '#/components/schemas/TelegramSecret'
           description: |
             Only for approved persistent sign-in. Permits session_status and, for an enabled
-            writer backend, scoped membership checks through /v1/telegram/writer-eligibility.
+            writer backend, scoped checks through /v1/telegram/writer-eligibility and
+            /v1/telegram/group-memberships.
       examples:
         - {telegram_user_id: '101', scope: identity, group_refs: [], sending_enabled: false}
     TelegramWriterTokens:
