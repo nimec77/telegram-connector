@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.44.0] - 2027-01-02
+
+### Added
+
+- [Joined-group membership checks](https://github.com/nimec77/telegram-connector/blob/v0.44.0/docs/hosted-services.md#check-the-owners-joined-group-list) can match permitted supergroups directly against the retained owner's regular and archived chats. No individual peer lookup or username is needed. Incomplete lists preserve verified matches and leave other results unknown.
+- The full list requires a separate backend opt-in and fresh consent for each check. Existing requests keep their previous limits. Writer eligibility and sending permissions are unchanged.
+
 ## [0.43.1] - 2027-01-02
 
 ### Fixed
