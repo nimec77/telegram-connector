@@ -94,7 +94,10 @@ to its local scope before calling. Empty ranges skip Telegram and each nonempty
 attempt charges one token before any RPC.
 
 `AccountOperations::list_groups` lists joined basic groups and supergroups in
-dialog order under the same account charge and history deadline. The typed
+SDK dialog order, charging each page under one history deadline. The same
+SDK traversal serves `TelegramClient::joined_group_memberships_with_coverage`
+for a verified owner with fresh list consent. An incomplete walk preserves
+uncontradicted matches and leaves unproven memberships unknown. The typed
 `peer_namespace` distinguishes overlapping numeric IDs. The concrete client
 also exposes membership checks and Telegram update-position sampling for group
 recording.

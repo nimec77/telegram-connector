@@ -33,7 +33,7 @@ pub struct MetadataFixture {
 }
 
 /// Ordered (folder, reply) fixtures shared with the offline API harness.
-pub type JoinedListPages = Arc<Mutex<VecDeque<(i32, tl::enums::messages::Dialogs)>>>;
+pub type JoinedListPages = Arc<Mutex<VecDeque<(Option<i32>, tl::enums::messages::Dialogs)>>>;
 
 /// Pause one membership response while a concurrent owner mutation completes.
 #[derive(Default)]
@@ -50,6 +50,47 @@ impl GroupProbeGate {
 }
 
 impl MetadataFixture {
+    pub(super) fn sdk_page(
+        &self,
+        request: &tl::functions::messages::GetDialogs,
+    ) -> tl::enums::messages::Dialogs {
+        assert_eq!(request.folder_id, None);
+        if let Some(script) = &self.joined_list {
+            let (folder, page) = script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected SDK request");
+            assert_eq!(request.folder_id, folder);
+            return page;
+        }
+        let dialogs = self
+            .dialogs
+            .iter()
+            .map(|chat| {
+                let tl::enums::Dialog::Dialog(mut row) = group_dialog(chat.id()) else {
+                    unreachable!()
+                };
+                if matches!(
+                    chat,
+                    tl::enums::Chat::Chat(_)
+                        | tl::enums::Chat::Empty(_)
+                        | tl::enums::Chat::Forbidden(_)
+                ) {
+                    row.peer = tl::types::PeerChat { chat_id: chat.id() }.into();
+                }
+                row.into()
+            })
+            .collect();
+        tl::types::messages::Dialogs {
+            dialogs,
+            chats: self.dialogs.clone(),
+            users: vec![],
+            messages: vec![],
+        }
+        .into()
+    }
+
     pub(super) fn group_dialogs(&self, folder: i32) -> tl::enums::messages::Dialogs {
         let chats = if folder == 0 {
             self.dialogs.clone()

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.44.1] - 2027-01-02
+
+### Fixed
+
+- [Joined-group checks](https://github.com/nimec77/telegram-connector/blob/v0.44.1/docs/hosted-services.md#check-the-owners-joined-group-list) now use the same Telegram SDK iterator as the owner directory. The SDK handles pagination, including archived dialogs. Each page is rate-limited. Incomplete lists preserve confirmed matches and leave other results unknown.
+- The direct API reports whether the list continued to another page, whether coverage was complete and why the walk stopped. These diagnostics omit account and group identifiers. The existing request, consent and response contracts are unchanged.
+
 ## [0.44.0] - 2027-01-02
 
 ### Added

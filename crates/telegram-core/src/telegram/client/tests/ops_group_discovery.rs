@@ -606,7 +606,10 @@ async fn pagination_uses_spare_sibling_pages_in_either_direction_and_matches_gro
             dialogs: combined,
             ..Default::default()
         });
-        let listed = client.get_joined_groups(100, 0).await.unwrap();
+        let listed = client
+            .get_joined_groups(100, 0, async || Ok(()))
+            .await
+            .unwrap();
         assert_eq!(
             listed
                 .channels
@@ -887,203 +890,97 @@ fn pagination_avoids_ambiguous_cursor_values() {
     }
 }
 
+fn sdk_first() -> GetDialogs {
+    GetDialogs {
+        folder_id: None,
+        ..list(0)
+    }
+}
+fn sdk_after(id: i64) -> GetDialogs {
+    GetDialogs {
+        folder_id: None,
+        ..after(0, id)
+    }
+}
+
 #[tokio::test]
-async fn joined_list_past_six_pages_matches_ordinary_groups_without_any_peer_probe() {
-    use crate::telegram::client::metadata_fixture::MetadataFixture;
+async fn ordinary_sdk_generated_offsets_are_identical_for_directory_and_membership() {
     let (mut client, _runner, _root) = stalled_client().await;
     client.send_adapter.fixture = Some(Default::default());
     let script = client.send_adapter.fixture.as_ref().unwrap();
-    let mut request = list(0);
-    let mut baseline = Vec::new();
-    for page_index in 0..9 {
-        let start = 1000 + page_index * 100;
-        let mut slice = unrelated_page(start);
-        slice.count = 901;
-        baseline.extend(slice.chats.clone());
-        script.expect(request.to_bytes(), Ok(Dialogs::Slice(slice).to_bytes()));
-        request = after(0, start + 99);
-    }
-    for (req, id) in [(request, 42), (list(1), 43)] {
-        let mut target = group(id);
-        target.access_hash = None;
-        baseline.push(target.clone().into());
-        script.expect(req.to_bytes(), Ok(page(&[id], vec![target.into()])));
-    }
-    let mut charges = 0;
-    let results = client
-        .joined_group_memberships(&[42, 43, 44], || {
-            charges += 1;
-            std::future::ready(Ok(()))
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        results,
-        [Evidence::Member, Evidence::Member, Evidence::NotMember]
-    );
-    assert!(script.is_empty());
-    assert_eq!(charges, 11);
-    for id in [42, 43, 1000, 1899] {
+    for projection in [true, false] {
+        let mut request = GetDialogs {
+            folder_id: None,
+            ..list(0)
+        };
+        for n in 0..7 {
+            let start = 1000 + 100 * n;
+            let mut slice = unrelated_page(start);
+            slice.count = 702;
+            script.expect(request.to_bytes(), Ok(Dialogs::Slice(slice).to_bytes()));
+            request = GetDialogs {
+                folder_id: None,
+                ..after(0, start + 99)
+            };
+        }
+        let Dialog::Dialog(mut archived) = group_dialog(43) else {
+            unreachable!()
+        };
+        archived.folder_id = Some(1);
+        let final_page = Dialogs::Dialogs(tl::types::messages::Dialogs {
+            dialogs: vec![group_dialog(42), archived.into()],
+            chats: vec![group(42).into(), group(43).into()],
+            messages: vec![],
+            users: vec![],
+        });
+        script.expect(request.to_bytes(), Ok(final_page.to_bytes()));
+        if projection {
+            let mut calls = 0;
+            let rows = client
+                .joined_group_memberships(&[42, 43, 44], || {
+                    calls += 1;
+                    std::future::ready(Ok(()))
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                rows,
+                [Evidence::Member, Evidence::Member, Evidence::NotMember]
+            );
+            assert_eq!(calls, 8);
+        } else {
+            let groups = client
+                .get_joined_groups(100, 0, async || Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(groups.total, 2);
+            assert_eq!(
+                groups
+                    .channels
+                    .iter()
+                    .map(|g| g.id.get())
+                    .collect::<Vec<_>>(),
+                [42, 43]
+            );
+        }
+        assert!(script.is_empty());
         assert!(
             client
                 .session
-                .peer_ref(PeerId::channel(id).unwrap())
+                .peer(PeerId::channel(1000).unwrap())
                 .await
                 .unwrap()
                 .is_none()
         );
-    }
-    client.set_metadata_fixture(MetadataFixture {
-        dialogs: baseline,
-        ..Default::default()
-    });
-    let directory = client.get_joined_groups(100, 0).await.unwrap();
-    assert_eq!(directory.total, 2);
-    assert_eq!(
-        directory
-            .channels
-            .iter()
-            .map(|c| c.id.get())
-            .collect::<Vec<_>>(),
-        [42, 43]
-    );
-}
-
-#[tokio::test]
-async fn joined_list_complete_empty_absent_and_left_are_distinct_from_a_truncated_walk() {
-    for state in [
-        "empty",
-        "left",
-        "broken_cursor",
-        "server_error",
-        "unexpected_not_modified",
-    ] {
-        let (mut client, _runner, _root) = stalled_client().await;
-        client.send_adapter.fixture = Some(Default::default());
-        let script = client.send_adapter.fixture.as_ref().unwrap();
-        let mut second = group(43);
-        second.left = true;
-        script.expect(
-            list(0).to_bytes(),
-            Ok(if state == "empty" {
-                page(&[], vec![])
-            } else {
-                page(&[42, 43], vec![group(42).into(), second.into()])
-            }),
+        assert!(
+            client
+                .session
+                .updates_state()
+                .await
+                .unwrap()
+                .channels
+                .is_empty()
         );
-        let archive = match state {
-            "broken_cursor" => Ok(Dialogs::Slice(tl::types::messages::DialogsSlice {
-                count: 8,
-                dialogs: vec![group_dialog(89)],
-                chats: vec![group(89).into()],
-                messages: vec![],
-                users: vec![],
-            })
-            .to_bytes()),
-            "server_error" => Err(rpc(500, "INTERNAL")),
-            "unexpected_not_modified" => Ok(Dialogs::NotModified(
-                tl::types::messages::DialogsNotModified { count: 8 },
-            )
-            .to_bytes()),
-            _ => Ok(page(&[], vec![])),
-        };
-        script.expect(list(1).to_bytes(), archive);
-        let rows = client
-            .joined_group_memberships(&[42, 43, 44], async || Ok(()))
-            .await
-            .unwrap();
-        if state == "empty" {
-            assert_eq!(rows, [Evidence::NotMember; 3]);
-        } else if state == "left" {
-            assert_eq!(
-                rows,
-                [Evidence::Member, Evidence::NotMember, Evidence::NotMember]
-            );
-        } else {
-            assert_eq!(
-                rows,
-                [
-                    Evidence::Member,
-                    Evidence::Inconclusive,
-                    Evidence::Inconclusive
-                ]
-            );
-        }
-        assert!(script.is_empty());
-    }
-}
-
-#[tokio::test]
-async fn joined_list_does_not_turn_invalid_or_duplicate_peers_into_negative_evidence() {
-    let (mut client, _runner, _root) = stalled_client().await;
-    client.send_adapter.fixture = Some(Default::default());
-    let script = client.send_adapter.fixture.as_ref().unwrap();
-    let mut min = group(42);
-    min.min = true;
-    let mut broadcast = group(43);
-    broadcast.broadcast = true;
-    broadcast.megagroup = false;
-    let mut changed = group(44);
-    changed.left = true;
-    let denied = tl::types::ChannelForbidden {
-        id: 45,
-        access_hash: 3,
-        title: "Private".into(),
-        broadcast: false,
-        megagroup: true,
-        monoforum: false,
-        until_date: None,
-    };
-    script.expect(
-        list(0).to_bytes(),
-        Ok(page(
-            &[42, 43, 44, 45, 46],
-            vec![
-                min.into(),
-                broadcast.into(),
-                group(44).into(),
-                denied.into(),
-                group(46).into(),
-                group(46).into(),
-            ],
-        )),
-    );
-    script.expect(
-        list(1).to_bytes(),
-        Ok(page(&[44, 47], vec![changed.into(), group(47).into()])),
-    );
-    let rows = client
-        .joined_group_memberships(&[42, 43, 44, 45, 46, 47], async || Ok(()))
-        .await
-        .unwrap();
-    assert_eq!(rows[5], Evidence::Member);
-    assert!(
-        rows[..5]
-            .iter()
-            .all(|r| !matches!(r, Evidence::Member | Evidence::NotMember))
-    );
-    assert!(script.is_empty());
-}
-
-#[tokio::test]
-async fn joined_list_does_not_report_absence_after_count_mismatch_or_repeated_page() {
-    for repeat in [false, true] {
-        let (mut client, _runner, _root) = stalled_client().await;
-        client.send_adapter.fixture = Some(Default::default());
-        let script = client.send_adapter.fixture.as_ref().unwrap();
-        let first = Dialogs::Slice(unrelated_page(1000)).to_bytes();
-        script.expect(list(0).to_bytes(), Ok(first.clone()));
-        script.expect(
-            after(0, 1099).to_bytes(),
-            Ok(if repeat { first } else { page(&[], vec![]) }),
-        );
-        script.expect(list(1).to_bytes(), Ok(page(&[42], vec![group(42).into()])));
-        let rows = client
-            .joined_group_memberships(&[42, 43], async || Ok(()))
-            .await
-            .unwrap();
-        assert_eq!(rows, [Evidence::Member, Evidence::Inconclusive]);
-        assert!(script.is_empty());
     }
 }
 
@@ -1124,12 +1021,12 @@ async fn joined_list_basic_user_and_old_migrated_chats_never_prove_supergroup_me
     let reply: Dialogs = tl::types::messages::Dialogs {
         dialogs: vec![basic.into(), user.into()],
         chats: vec![old.into(), group(45).into()],
-        users: vec![],
+        users: vec![crate::test_helpers::raw_tl_user(43, None, None, None).into()],
         messages: vec![],
     }
     .into();
-    script.expect(list(0).to_bytes(), Ok(reply.to_bytes()));
-    script.expect(list(1).to_bytes(), Ok(page(&[], vec![])));
+    script.expect(sdk_first().to_bytes(), Ok(reply.to_bytes()));
+
     let rows = client
         .joined_group_memberships(&[42, 43, 44, 45], async || Ok(()))
         .await
@@ -1144,162 +1041,6 @@ async fn joined_list_basic_user_and_old_migrated_chats_never_prove_supergroup_me
         ]
     );
     assert!(script.is_empty());
-}
-
-#[tokio::test]
-async fn joined_list_continues_to_archive_after_rejected_offset_and_never_retries_flood() {
-    for (code, name) in [
-        (400, "OFFSET_PEER_ID_INVALID"),
-        (401, "SESSION_REVOKED"),
-        (420, "FLOOD_WAIT"),
-    ] {
-        let (mut client, _runner, _root) = stalled_client().await;
-        client.send_adapter.fixture = Some(Default::default());
-        let script = client.send_adapter.fixture.as_ref().unwrap();
-        script.expect(
-            list(0).to_bytes(),
-            Ok(Dialogs::Slice(unrelated_page(1000)).to_bytes()),
-        );
-        script.expect(after(0, 1099).to_bytes(), Err(rpc(code, name)));
-        if code == 400 {
-            script.expect(list(1).to_bytes(), Ok(page(&[43], vec![group(43).into()])));
-        }
-        let rows = client
-            .joined_group_memberships(&[42, 43], async || Ok(()))
-            .await;
-        match code {
-            400 => assert_eq!(rows.unwrap(), [Evidence::Inconclusive, Evidence::Member]),
-            401 => assert!(matches!(rows, Err(Error::Auth(_)))),
-            _ => assert!(matches!(
-                rows,
-                Err(Error::RateLimit {
-                    retry_after_seconds: 12,
-                    ..
-                })
-            )),
-        }
-        assert!(script.is_empty());
-    }
-}
-
-#[tokio::test]
-async fn joined_list_bad_last_hash_can_preserve_a_match_but_not_prove_absence() {
-    let (mut client, _runner, _root) = stalled_client().await;
-    client.send_adapter.fixture = Some(Default::default());
-    let script = client.send_adapter.fixture.as_ref().unwrap();
-    let mut channel = group(42);
-    channel.access_hash = None;
-    let reply = tl::types::messages::DialogsSlice {
-        count: 4,
-        dialogs: vec![group_dialog(42)],
-        messages: vec![raw_tl_message(7, 123, 42)],
-        chats: vec![channel.into()],
-        users: vec![],
-    };
-    script.expect(list(0).to_bytes(), Ok(Dialogs::Slice(reply).to_bytes()));
-    script.expect(list(1).to_bytes(), Ok(page(&[], vec![])));
-    let rows = client
-        .joined_group_memberships(&[42, 43], async || Ok(()))
-        .await
-        .unwrap();
-    assert_eq!(rows, [Evidence::Member, Evidence::Inconclusive]);
-    assert!(script.is_empty());
-}
-
-#[tokio::test]
-async fn joined_list_invalid_selection_and_cancellation_abort_before_reading_more() {
-    let (mut client, _runner, _root) = stalled_client().await;
-    client.send_adapter.fixture = Some(Default::default());
-    let script = client.send_adapter.fixture.as_ref().unwrap();
-    for ids in [vec![42, 42], vec![], vec![0], (1..=21).collect()] {
-        assert!(matches!(
-            client
-                .joined_group_memberships(&ids, async || panic!("invalid admission"))
-                .await,
-            Err(Error::InvalidInput(_))
-        ));
-    }
-    script.expect(list(0).to_bytes(), Ok(page(&[42], vec![group(42).into()])));
-    let mut admitted = false;
-    let result = client
-        .joined_group_memberships(&[42, 43], || {
-            std::future::ready(if std::mem::replace(&mut admitted, true) {
-                Err(Error::Cancelled)
-            } else {
-                Ok(())
-            })
-        })
-        .await;
-    assert!(matches!(result, Err(Error::Cancelled)));
-    assert!(script.is_empty());
-}
-
-#[tokio::test]
-async fn joined_list_duplicate_or_archive_summary_cannot_turn_into_a_negative() {
-    for (duplicate, summary_id, has_archive) in [
-        (false, 42, false),
-        (true, 90, false),
-        (false, 90, false),
-        (false, 90, true),
-    ] {
-        let (mut client, _runner, _root) = stalled_client().await;
-        client.send_adapter.fixture = Some(Default::default());
-        let script = client.send_adapter.fixture.as_ref().unwrap();
-        let summary = tl::types::DialogFolder {
-            pinned: true,
-            folder: tl::types::Folder {
-                autofill_new_broadcasts: false,
-                autofill_public_groups: false,
-                autofill_new_correspondents: false,
-                id: 1,
-                title: String::new(),
-                photo: None,
-            }
-            .into(),
-            peer: tl::types::PeerChannel {
-                channel_id: summary_id,
-            }
-            .into(),
-            top_message: 7,
-            unread_muted_peers_count: 0,
-            unread_unmuted_peers_count: 0,
-            unread_muted_messages_count: 0,
-            unread_unmuted_messages_count: 0,
-        };
-        let dialogs = if duplicate {
-            vec![group_dialog(90), group_dialog(90)]
-        } else {
-            vec![summary.into()]
-        };
-        let reply: Dialogs = tl::types::messages::Dialogs {
-            dialogs,
-            users: vec![],
-            chats: vec![group(90).into()],
-            messages: vec![],
-        }
-        .into();
-        script.expect(list(0).to_bytes(), Ok(reply.to_bytes()));
-        script.expect(
-            list(1).to_bytes(),
-            Ok(if has_archive {
-                page(&[90], vec![group(90).into()])
-            } else {
-                page(&[], vec![])
-            }),
-        );
-        let rows = client
-            .joined_group_memberships(&[42], async || Ok(()))
-            .await
-            .unwrap();
-        assert_eq!(
-            rows,
-            [if has_archive {
-                Evidence::NotMember
-            } else {
-                Evidence::Inconclusive
-            }]
-        );
-    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1318,7 +1059,206 @@ async fn joined_list_deadline_cannot_certify_absence() {
 }
 
 #[tokio::test]
-async fn joined_list_pinned_head_and_excluded_pin_count_cover_the_whole_folder() {
+async fn sdk_partial_error_preserves_positives_but_flood_and_owner_failure_abort() {
+    use super::super::ListStop;
+    for (code, name) in [
+        (500, "INTERNAL"),
+        (400, "OFFSET_PEER_ID_INVALID"),
+        (420, "FLOOD_WAIT"),
+        (401, "SESSION_REVOKED"),
+    ] {
+        let (mut client, _runner, _root) = stalled_client().await;
+        client.send_adapter.fixture = Some(Default::default());
+        let script = client.send_adapter.fixture.as_ref().unwrap();
+        let mut first = unrelated_page(1000);
+        first.dialogs[0] = group_dialog(42);
+        first.chats[0] = group(42).into();
+        script.expect(sdk_first().to_bytes(), Ok(Dialogs::Slice(first).to_bytes()));
+        script.expect(sdk_after(1099).to_bytes(), Err(rpc(code, name)));
+        let result = client
+            .joined_group_memberships_with_coverage(&[42, 43], async || Ok(()))
+            .await;
+        match code {
+            420 => assert!(matches!(
+                result,
+                Err(Error::RateLimit {
+                    retry_after_seconds: 12,
+                    ..
+                })
+            )),
+            401 => assert!(matches!(result, Err(Error::Auth(_)))),
+            _ => {
+                let (rows, coverage) = result.unwrap();
+                assert_eq!(rows, [Evidence::Member, Evidence::Inconclusive]);
+                assert!(coverage.paginated && !coverage.complete);
+                assert_eq!(coverage.stop, ListStop::Upstream);
+            }
+        }
+        assert!(script.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn sdk_list_ambiguous_or_minimal_or_inaccessible_peers_are_not_confirmed() {
+    let (mut client, _runner, _root) = stalled_client().await;
+    client.send_adapter.fixture = Some(Default::default());
+    let script = client.send_adapter.fixture.as_ref().unwrap();
+    let mut min = group(42);
+    min.min = true;
+    let mut broadcast = group(43);
+    broadcast.broadcast = true;
+    broadcast.megagroup = false;
+    let denied = tl::types::ChannelForbidden {
+        id: 45,
+        access_hash: 3,
+        title: "Private".into(),
+        broadcast: false,
+        megagroup: true,
+        monoforum: false,
+        until_date: None,
+    };
+    let mut no_hash = group(47);
+    no_hash.access_hash = None;
+    let mut channel = group(48);
+    channel.monoforum = true;
+    script.expect(
+        sdk_first().to_bytes(),
+        Ok(page(
+            &[42, 43, 44, 45, 46, 47, 48],
+            vec![
+                min.into(),
+                broadcast.into(),
+                denied.into(),
+                group(46).into(),
+                group(46).into(),
+                no_hash.into(),
+                channel.into(),
+            ],
+        )),
+    );
+    let (rows, trace) = client
+        .joined_group_memberships_with_coverage(&[42, 43, 44, 45, 46, 47, 48], async || Ok(()))
+        .await
+        .unwrap();
+    assert!(!trace.complete);
+    assert_eq!(rows[5], Evidence::Member);
+    assert!(
+        rows.iter()
+            .enumerate()
+            .all(|(i, r)| i == 5 || *r == Evidence::Inconclusive)
+    );
+    assert!(script.is_empty());
+}
+
+#[tokio::test]
+async fn sdk_list_validation_and_cancellation_stop_before_network() {
+    let (mut client, _runner, _root) = stalled_client().await;
+    client.send_adapter.fixture = Some(Default::default());
+    let script = client.send_adapter.fixture.as_ref().unwrap();
+    for ids in [vec![42, 42], vec![], vec![0], (1..=21).collect()] {
+        assert!(matches!(
+            client
+                .joined_group_memberships(&ids, async || panic!("invalid admission"))
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+    }
+    script.expect(
+        sdk_first().to_bytes(),
+        Ok(Dialogs::Slice(unrelated_page(1000)).to_bytes()),
+    );
+    let mut admitted = false;
+    let result = client
+        .joined_group_memberships(&[42, 43], || {
+            std::future::ready(if std::mem::replace(&mut admitted, true) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            })
+        })
+        .await;
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!(script.is_empty());
+}
+
+#[tokio::test]
+async fn sdk_list_keeps_ambiguous_and_empty_segments_unknown() {
+    for case in [
+        "empty_slice",
+        "not_modified",
+        "repeat",
+        "short",
+        "missing_hash",
+        "count_mismatch",
+        "no_offset",
+    ] {
+        let (mut client, _runner, _root) = stalled_client().await;
+        client.send_adapter.fixture = Some(Default::default());
+        let script = client.send_adapter.fixture.as_ref().unwrap();
+        let mut first = unrelated_page(1000);
+        first.dialogs[0] = group_dialog(42);
+        first.chats[0] = group(42).into();
+        first.count = 102;
+        let mut matched = true;
+        match case {
+            "empty_slice" => {
+                matched = false;
+                first.dialogs.clear();
+                first.chats.clear();
+                first.messages.clear();
+                first.count = 0;
+            }
+            "short" => {
+                first.dialogs.truncate(1);
+            }
+            "missing_hash" => {
+                let Chat::Channel(last) = &mut first.chats[99] else {
+                    unreachable!()
+                };
+                last.access_hash = None;
+            }
+            "no_offset" => {
+                first.messages.clear();
+            }
+            _ => (),
+        }
+        let data = Dialogs::Slice(first).to_bytes();
+        script.expect(sdk_first().to_bytes(), Ok(data.clone()));
+        match case {
+            "repeat" => script.expect(sdk_after(1099).to_bytes(), Ok(data)),
+            "not_modified" => script.expect(
+                sdk_after(1099).to_bytes(),
+                Ok(
+                    Dialogs::NotModified(tl::types::messages::DialogsNotModified { count: 102 })
+                        .to_bytes(),
+                ),
+            ),
+            "count_mismatch" => script.expect(sdk_after(1099).to_bytes(), Ok(page(&[], vec![]))),
+            _ => (),
+        }
+        let (rows, trace) = client
+            .joined_group_memberships_with_coverage(&[42, 43], async || Ok(()))
+            .await
+            .unwrap();
+        assert!(!trace.complete, "{case}");
+        assert_eq!(
+            rows,
+            [
+                if matched {
+                    Evidence::Member
+                } else {
+                    Evidence::Inconclusive
+                },
+                Evidence::Inconclusive
+            ],
+            "{case}"
+        );
+        assert!(script.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn sdk_list_pins_and_archive_prove_positives_hashless_or_left_even_with_top_messages() {
     let (mut client, _runner, _root) = stalled_client().await;
     client.send_adapter.fixture = Some(Default::default());
     let script = client.send_adapter.fixture.as_ref().unwrap();
@@ -1326,56 +1266,380 @@ async fn joined_list_pinned_head_and_excluded_pin_count_cover_the_whole_folder()
         unreachable!()
     };
     pin.pinned = true;
-    let first = tl::types::messages::DialogsSlice {
-        count: 2,
-        dialogs: vec![pin.into()],
-        chats: vec![group(42).into()],
-        messages: vec![],
+    pin.folder_id = Some(1);
+    let mut no_hash = group(42);
+    no_hash.access_hash = None;
+    let mut left = group(43);
+    left.left = true;
+    let d = tl::types::messages::Dialogs {
+        dialogs: vec![pin.into(), group_dialog(43)],
+        chats: vec![no_hash.into(), left.into()],
         users: vec![],
+        messages: vec![raw_tl_message(7, 234, 42)],
     };
-    let second = tl::types::messages::DialogsSlice {
-        count: 1,
-        dialogs: vec![group_dialog(90)],
-        chats: vec![group(90).into()],
-        messages: vec![],
-        users: vec![],
-    };
-    script.expect(list(0).to_bytes(), Ok(Dialogs::Slice(first).to_bytes()));
-    script.expect(
-        GetDialogs {
-            exclude_pinned: true,
-            ..list(0)
-        }
-        .to_bytes(),
-        Ok(Dialogs::Slice(second).to_bytes()),
-    );
-    script.expect(list(1).to_bytes(), Ok(page(&[], vec![])));
-    let rows = client
-        .joined_group_memberships(&[42, 43], async || Ok(()))
+    script.expect(sdk_first().to_bytes(), Ok(Dialogs::Dialogs(d).to_bytes()));
+    let (rows, trace) = client
+        .joined_group_memberships_with_coverage(&[42, 43, 44], async || Ok(()))
         .await
         .unwrap();
-    assert_eq!(rows, [Evidence::Member, Evidence::NotMember]);
+    assert!(trace.complete && !trace.paginated);
+    assert_eq!(
+        rows,
+        [Evidence::Member, Evidence::NotMember, Evidence::NotMember]
+    );
     assert!(script.is_empty());
 }
 
 #[tokio::test]
-async fn joined_list_an_empty_partial_page_cannot_certify_absence() {
+async fn sdk_bridge_rejects_non_dialog_requests_without_forwarding() {
+    let (handle, mut receiver) = grammers_mtsender::SenderPoolHandle::dialog_requests();
+    let (sent, received) =
+        tokio::join!(handle.raw_invoke_in_dc(1, get(42, 0)), receiver.next_page());
+    assert!(sent.is_err() && received.is_err());
+}
+
+#[tokio::test]
+async fn sdk_does_not_lose_the_next_page_when_an_archive_summary_is_in_the_first_slice() {
     let (mut client, _runner, _root) = stalled_client().await;
     client.send_adapter.fixture = Some(Default::default());
     let script = client.send_adapter.fixture.as_ref().unwrap();
-    let partial = tl::types::messages::DialogsSlice {
-        count: 0,
-        dialogs: vec![],
-        chats: vec![],
+    let mut first = unrelated_page(1000);
+    first.count = 101;
+    first.dialogs[0] = archive_summary(1000);
+    script.expect(sdk_first().to_bytes(), Ok(Dialogs::Slice(first).to_bytes()));
+    script.expect(
+        sdk_after(1099).to_bytes(),
+        Ok(page(&[43], vec![group(43).into()])),
+    );
+    let (rows, coverage) = client
+        .joined_group_memberships_with_coverage(&[42, 43], async || Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(rows, [Evidence::Inconclusive, Evidence::Member]);
+    assert!(coverage.paginated && !coverage.complete);
+    assert!(script.is_empty());
+}
+
+#[tokio::test]
+async fn sdk_controls_cursor_and_can_continue_past_missing_tail_message() {
+    let (mut client, _runner, _root) = stalled_client().await;
+    client.send_adapter.fixture = Some(Default::default());
+    let script = client.send_adapter.fixture.as_ref().unwrap();
+    let mut first = unrelated_page(1000);
+    first.count = 101;
+    first.messages.pop();
+    script.expect(sdk_first().to_bytes(), Ok(Dialogs::Slice(first).to_bytes()));
+    // This is the actual pinned SDK request, not an offset built by Connector.
+    let mut next = sdk_after(1099);
+    next.offset_date += 1;
+    script.expect(next.to_bytes(), Ok(page(&[43], vec![group(43).into()])));
+    let (rows, coverage) = client
+        .joined_group_memberships_with_coverage(&[42, 43], async || Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(rows, [Evidence::Inconclusive, Evidence::Member]);
+    assert!(!coverage.complete && coverage.paginated);
+    assert!(script.is_empty());
+}
+
+#[tokio::test]
+async fn sdk_unambiguous_archive_summary_with_a_real_dialog_keeps_the_directory_usable() {
+    let (mut client, _runner, _root) = stalled_client().await;
+    client.send_adapter.fixture = Some(Default::default());
+    let script = client.send_adapter.fixture.as_ref().unwrap();
+    let summary = archive_summary(42);
+    let Dialog::Dialog(mut archived) = group_dialog(42) else {
+        unreachable!()
+    };
+    archived.folder_id = Some(1);
+    let response = Dialogs::Dialogs(tl::types::messages::Dialogs {
+        dialogs: vec![summary, group_dialog(43), archived.into()],
+        chats: vec![group(43).into(), group(42).into()],
+        messages: vec![],
+        users: vec![],
+    })
+    .to_bytes();
+    script.expect(sdk_first().to_bytes(), Ok(response.clone()));
+    let directory = client
+        .get_joined_groups(100, 0, async || Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(
+        directory
+            .channels
+            .iter()
+            .map(|c| c.id.get())
+            .collect::<Vec<_>>(),
+        [43, 42]
+    );
+    script.expect(sdk_first().to_bytes(), Ok(response));
+    let result = client
+        .joined_group_memberships(&[42, 43, 44], async || Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        [Evidence::Member, Evidence::Member, Evidence::NotMember]
+    );
+    assert!(script.is_empty());
+}
+
+#[tokio::test]
+async fn sdk_ambiguous_tail_cannot_certify_coverage_even_if_count_matches() {
+    let (mut client, _runner, _root) = stalled_client().await;
+    client.send_adapter.fixture = Some(Default::default());
+    let script = client.send_adapter.fixture.as_ref().unwrap();
+    let mut first = unrelated_page(1000);
+    first.count = 101;
+    first.messages.insert(0, raw_tl_message(9, 800, 1099));
+    script.expect(sdk_first().to_bytes(), Ok(Dialogs::Slice(first).to_bytes()));
+    let next = GetDialogs {
+        offset_date: 800,
+        offset_id: 9,
+        ..sdk_after(1099)
+    };
+    script.expect(next.to_bytes(), Ok(page(&[42], vec![group(42).into()])));
+    let (rows, coverage) = client
+        .joined_group_memberships_with_coverage(&[42, 43], async || Ok(()))
+        .await
+        .unwrap();
+    assert!(coverage.paginated && !coverage.complete);
+    assert_eq!(rows, [Evidence::Member, Evidence::Inconclusive]);
+    assert!(script.is_empty());
+}
+
+#[tokio::test]
+async fn sdk_unrelated_community_never_blocks_real_groups_or_acts_as_a_group() {
+    for collapsed in [false, true] {
+        let (mut client, _runner, _root) = stalled_client().await;
+        client.send_adapter.fixture = Some(Default::default());
+        let script = client.send_adapter.fixture.as_ref().unwrap();
+        let Dialog::Dialog(row) = group_dialog(90) else {
+            unreachable!()
+        };
+        let community = tl::types::Community {
+            creator: false,
+            left: false,
+            min: false,
+            collapsed_in_dialogs: collapsed,
+            id: 90,
+            access_hash: Some(1090),
+            title: "Other".into(),
+            photo: tl::enums::ChatPhoto::Empty,
+            date: 0,
+            admin_rights: None,
+            default_banned_rights: None,
+        };
+        let community_dialog = tl::types::DialogCommunity {
+            pinned: false,
+            community_id: 90,
+            notify_settings: row.notify_settings,
+        };
+        let response = Dialogs::Dialogs(tl::types::messages::Dialogs {
+            dialogs: vec![community_dialog.into(), group_dialog(42)],
+            chats: vec![community.into(), group(42).into()],
+            messages: vec![],
+            users: vec![],
+        })
+        .to_bytes();
+        script.expect(sdk_first().to_bytes(), Ok(response.clone()));
+        let directory = client
+            .get_joined_groups(100, 0, async || Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(directory.total, 1);
+        assert_eq!(directory.channels[0].id.get(), 42);
+        script.expect(sdk_first().to_bytes(), Ok(response));
+        let (rows, trace) = client
+            .joined_group_memberships_with_coverage(&[42, 43, 90], async || Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(rows[0], Evidence::Member);
+        assert_eq!(rows[2], Evidence::Inconclusive);
+        assert_eq!(
+            rows[1],
+            if collapsed {
+                Evidence::Inconclusive
+            } else {
+                Evidence::NotMember
+            }
+        );
+        assert_eq!(trace.complete, !collapsed);
+        assert!(script.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn sdk_archive_preview_alone_preserves_directory_groups_but_cannot_establish_absence() {
+    let (mut client, _runner, _root) = stalled_client().await;
+    client.send_adapter.fixture = Some(Default::default());
+    let script = client.send_adapter.fixture.as_ref().unwrap();
+    let mut first = unrelated_page(1000);
+    first.count = 101;
+    first.dialogs[0] = archive_summary(1000);
+    for _ in 0..2 {
+        script.expect(
+            sdk_first().to_bytes(),
+            Ok(Dialogs::Slice(first.clone()).to_bytes()),
+        );
+        script.expect(
+            sdk_after(1099).to_bytes(),
+            Ok(page(&[42], vec![group(42).into()])),
+        );
+    }
+    let directory = client
+        .get_joined_groups(100, 0, async || Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(directory.total, 1);
+    assert_eq!(directory.channels[0].id.get(), 42);
+    let (rows, coverage) = client
+        .joined_group_memberships_with_coverage(&[42, 43], async || Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(rows, [Evidence::Member, Evidence::Inconclusive]);
+    assert!(coverage.paginated && !coverage.complete);
+    assert!(script.is_empty());
+}
+
+#[tokio::test]
+async fn sdk_community_at_a_page_boundary_does_not_hide_the_next_group() {
+    let (mut client, _runner, _root) = stalled_client().await;
+    client.send_adapter.fixture = Some(Default::default());
+    let script = client.send_adapter.fixture.as_ref().unwrap();
+    let mut first = unrelated_page(1000);
+    first.count = 101;
+    let Dialog::Dialog(d) = group_dialog(1099) else {
+        unreachable!()
+    };
+    first.dialogs[99] = tl::types::DialogCommunity {
+        pinned: false,
+        community_id: 1099,
+        notify_settings: d.notify_settings,
+    }
+    .into();
+    first.chats[99] = tl::types::Community {
+        creator: false,
+        left: false,
+        min: false,
+        collapsed_in_dialogs: false,
+        id: 1099,
+        access_hash: Some(2099),
+        title: "Other".into(),
+        photo: tl::enums::ChatPhoto::Empty,
+        date: 0,
+        admin_rights: None,
+        default_banned_rights: None,
+    }
+    .into();
+    first.messages.pop();
+    let mut sdk_offset = sdk_after(1099);
+    sdk_offset.offset_date += 1;
+    for _ in 0..2 {
+        script.expect(
+            sdk_first().to_bytes(),
+            Ok(Dialogs::Slice(first.clone()).to_bytes()),
+        );
+        script.expect(
+            sdk_offset.to_bytes(),
+            Ok(page(&[42], vec![group(42).into()])),
+        );
+    }
+    let groups = client
+        .get_joined_groups(100, 0, async || Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(groups.total, 1);
+    let (rows, c) = client
+        .joined_group_memberships_with_coverage(&[42, 43], async || Ok(()))
+        .await
+        .unwrap();
+    assert!(c.paginated && !c.complete);
+    assert_eq!(rows, [Evidence::Member, Evidence::Inconclusive]);
+    assert!(script.is_empty());
+}
+
+fn archive_summary(id: i64) -> Dialog {
+    tl::types::DialogFolder {
+        pinned: true,
+        folder: tl::types::Folder {
+            autofill_new_broadcasts: false,
+            autofill_public_groups: false,
+            autofill_new_correspondents: false,
+            id: 1,
+            title: String::new(),
+            photo: None,
+        }
+        .into(),
+        peer: tl::types::PeerChannel { channel_id: id }.into(),
+        top_message: 7,
+        unread_muted_peers_count: 0,
+        unread_unmuted_peers_count: 0,
+        unread_muted_messages_count: 0,
+        unread_unmuted_messages_count: 0,
+    }
+    .into()
+}
+
+#[tokio::test]
+async fn sdk_pinned_summary_can_be_excluded_from_later_slice_total() {
+    let (mut client, _runner, _root) = stalled_client().await;
+    client.send_adapter.fixture = Some(Default::default());
+    let script = client.send_adapter.fixture.as_ref().unwrap();
+    let mut first = unrelated_page(1000);
+    first.count = 101;
+    first.dialogs[0] = archive_summary(1000);
+    let terminal = tl::types::messages::DialogsSlice {
+        count: 100,
+        dialogs: vec![group_dialog(42)],
+        chats: vec![group(42).into()],
         messages: vec![],
         users: vec![],
     };
-    script.expect(list(0).to_bytes(), Ok(Dialogs::Slice(partial).to_bytes()));
-    script.expect(list(1).to_bytes(), Ok(page(&[], vec![])));
-    let rows = client
-        .joined_group_memberships(&[42], async || Ok(()))
+    for _ in 0..2 {
+        script.expect(
+            sdk_first().to_bytes(),
+            Ok(Dialogs::Slice(first.clone()).to_bytes()),
+        );
+        script.expect(
+            sdk_after(1099).to_bytes(),
+            Ok(Dialogs::Slice(terminal.clone()).to_bytes()),
+        );
+    }
+    let directory = client
+        .get_joined_groups(20, 0, async || Ok(()))
         .await
         .unwrap();
-    assert_eq!(rows, [Evidence::Inconclusive]);
+    assert_eq!(directory.total, 1);
+    let (rows, coverage) = client
+        .joined_group_memberships_with_coverage(&[42, 43], async || Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(rows, [Evidence::Member, Evidence::Inconclusive]);
+    assert!(!coverage.complete);
+}
+
+#[tokio::test]
+async fn sdk_preview_and_tail_sharing_a_message_cannot_prove_absence() {
+    let (mut client, _runner, _root) = stalled_client().await;
+    client.send_adapter.fixture = Some(Default::default());
+    let script = client.send_adapter.fixture.as_ref().unwrap();
+    let mut first = unrelated_page(1000);
+    first.count = 100;
+    first.dialogs[0] = archive_summary(1099);
+    let Dialog::Dialog(archived) = &mut first.dialogs[99] else {
+        unreachable!()
+    };
+    archived.folder_id = Some(1);
+    script.expect(sdk_first().to_bytes(), Ok(Dialogs::Slice(first).to_bytes()));
+    let mut actual = sdk_after(1099);
+    actual.offset_date += 1;
+    script.expect(actual.to_bytes(), Ok(page(&[42], vec![group(42).into()])));
+    let (rows, coverage) = client
+        .joined_group_memberships_with_coverage(&[42, 43], async || Ok(()))
+        .await
+        .unwrap();
+    assert!(coverage.paginated && !coverage.complete);
+    assert_eq!(rows, [Evidence::Member, Evidence::Inconclusive]);
     assert!(script.is_empty());
 }

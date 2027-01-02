@@ -87,6 +87,45 @@ pub struct SenderPoolFatHandle {
 #[derive(Clone)]
 pub struct SenderPoolHandle(mpsc::UnboundedSender<Request>);
 
+/// Isolated SDK dialog iterator input. No runner, connection or session is created.
+pub struct DialogRequests(mpsc::UnboundedReceiver<Request>);
+
+/// One SDK-generated getDialogs request and its single-use reply channel.
+pub struct DialogPage {
+    pub request: tl::functions::messages::GetDialogs,
+    tx: oneshot::Sender<Result<InvokeResponse, InvocationError>>,
+}
+
+impl DialogPage {
+    /// Supply the admitted page to the waiting SDK iterator.
+    pub fn respond(self, page: tl::enums::messages::Dialogs) -> Result<(), InvocationError> {
+        use tl::Serializable;
+        self.tx
+            .send(Ok(page.to_bytes()))
+            .map_err(|_| InvocationError::Dropped("dialog iterator closed"))
+    }
+}
+
+impl DialogRequests {
+    /// Only getDialogs can cross this boundary. Closing either side cancels the pending call.
+    pub async fn next_page(&mut self) -> Result<DialogPage, InvocationError> {
+        use tl::Identifiable;
+        use tl::functions::messages::GetDialogs;
+        let Some(Request::Invoke { body, tx, .. }) = self.0.recv().await else {
+            return Err(InvocationError::Dropped(
+                "unexpected dialog iterator request",
+            ));
+        };
+        let data = body
+            .strip_prefix(&GetDialogs::CONSTRUCTOR_ID.to_le_bytes())
+            .ok_or(InvocationError::Dropped(
+                "unexpected dialog iterator method",
+            ))?;
+        let request = GetDialogs::from_bytes(data)?;
+        Ok(DialogPage { request, tx })
+    }
+}
+
 /// Builder to configure the runner to drive I/O and linked handles.
 pub struct SenderPool {
     /// The single mutable instance responsible for driving I/O.
@@ -129,6 +168,13 @@ impl Deref for SenderPoolFatHandle {
 }
 
 impl SenderPoolHandle {
+    /// Connect a local SDK iterator to an admission-controlled dialog source.
+    /// The handle has no access to a real sender pool or to its retry policy.
+    pub fn dialog_requests() -> (Self, DialogRequests) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self(tx), DialogRequests(rx))
+    }
+
     /// Communicate with the running [`SenderPoolRunner`] instance
     /// to invoke the request in the specified datacenter.
     pub async fn invoke_in_dc<R: tl::RemoteCall>(

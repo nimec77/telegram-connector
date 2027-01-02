@@ -371,7 +371,7 @@ async fn group_directory_paginates_only_current_basic_groups_and_supergroups() {
         (1, PeerNamespace::Channel, "Test Channel"),
     ] {
         let page = client
-            .get_joined_groups(1, offset)
+            .get_joined_groups(1, offset, async || Ok(()))
             .await
             .expect("group directory");
         assert_eq!(page.total, 2);
@@ -382,7 +382,7 @@ async fn group_directory_paginates_only_current_basic_groups_and_supergroups() {
         assert_eq!(row.name.as_str(), name);
     }
     let empty = client
-        .get_joined_groups(1, 2)
+        .get_joined_groups(1, 2, async || Ok(()))
         .await
         .expect("past last group");
     assert_eq!(empty.total, 2);

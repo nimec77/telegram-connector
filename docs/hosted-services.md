@@ -333,22 +333,45 @@ returns 403. Omission preserves the previous behavior, including any
 separately configured bounded discovery. The backend cannot supply targets.
 Use the same response and error handling as for the other membership check.
 
-Connector walks the owner's regular and archived dialogs in pages of up to
-100 under the account rate limit, traversal timeout and original HTTP
-deadline. It charges one token per page and one per opening and closing
-identity check. This mode has no fixed page limit. It skips public username
-resolution and individual `channels.getChannels` calls, even for registered
-public names. It compares exact supergroup IDs using the joined-group list
-rules. A full joined row can establish membership without an access hash.
-A group title, invitation, migration hint or folder preview cannot.
+The owner's group directory and this check share the SDK's
+`Client::iter_dialogs` traversal. It requests the ordinary unfiltered list
+with the folder selector omitted. Regular, pinned and archived conversations
+can appear in the same page. The SDK chooses the offsets. Connector charges
+one token per page and one per opening and closing identity check. There is
+no fixed page cap. The original HTTP deadline, per-page timeout, traversal
+timeout and account rate limit apply. Peer and update metadata stays in
+memory for this walk. The retained sender makes the calls.
 
-Only a reliable traversal of both folders can establish `not_member` for
-an absent group. Duplicate or conflicting evidence, broken offsets,
-inconsistent totals or missing pages can leave results `unavailable` with
-reason `inconclusive`. Preserve independently verified matches. Discard all
-rows on shared authentication, rate, cancellation or request deadline errors.
-Keep writer eligibility, explicit consent and live send-time checks separate.
-The optional bounded discovery diagnostics do not include the full list.
+Only an actual joined supergroup dialog with the exact permitted typed ID
+can establish membership. It needs no individual `channels.getChannels`
+lookup, username or access hash. A title, migration hint or folder preview
+cannot establish membership. Unknown coverage can never establish absence.
+Preserve verified matches even when another result is `unavailable` with
+reason `inconclusive`. Discard all rows on shared authentication, rate,
+cancellation or request deadline errors. Keep writer eligibility, explicit
+consent and live send-time checks separate.
+
+After successful owner and binding revalidation, the
+`telegram_group_check` event uses stage `joined_list` and includes only
+coarse traversal evidence in `joined_list`. The boolean `paginated` indicates
+a continuation was attempted. The boolean `complete` describes coverage of
+the SDK list. The existing HTTP `complete` field describes whether all
+permitted groups have a definite result. These can differ.
+
+| `stop` | Meaning |
+| --- | --- |
+| `exhausted` | The SDK reached the end with consistent coverage. |
+| `count_mismatch` | The reported total disagreed with the walk. |
+| `archive_preview`, `collapsed_community` | An archive preview or collapsed community leaves some membership unverified. The directory can still show groups the SDK listed. |
+| `invalid_page` | Missing or ambiguous peer metadata or an unexpected reply prevented reliable coverage. |
+| `unsafe_offset` | Incomplete or ambiguous tail metadata made continuation unreliable. |
+| `repeated` | A peer or pagination position repeated. |
+| `upstream`, `timeout` | A page failed or the list ran out of time. |
+
+This evidence contains no target references, names, chat counts, offsets,
+hashes, credentials, messages or correlation keys. The separate bounded
+discovery option and its row diagnostics apply to the original unmarked
+requests.
 
 #### Configure public group resolution
 
