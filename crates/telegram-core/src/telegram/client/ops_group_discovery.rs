@@ -13,6 +13,8 @@ use grammers_client::tl::functions::messages::GetDialogs;
 use grammers_client::{InvocationError, tl};
 use grammers_session::types::{PeerAuth, PeerId, PeerRef};
 
+mod joined_list;
+
 const FIRST_PASS_PAGES: usize = 3;
 
 /// Why a folder stopped contributing to a bounded membership check.

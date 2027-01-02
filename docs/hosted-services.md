@@ -240,11 +240,13 @@ callback. Consent and delivery each perform their own checks.
 
 #### Check each permitted group
 
-In v0.41.0, `POST /v1/telegram/group-memberships` accepts the same private
+By default `POST /v1/telegram/group-memberships` accepts the same private
 request and [shared error handling](#check-eligibility-before-writer-consent)
 as `writer-eligibility`. The latter retains its v0.40.0 response shape.
 Choose one check per attempt. Use only the backend's verified owner ID and
 private binding. Never accept targets, usernames or invites from the caller.
+The separate [joined-list mode](#check-the-owners-joined-group-list) requires
+explicit permission and a fresh action from the owner.
 
 ```http
 POST /v1/telegram/group-memberships HTTP/1.1
@@ -290,6 +292,63 @@ retained sign-in. Omitting the binding, for example `{"telegram_user_id":"101"}`
 produces this response without contacting Telegram. A malformed binding
 returns HTTP 400. A shared identity, policy, rate or deadline failure cannot
 produce partial results, even after a positive probe.
+
+#### Check the owner's joined group list
+
+Starting in v0.44.0, a registered backend can ask Connector to check the
+signed-in owner's joined groups directly. The operator must enable
+`"membership_joined_groups": true` in that backend's
+`telegram_auth.clients.<id>` registration. This option defaults to false.
+Keep the existing private TLS proxy, writer policy, permitted group IDs and
+deployment ceiling. No new route, credentials, observer or database migration
+is needed. Remove the option before reverting to an older binary.
+
+**Obtain fresh permission for each check.** Show the owner which groups
+will be checked and explain that Connector may read their full Telegram chat
+list, including archived chats. Telegram may include other peers and top
+messages. Connector discards message contents and keeps only temporary data
+needed to traverse the list and match groups. The app receives only the
+permitted membership results. This check never joins groups or grants sending
+rights. An incomplete list can leave some results unknown.
+
+Bind that approval to the signed-in browser, account, retained connection
+and current selection policy. Consume it once before making the private
+request. A login, an earlier check or approval of a six-page search does
+not suffice. The literal `"v1"` attests the backend verified this action.
+The backend enforces one-time use. Connector does not store a consent receipt.
+Do not poll, replay, automatically retry, or silently fall back to a different
+check. Obtain another approval before repeating a failed check.
+
+```http
+POST /v1/telegram/group-memberships HTTP/1.1
+Authorization: Basic <registered-backend-credentials>
+Content-Type: application/json
+
+{"telegram_user_id":"101","session_binding":"<private-43-character-binding>","joined_groups_consent":"v1"}
+```
+
+Only the exact string `"v1"` selects this mode. A malformed marker or a
+marker on `writer-eligibility` returns HTTP 400. An unapproved registration
+returns 403. Omission preserves the previous behavior, including any
+separately configured bounded discovery. The backend cannot supply targets.
+Use the same response and error handling as for the other membership check.
+
+Connector walks the owner's regular and archived dialogs in pages of up to
+100 under the account rate limit, traversal timeout and original HTTP
+deadline. It charges one token per page and one per opening and closing
+identity check. This mode has no fixed page limit. It skips public username
+resolution and individual `channels.getChannels` calls, even for registered
+public names. It compares exact supergroup IDs using the joined-group list
+rules. A full joined row can establish membership without an access hash.
+A group title, invitation, migration hint or folder preview cannot.
+
+Only a reliable traversal of both folders can establish `not_member` for
+an absent group. Duplicate or conflicting evidence, broken offsets,
+inconsistent totals or missing pages can leave results `unavailable` with
+reason `inconclusive`. Preserve independently verified matches. Discard all
+rows on shared authentication, rate, cancellation or request deadline errors.
+Keep writer eligibility, explicit consent and live send-time checks separate.
+The optional bounded discovery diagnostics do not include the full list.
 
 #### Configure public group resolution
 

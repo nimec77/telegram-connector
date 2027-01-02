@@ -103,6 +103,7 @@ async fn body(response: Response) -> Value {
 struct DiscoveryOptions {
     enabled: bool,
     diagnostics: bool,
+    joined_groups: bool,
 }
 
 impl Server {
@@ -170,7 +171,7 @@ impl Server {
         if enabled {
             config.set_group_send_key("x".repeat(32).into());
         }
-        if usernames.is_some() || discovery.enabled {
+        if usernames.is_some() || discovery.enabled || discovery.joined_groups {
             // Explicitly seeded tokens must outlast wall-clock jitter in the RPC accounting tests.
             config.rate_limiting.refill_rate = 0.001;
         }
@@ -189,6 +190,9 @@ impl Server {
         }
         if discovery.diagnostics {
             registration["clients"]["app"]["membership_discovery_diagnostics"] = json!(true);
+        }
+        if discovery.joined_groups {
+            registration["clients"]["app"]["membership_joined_groups"] = json!(true);
         }
         let auth: TelegramAuthConfig = serde_json::from_value(registration).unwrap();
         let mut auth = success(auth.validate(&config, |name| {
@@ -934,6 +938,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "memberships_reassigned_name_cannot_fall_back_to_a_cached_match",
             "memberships_discovery_rechecks_only_cold_pins_and_creates_no_access",
             "memberships_revalidate_optional_diagnostics",
+            "reaches_the_eighth_page_and_archive_without_extra_target_reads",
             "join_two_groups_and_concurrent_decisions_submit_each_once_without_writer_rights",
         ])
         .env("RUST_LOG", "trace")
@@ -947,7 +952,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
         .trim_end()
         .rsplit_once('\n')
         .expect("child test summary");
-    assert!(summary.starts_with("test result: ok. 10 passed;"));
+    assert!(summary.starts_with("test result: ok. 11 passed;"));
     assert!(
         stderr.contains(r#""event":"telegram_join_http""#),
         "missing join diagnostics"
@@ -993,6 +998,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "session_binding",
             "supergroup:42",
             "private title",
+            "missing_alias",
             "fixture_alias",
             "other title",
             "example_one",

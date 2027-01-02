@@ -39,6 +39,12 @@ impl Listing {
 }
 
 impl TelegramClient {
+    // Both the owner directory and the read-only membership projection use
+    // the same peer conversion and the same joined-group listing rules.
+    pub(super) fn in_joined_group_list(&self, chat: &tl::enums::Chat) -> bool {
+        Listing::JoinedGroups.includes(&Peer::from_raw(&self.client, chat.clone()))
+    }
+
     pub(crate) async fn get_joined_groups(
         &self,
         limit: u32,

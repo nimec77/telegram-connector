@@ -2,6 +2,9 @@ use super::*;
 
 const MEMBERSHIPS: &str = "group-memberships";
 
+#[path = "joined_list.rs"]
+mod joined_list;
+
 fn no_connection() -> Value {
     json!({"status":"connection_required","complete":false,"groups":[]})
 }
@@ -164,6 +167,7 @@ async fn memberships_revalidate_optional_diagnostics() {
     let trace = || DiscoveryOptions {
         enabled: true,
         diagnostics: true,
+        ..DiscoveryOptions::default()
     };
     let f = Fixture::with_options(
         BOTH,

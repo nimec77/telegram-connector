@@ -201,12 +201,19 @@ paths:
         Check only this client's configured supergroups within the deployment ceiling.
         As for writer-eligibility, check the current binding, generation and live personal
         identity before and after the probes under one rate-limited request deadline.
-        A configured public username must resolve to the pinned supergroup in this session.
+        With no consent marker, a configured public username must resolve to the pinned supergroup in this session.
         For unresolved or inaccessible targets probed without a hash or username, the optional
         registration field membership_dialog_discovery enables a bounded check of the
         owner's main and archived dialogs. It is off by default and cannot be supplied
         by the caller. Only exact permitted supergroups are rechecked. Incidental
-        message contents and unrelated peers are discarded. Absence is inconclusive.
+        message contents and unrelated peers are discarded. Absence in this bounded fallback is inconclusive.
+        For a full joined-group check, the registration must explicitly enable
+        membership_joined_groups and the backend must attest fresh consent with
+        joined_groups_consent set to v1. This selects the retained owner's regular
+        and archived list directly. It requires no per-group lookup or access hash.
+        Missing targets can be negative only after trustworthy coverage of both
+        folders. On an incomplete list only proven positives qualify. Discard the
+        list after checking. Never automatically replay or downgrade this request.
         Failure to prove a target or access it never proves nonmembership.
         This read starts no login or handoff, grants no rights, joins no group and sends
         no message. Writer consent and delivery retain their independent live checks.
@@ -216,7 +223,7 @@ paths:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/TelegramWriterEligibilityRequest'}
+            schema: {$ref: '#/components/schemas/TelegramGroupMembershipsRequest'}
       responses:
         '200':
           description: |
@@ -3188,6 +3195,24 @@ components:
             status: {enum: [unknown, connection_required]}
             group_refs: {maxItems: 0}
             complete: {const: false}
+    TelegramGroupMembershipsRequest:
+      type: object
+      additionalProperties: false
+      required: [telegram_user_id]
+      properties:
+        telegram_user_id: {$ref: '#/components/schemas/TelegramUserId'}
+        session_binding:
+          $ref: '#/components/schemas/TelegramSecret'
+          writeOnly: true
+          description: Same backend's retained binding. Omission returns connection_required.
+        joined_groups_consent:
+          type: string
+          const: v1
+          description: |
+            Private registered backend attestation of a fresh one-time action authorizing
+            a full joined-group list check. Omit for the previous targeted behavior.
+            Never derive from a legacy notice, previous approval or login. Return 403
+            when the registration does not enable this mode. Invalid values return 400.
     TelegramGroupMemberships:
       type: object
       additionalProperties: false
