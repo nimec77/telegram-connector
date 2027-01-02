@@ -337,7 +337,7 @@ identity before and after probing. Budget one account token per identity check
 and per attempted Telegram lookup under one request deadline. Two targets
 require up to four tokens without usernames or six with both usernames pinned.
 The limiter refunds only unattempted checks. Smaller buckets may require a
-refill within the deadline. The bounded stderr queue emits best-effort
+refill within the deadline. By default the bounded stderr queue emits best-effort
 `telegram_group_check` records with a fixed stage and outcome. An incomplete
 result reports the first unresolved stage without identifying the target.
 Keep identifiers, group names, usernames, credentials,
@@ -371,9 +371,22 @@ include other peers and top messages. Connector discards their contents.
 It uses only the pagination coordinates needed to advance and the matching
 group references in memory. It does not populate a peer cache, update
 recording positions, call history or participant methods, or give the app
-the list. The normal and [archive folders](https://core.telegram.org/api/folders)
-each have a limit of three pages of 100 dialogs. The walk stops early when
-all targets have been found.
+the list. The walk stops as soon as every target has an observation.
+
+**Check consent before upgrading a deployment with discovery enabled.**
+Starting in v0.43.1 the regular and [archive folders](https://core.telegram.org/api/folders)
+share at most six pages of up to 100 dialogs each. Connector checks up to
+three pages in each folder first. If one folder ends or cannot continue,
+the other can use the remaining pages, up to five in either folder. When
+both folders have more pages, each still gets three. If the current notice
+promises a maximum of three pages per folder, update it and obtain consent
+for the revised limit before using discovery. Otherwise keep discovery off.
+
+Pagination starts with pinned chats included. Further pages exclude pins.
+When the last dialog lacks a usable offset, Connector searches backward for
+a single unpinned peer with a matching top message ID and date. A repeated
+offset stops that folder. A rejected continuation can still leave the other
+folder usable. Conflicting observations stay unresolved.
 
 Only an exact channel-namespace dialog with a full supergroup record and
 usable reference qualifies for a fresh `channels.getChannels` check in the
@@ -389,6 +402,38 @@ Two unmapped targets cost four calls if the initial probes suffice, seven
 when both are found on the first page and up to twelve over both folders.
 The original HTTP deadline and shared rate limit still apply. Honor
 `Retry-After` on HTTP 429. Never treat a failed check as an empty list.
+
+##### Diagnose an incomplete check
+
+For temporary troubleshooting, set `"membership_discovery_diagnostics": true`
+on the same registration and restart the direct API. It has no effect when
+discovery is disabled. Remove this field before returning to v0.43.0.
+Neither setting is accepted in an HTTP request.
+
+After the closing identity, permission and binding checks pass, the
+`telegram_group_check` stderr event can include a `discovery` object.
+Its `main` and `archive` fields describe why each folder stopped.
+
+| Folder result | Meaning |
+| --- | --- |
+| `not_started`, `targets_found` | No page needed, or every target already had an observation. |
+| `terminal` | Telegram returned a final page. |
+| `page_budget` | The combined limit stopped a folder with a continuation. |
+| `cursor_missing`, `no_progress`, `cursor_rejected` | The next offset was unusable, repeated or refused. |
+| `not_modified`, `failed` | No usable page was returned or an upstream fault stopped the walk. |
+
+Each entry in `discovery.rows` carries only a one-based `ordinal` in sorted
+permitted-group order for that check, a `stage` and an `outcome`. A direct
+probe or public-name lookup uses `direct` or `alias`. A list lookup uses
+`not_seen`, `missing_hash`, `rejected_peer`, `conflict` or `recheck`.
+The outcome is `verified` for either proven membership state or the
+unavailable reason. A `not_seen` row cannot establish nonmembership even
+when both folders returned final pages. The HTTP `complete` field continues
+to describe the evidence for the requested groups.
+
+Use the event transiently. Disable the option after diagnosis. Keep these
+events out of long-term logs and analytics. Never attach identifiers,
+chat counts, offsets, hashes, names, credentials, messages or raw errors.
 
 #### Join selected public supergroups
 

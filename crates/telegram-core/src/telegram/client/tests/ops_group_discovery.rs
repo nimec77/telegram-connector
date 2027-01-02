@@ -453,10 +453,11 @@ fn pinned_only_pages_advance_once_and_pagination_uses_the_correct_peer_and_times
         chats: vec![],
     };
     let first = list(1);
-    let unpinned = next_page(&first, &page).unwrap();
+    let mut seen = Vec::new();
+    let unpinned = next_page(&first, &page, &mut seen).unwrap();
     assert!(unpinned.exclude_pinned);
     assert_eq!(unpinned.folder_id, Some(1));
-    assert!(next_page(&unpinned, &page).is_none());
+    assert!(next_page(&unpinned, &page, &mut seen) == Err(FolderStop::CursorMissing));
     dialog.pinned = false;
     dialog.peer = tl::types::PeerUser { user_id: 42 }.into();
     page.dialogs = vec![dialog.clone().into()];
@@ -465,13 +466,13 @@ fn pinned_only_pages_advance_once_and_pagination_uses_the_correct_peer_and_times
     page.users.push(user.into());
     page.messages.push(raw_tl_message(7, 500, 42));
     // Same numeric ID and message ID, wrong namespace. Cannot be the offset.
-    assert!(next_page(&unpinned, &page).is_none());
+    assert!(next_page(&unpinned, &page, &mut seen) == Err(FolderStop::CursorMissing));
     let Message::Service(mut service) = raw_tl_message(7, 430, 42) else {
         unreachable!()
     };
     service.peer_id = dialog.peer;
     page.messages.push(service.into());
-    let cursor = next_page(&unpinned, &page).unwrap();
+    let cursor = next_page(&unpinned, &page, &mut seen).unwrap();
     assert_eq!(cursor.offset_date, 430);
     assert_eq!(cursor.offset_id, 7);
     assert_eq!(
@@ -481,5 +482,407 @@ fn pinned_only_pages_advance_once_and_pagination_uses_the_correct_peer_and_times
             access_hash: 82
         })
     );
-    assert!(next_page(&cursor, &page).is_none());
+    assert!(next_page(&cursor, &page, &mut seen) == Err(FolderStop::NoProgress));
+}
+
+fn after(folder: i32, id: i64) -> GetDialogs {
+    GetDialogs {
+        exclude_pinned: true,
+        offset_id: 7,
+        offset_date: 2_000_000_000 - id as i32,
+        offset_peer: tl::types::InputPeerChannel {
+            channel_id: id,
+            access_hash: id + 1000,
+        }
+        .into(),
+        ..list(folder)
+    }
+}
+
+fn unrelated_page(start: i64) -> tl::types::messages::DialogsSlice {
+    let mut slice = tl::types::messages::DialogsSlice {
+        count: 600,
+        dialogs: vec![],
+        messages: vec![],
+        chats: vec![],
+        users: vec![],
+    };
+    for id in start..start + 100 {
+        let mut channel = group(id);
+        channel.megagroup = false;
+        channel.broadcast = true;
+        slice.dialogs.push(group_dialog(id));
+        slice.chats.push(channel.into());
+        slice
+            .messages
+            .push(raw_tl_message(7, 2_000_000_000 - id as i32, id));
+    }
+    slice
+}
+
+#[tokio::test]
+async fn pagination_recovers_a_coherent_cursor_without_matching_by_title_or_crossing_peers() {
+    for missing_date in [true, false] {
+        let (mut client, _runner, _root) = stalled_client().await;
+        client.send_adapter.fixture = Some(Default::default());
+        let script = client.send_adapter.fixture.as_ref().unwrap();
+        let mut first = unrelated_page(1000);
+        if missing_date {
+            first.messages.pop();
+            first.messages.push(raw_tl_message(7, 800, 9999));
+            first.messages.push(raw_tl_message(8, 800, 1099));
+        } else {
+            let Chat::Channel(tail) = &mut first.chats[99] else {
+                unreachable!()
+            };
+            tail.access_hash = None;
+        }
+        script.expect(list(0).to_bytes(), Ok(Dialogs::Slice(first).to_bytes()));
+        script.expect(
+            after(0, 1098).to_bytes(),
+            Ok(page(&[42], vec![group(42).into()])),
+        );
+        script.expect(get(42, 1042), Ok(response(group(42))));
+        let result = client
+            .discover_group_memberships(&[42], async || Ok(()))
+            .await
+            .unwrap();
+        assert!(matches!(result.as_slice(), [Ok(Evidence::Member)]));
+        assert!(script.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pagination_uses_spare_sibling_pages_in_either_direction_and_matches_group_listing() {
+    use crate::telegram::client::metadata_fixture::MetadataFixture;
+    for (folder, pages) in [(0, 4), (0, 5), (1, 4), (1, 5)] {
+        let (mut client, _runner, _root) = stalled_client().await;
+        client.send_adapter.fixture = Some(Default::default());
+        let script = client.send_adapter.fixture.as_ref().unwrap();
+        let mut combined = Vec::new();
+        let mut request = list(folder);
+        for n in 1..=pages {
+            if (n == 4 && folder == 0) || (n == 1 && folder == 1) {
+                script.expect(list(1 - folder).to_bytes(), Ok(page(&[], vec![])));
+            }
+            if n == pages {
+                let groups = vec![group(43).into(), group(42).into()];
+                combined.extend(groups.clone());
+                script.expect(request.to_bytes(), Ok(page(&[43, 42], groups)));
+            } else {
+                let start = 1000 + 100 * n;
+                let p = unrelated_page(start);
+                combined.extend(p.chats.clone());
+                script.expect(request.to_bytes(), Ok(Dialogs::Slice(p).to_bytes()));
+                request = after(folder, start + 99);
+            }
+        }
+        for id in [42, 43] {
+            script.expect(get(id, id + 1000), Ok(response(group(id))));
+        }
+        let mut calls = 0;
+        let rows = client
+            .discover_group_memberships(&[42, 43], || {
+                calls += 1;
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls, pages + 3);
+        assert!(matches!(
+            rows.as_slice(),
+            [Ok(Evidence::Member), Ok(Evidence::Member)]
+        ));
+        assert!(script.is_empty());
+        assert!(
+            client
+                .session
+                .peer_ref(PeerId::channel(1100).unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        client.set_metadata_fixture(MetadataFixture {
+            dialogs: combined,
+            ..Default::default()
+        });
+        let listed = client.get_joined_groups(100, 0).await.unwrap();
+        assert_eq!(
+            listed
+                .channels
+                .iter()
+                .map(|c| c.id.get())
+                .collect::<Vec<_>>(),
+            [43, 42]
+        );
+    }
+}
+
+#[tokio::test]
+async fn pagination_folder_local_offset_rejection_does_not_hide_archived_members() {
+    for name in ["PEER_ID_INVALID", "OFFSET_PEER_ID_INVALID"] {
+        let (mut client, _runner, _root) = stalled_client().await;
+        client.send_adapter.fixture = Some(Default::default());
+        let script = client.send_adapter.fixture.as_ref().unwrap();
+        script.expect(
+            list(0).to_bytes(),
+            Ok(Dialogs::Slice(unrelated_page(1000)).to_bytes()),
+        );
+        script.expect(after(0, 1099).to_bytes(), Err(rpc(400, name)));
+        script.expect(list(1).to_bytes(), Ok(page(&[42], vec![group(42).into()])));
+        script.expect(get(42, 1042), Ok(response(group(42))));
+        let rows = client
+            .discover_group_memberships(&[42, 43], async || Ok(()))
+            .await
+            .unwrap();
+        assert!(matches!(rows[0], Ok(Evidence::Member)));
+        assert!(!matches!(
+            rows[1],
+            Ok(Evidence::NotMember | Evidence::Member)
+        ));
+        assert!(script.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pagination_overlap_is_safe_only_for_consistent_full_references() {
+    for conflict in [false, true] {
+        let (mut client, _runner, _root) = stalled_client().await;
+        client.send_adapter.fixture = Some(Default::default());
+        let script = client.send_adapter.fixture.as_ref().unwrap();
+        let first = tl::types::messages::DialogsSlice {
+            count: 3,
+            dialogs: vec![group_dialog(90), group_dialog(42)],
+            messages: vec![raw_tl_message(7, 2_000_000_000 - 90, 90)],
+            chats: vec![group(90).into(), group(42).into()],
+            users: vec![],
+        };
+        script.expect(list(0).to_bytes(), Ok(Dialogs::Slice(first).to_bytes()));
+        let mut repeated = group(42);
+        repeated.left = conflict;
+        script.expect(
+            after(0, 90).to_bytes(),
+            Ok(page(&[42, 43], vec![repeated.into(), group(43).into()])),
+        );
+        if !conflict {
+            script.expect(get(42, 1042), Ok(response(group(42))));
+        }
+        script.expect(get(43, 1043), Ok(response(group(43))));
+        let results = client
+            .discover_group_memberships(&[42, 43], async || Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(
+            results[0].as_ref().unwrap(),
+            &if conflict {
+                Evidence::Inconclusive
+            } else {
+                Evidence::Member
+            }
+        );
+        assert!(matches!(results[1], Ok(Evidence::Member)));
+        assert!(script.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pagination_repeated_cursor_stops_without_mixing_coordinates_or_looping() {
+    let (mut client, _runner, _root) = stalled_client().await;
+    client.send_adapter.fixture = Some(Default::default());
+    let script = client.send_adapter.fixture.as_ref().unwrap();
+    for (request, start) in [
+        (list(0), 1000),
+        (after(0, 1099), 1100),
+        (after(0, 1199), 1000),
+    ] {
+        script.expect(
+            request.to_bytes(),
+            Ok(Dialogs::Slice(unrelated_page(start)).to_bytes()),
+        );
+    }
+    script.expect(list(1).to_bytes(), Ok(page(&[], vec![])));
+    let rows = client
+        .discover_group_memberships(&[42], async || Ok(()))
+        .await
+        .unwrap();
+    assert!(matches!(rows.as_slice(), [Ok(Evidence::UnresolvedPeer)]));
+    assert!(script.is_empty());
+}
+
+#[tokio::test]
+async fn pagination_trace_distinguishes_unseen_hash_rejection_and_final_read() {
+    let (mut client, _runner, _root) = stalled_client().await;
+    client.send_adapter.fixture = Some(Default::default());
+    let script = client.send_adapter.fixture.as_ref().unwrap();
+    let mut no_hash = group(42);
+    no_hash.access_hash = Some(0);
+    let mut incomplete = group(43);
+    incomplete.min = true;
+    script.expect(
+        list(0).to_bytes(),
+        Ok(page(
+            &[42, 43, 44],
+            vec![no_hash.into(), incomplete.into(), group(44).into()],
+        )),
+    );
+    let mut archive = unrelated_page(1200);
+    archive.messages.clear();
+    script.expect(list(1).to_bytes(), Ok(Dialogs::Slice(archive).to_bytes()));
+    script.expect(get(44, 1044), Err(rpc(400, "CHANNEL_INVALID")));
+    let (rows, trace) = client
+        .discover_group_memberships_traced(&[44, 42, 43, 45], async || Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(trace.main, FolderStop::Terminal);
+    assert_eq!(trace.archive, FolderStop::CursorMissing);
+    assert_eq!(
+        trace.rows,
+        [
+            DiscoveryStage::Recheck,
+            DiscoveryStage::MissingHash,
+            DiscoveryStage::RejectedPeer,
+            DiscoveryStage::NotSeen
+        ]
+    );
+    assert!(
+        rows.iter()
+            .all(|r| matches!(r, Ok(Evidence::UnresolvedPeer | Evidence::Inconclusive)))
+    );
+    assert!(script.is_empty());
+}
+
+#[tokio::test]
+async fn pagination_six_page_limit_does_not_guess_or_read_a_seventh_page() {
+    for main in [1, 2, 3, 4, 5] {
+        let (mut client, _runner, _root) = stalled_client().await;
+        client.send_adapter.fixture = Some(Default::default());
+        let script = client.send_adapter.fixture.as_ref().unwrap();
+        let mut requests = [list(0), list(1)];
+        let mut calls = [0, 0];
+        let schedule = match main {
+            1 => [0, 1, 1, 1, 1, 1],
+            2 => [0, 0, 1, 1, 1, 1],
+            3 => [0, 0, 0, 1, 1, 1],
+            4 => [0, 0, 0, 1, 1, 0],
+            5 => [0, 0, 0, 1, 0, 0],
+            _ => unreachable!(),
+        };
+        for folder in schedule {
+            let count = if folder == 0 { main } else { 6 - main };
+            let start = 1000 + folder as i64 * 1000 + calls[folder] * 100;
+            calls[folder] += 1;
+            let payload = if count < 3 && calls[folder] == count {
+                page(&[], vec![])
+            } else {
+                Dialogs::Slice(unrelated_page(start)).to_bytes()
+            };
+            script.expect(requests[folder].to_bytes(), Ok(payload));
+            requests[folder] = after(folder as i32, start + 99);
+        }
+        let mut admissions = 0;
+        let (rows, trace) = client
+            .discover_group_memberships_traced(&[42], || {
+                admissions += 1;
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls, [main, 6 - main]);
+        assert_eq!(admissions, 6);
+        assert_eq!(
+            trace.main,
+            if main < 3 {
+                FolderStop::Terminal
+            } else {
+                FolderStop::PageBudget
+            }
+        );
+        assert_eq!(
+            trace.archive,
+            if main > 3 {
+                FolderStop::Terminal
+            } else {
+                FolderStop::PageBudget
+            }
+        );
+        assert_eq!(trace.rows, [DiscoveryStage::NotSeen]);
+        assert!(matches!(rows.as_slice(), [Ok(Evidence::UnresolvedPeer)]));
+        assert!(script.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pagination_scope_and_flood_faults_never_spill_into_the_archive() {
+    for (code, name) in [
+        (420, "FLOOD_WAIT"),
+        (401, "SESSION_REVOKED"),
+        (500, "PEER_ID_INVALID"),
+    ] {
+        let (mut client, _runner, _root) = stalled_client().await;
+        client.send_adapter.fixture = Some(Default::default());
+        let script = client.send_adapter.fixture.as_ref().unwrap();
+        script.expect(
+            list(0).to_bytes(),
+            Ok(Dialogs::Slice(unrelated_page(1000)).to_bytes()),
+        );
+        script.expect(after(0, 1099).to_bytes(), Err(rpc(code, name)));
+        let result = client
+            .discover_group_memberships_traced(&[42], async || Ok(()))
+            .await;
+        match code {
+            420 => assert!(matches!(
+                result,
+                Err(Error::RateLimit {
+                    retry_after_seconds: 12,
+                    ..
+                })
+            )),
+            401 => assert!(matches!(result, Err(Error::Auth(_)))),
+            _ => {
+                let (rows, trace) = result.unwrap();
+                assert_eq!(trace.main, FolderStop::Failed);
+                assert_eq!(trace.archive, FolderStop::NotStarted);
+                assert!(matches!(rows.as_slice(), [Err(Error::TelegramApi(_))]));
+            }
+        }
+        assert!(script.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pagination_never_reports_unused_capacity_as_a_budget_stop_after_a_shared_failure() {
+    let (mut client, _runner, _root) = stalled_client().await;
+    client.send_adapter.fixture = Some(Default::default());
+    let script = client.send_adapter.fixture.as_ref().unwrap();
+    let mut request = list(0);
+    for start in [1000, 1100, 1200] {
+        script.expect(
+            request.to_bytes(),
+            Ok(Dialogs::Slice(unrelated_page(start)).to_bytes()),
+        );
+        request = after(0, start + 99);
+    }
+    script.expect(list(1).to_bytes(), Err(rpc(500, "INTERNAL")));
+    let (rows, trace) = client
+        .discover_group_memberships_traced(&[42], async || Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(trace.main, FolderStop::Failed);
+    assert_eq!(trace.archive, FolderStop::Failed);
+    assert!(matches!(rows.as_slice(), [Err(Error::TelegramApi(_))]));
+}
+
+#[test]
+fn pagination_avoids_ambiguous_cursor_values() {
+    for ambiguous_date in [false, true] {
+        let mut p = unrelated_page(1000);
+        if ambiguous_date {
+            p.messages.push(raw_tl_message(7, 200, 1099));
+        } else {
+            let mut other = group(1099);
+            other.access_hash = Some(91);
+            p.chats.push(other.into());
+        }
+        assert_eq!(next_page(&list(0), &p, &mut vec![]), Ok(after(0, 1098)));
+    }
 }

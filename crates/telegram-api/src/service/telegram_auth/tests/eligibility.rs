@@ -143,6 +143,28 @@ impl Fixture {
         discovery: bool,
         adjust: impl FnOnce(&mut MetadataFixture),
     ) -> Self {
+        Self::with_options(
+            groups,
+            memberships,
+            tokens,
+            usernames,
+            DiscoveryOptions {
+                enabled: discovery,
+                diagnostics: false,
+            },
+            adjust,
+        )
+        .await
+    }
+
+    async fn with_options(
+        groups: &[&str],
+        memberships: &[(i64, bool)],
+        tokens: u32,
+        usernames: Option<Value>,
+        discovery: DiscoveryOptions,
+        adjust: impl FnOnce(&mut MetadataFixture),
+    ) -> Self {
         let server = Server::configured(
             true,
             |_, _| panic!("must not start a login"),

@@ -53,6 +53,8 @@ struct Registration {
     #[serde(default)]
     membership_dialog_discovery: bool,
     #[serde(default)]
+    membership_discovery_diagnostics: bool,
+    #[serde(default)]
     join_groups: Vec<String>,
 }
 
@@ -85,6 +87,7 @@ struct Backend {
     secret: SecretString,
     group_usernames: HashMap<String, Username>,
     membership_dialog_discovery: bool,
+    membership_discovery_diagnostics: bool,
     join_groups: Vec<String>,
 }
 
@@ -212,6 +215,8 @@ impl TelegramAuthConfig {
                     secret,
                     group_usernames: reg.group_usernames,
                     membership_dialog_discovery: reg.membership_dialog_discovery,
+                    membership_discovery_diagnostics: reg.membership_dialog_discovery
+                        && reg.membership_discovery_diagnostics,
                     join_groups: reg.join_groups,
                 },
             );

@@ -102,6 +102,7 @@ mod session_upgrade_tests;
 
 #[cfg(feature = "image-preview")]
 pub use ops_avatars::AuthorPhoto;
+pub use ops_group_discovery::{DiscoveryStage, DiscoveryTrace, FolderStop};
 pub use ops_groups::GroupMembership;
 pub use ops_joins::{JoinCheck, JoinResult, PublicJoin};
 pub use ops_memberships::MembershipEvidence;
