@@ -11,7 +11,9 @@ use crate::contracts::telegram_auth::{
 };
 use crate::identity::DIRECT_ISSUER;
 use crate::service::accounts::{ActiveAccount, positive_channel_id};
-use crate::service::diagnostics::{self, CheckOutcome, CheckStage};
+use crate::service::diagnostics::{
+    self, CheckOutcome, CheckStage, DiscoveryPath, DiscoveryRow, GroupDiscovery,
+};
 use crate::service::group_discovery::ProbeTokens;
 use crate::service::http_error::from_telegram;
 use crate::service::registry::AccountLease;
@@ -24,7 +26,9 @@ use std::sync::Arc;
 use telegram_core::error::Error;
 use telegram_core::operations::OperationContext;
 use telegram_core::rate_limiter::{RateLimiter, RateLimiterTrait as _};
-use telegram_core::telegram::client::{GroupMembership, MembershipEvidence};
+use telegram_core::telegram::client::{
+    DiscoveryTrace, FolderStop, GroupMembership, MembershipEvidence,
+};
 use telegram_core::telegram::types::Username;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,6 +43,14 @@ struct Target<'a> {
     id: i64,
     username: Option<&'a Username>,
     discover: bool,
+    diagnostics: bool,
+}
+
+// Carry details alongside the observations. Any failed closing check drops
+// both before the process-wide diagnostics queue can see them.
+struct Observations {
+    rows: Vec<MembershipRow>,
+    discovery: Option<GroupDiscovery>,
 }
 
 fn candidates<'a>(
@@ -63,6 +75,7 @@ fn candidates<'a>(
                 id,
                 username,
                 discover: backend.membership_dialog_discovery && username.is_none(),
+                diagnostics: backend.membership_discovery_diagnostics,
             });
         }
     }
@@ -112,10 +125,12 @@ async fn lookup(
     view: View,
 ) -> Result<GroupMemberships, ApiError> {
     let mut stage = CheckStage::Authorization;
-    let result = authorized_lookup(state, headers, body, view, &mut stage).await;
-    let outcome = match &result {
-        Ok(Some(rows)) => {
-            let reason = rows.iter().find_map(|r| r.reason);
+    let mut result = authorized_lookup(state, headers, body, view, &mut stage).await;
+    let mut discovery = None;
+    let outcome = match &mut result {
+        Ok(Some(observed)) => {
+            discovery = observed.discovery.take();
+            let reason = observed.rows.iter().find_map(|r| r.reason);
             reason.map_or(CheckOutcome::Complete, CheckOutcome::Unresolved)
         }
         Ok(None) => CheckOutcome::ConnectionRequired,
@@ -128,14 +143,14 @@ async fn lookup(
             _ => CheckOutcome::Unavailable,
         },
     };
-    diagnostics::group_check(stage, outcome);
+    diagnostics::group_check(stage, outcome, discovery);
     Ok(match result? {
         None => GroupMemberships {
             status: MembershipStatus::ConnectionRequired,
             complete: false,
             groups: Vec::new(),
         },
-        Some(groups) => GroupMemberships {
+        Some(Observations { rows: groups, .. }) => GroupMemberships {
             status: MembershipStatus::Ok,
             complete: groups.iter().all(|row| row.reason.is_none()),
             groups,
@@ -149,7 +164,7 @@ async fn authorized_lookup(
     body: Result<Json<EligibilityRequest>, JsonRejection>,
     view: View,
     stage: &mut CheckStage,
-) -> Result<Option<Vec<MembershipRow>>, ApiError> {
+) -> Result<Option<Observations>, ApiError> {
     let direct = state.direct()?;
     let client = direct.authenticate(&headers)?;
     *stage = CheckStage::Request;
@@ -203,7 +218,7 @@ async fn inspect(
     groups: &[Target<'_>],
     view: View,
     stage: &mut CheckStage,
-) -> Result<Option<Vec<MembershipRow>>, ApiError> {
+) -> Result<Option<Observations>, ApiError> {
     *stage = CheckStage::Account;
     let context = OperationContext::new(request_deadline(), hosted.cancellation.child_token());
     let lease = hosted
@@ -245,7 +260,7 @@ async fn probe(
     groups: &[Target<'_>],
     view: View,
     stage: &mut CheckStage,
-) -> Result<Option<Vec<MembershipRow>>, ApiError> {
+) -> Result<Option<Observations>, ApiError> {
     let cost = 2 + groups.len() + groups.iter().filter(|g| g.username.is_some()).count();
     let count = cost.min(lease.limiter().capacity() as usize) as u32;
     let batch = ProbeTokens::reserve(lease.limiter(), count, false, request_deadline())
@@ -308,6 +323,7 @@ async fn probe(
         stages.push(*stage);
         results.push(row);
     }
+    let mut trace = None;
     if !unresolved.is_empty() {
         *stage = CheckStage::Resolution;
         let ids: Vec<_> = unresolved.iter().map(|&i| groups[i].id).collect();
@@ -316,7 +332,7 @@ async fn probe(
         // Spend unused reservations from skipped alias rechecks first, leaving
         // one for the closing identity check. Admit later reads individually.
         let discovered = client
-            .discover_group_memberships(&ids, || {
+            .discover_group_memberships_traced(&ids, || {
                 let prepaid = budget.remaining > 1 && !budget.batch.exhausted();
                 if prepaid {
                     budget.batch.consume();
@@ -332,12 +348,15 @@ async fn probe(
             .await;
         budget.remaining = 1;
         let rows = match discovered {
-            Ok(rows) if rows.len() == ids.len() => rows,
+            Ok((rows, details)) if rows.len() == ids.len() => {
+                trace = Some(details);
+                rows
+            }
             Ok(_) => return Err(ApiError::new(ErrorCode::Unavailable)),
             Err(Error::Auth(_)) => return Ok(None),
             Err(error) => return Err(from_telegram(error)),
         };
-        for (index, evidence) in unresolved.into_iter().zip(rows) {
+        for (&index, evidence) in unresolved.iter().zip(rows) {
             stages[index] = CheckStage::Resolution;
             let Some(row) = probe_result(groups[index].name, evidence, view)? else {
                 return Ok(None);
@@ -355,7 +374,53 @@ async fn probe(
         .zip(stages)
         .find_map(|(row, stage)| row.reason.map(|_| stage))
         .unwrap_or(CheckStage::Membership);
-    Ok(Some(results))
+    let discovery = discovery_details(groups, &results, &unresolved, trace);
+    Ok(Some(Observations {
+        rows: results,
+        discovery,
+    }))
+}
+
+fn discovery_details(
+    groups: &[Target<'_>],
+    results: &[MembershipRow],
+    unresolved: &[usize],
+    trace: Option<DiscoveryTrace>,
+) -> Option<GroupDiscovery> {
+    if !groups.first()?.diagnostics || groups.len() > 20 {
+        return None;
+    }
+    let mut details = GroupDiscovery {
+        main: FolderStop::NotStarted,
+        archive: FolderStop::NotStarted,
+        rows: groups
+            .iter()
+            .zip(results)
+            .enumerate()
+            .map(|(index, (target, result))| DiscoveryRow {
+                ordinal: index + 1,
+                stage: if target.username.is_some() {
+                    DiscoveryPath::Alias
+                } else {
+                    DiscoveryPath::Direct
+                },
+                outcome: result
+                    .reason
+                    .map_or(CheckOutcome::Verified, CheckOutcome::Unresolved),
+            })
+            .collect(),
+    };
+    if let Some(trace) = trace {
+        if trace.rows.len() != unresolved.len() {
+            return None;
+        }
+        details.main = trace.main;
+        details.archive = trace.archive;
+        for (&index, stage) in unresolved.iter().zip(trace.rows) {
+            details.rows.get_mut(index)?.stage = DiscoveryPath::Dialog(stage);
+        }
+    }
+    Some(details)
 }
 
 async fn admit_discovery(limiter: &RateLimiter, retry_cost: usize) -> Result<(), Error> {

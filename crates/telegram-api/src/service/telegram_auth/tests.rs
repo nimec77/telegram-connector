@@ -99,6 +99,12 @@ async fn body(response: Response) -> Value {
     assert_eq!(response.headers()["cache-control"], "no-store");
     response.json().await.unwrap()
 }
+#[derive(Default)]
+struct DiscoveryOptions {
+    enabled: bool,
+    diagnostics: bool,
+}
+
 impl Server {
     async fn new(enabled: bool) -> Self {
         Self::using(enabled, |_: TelegramConfig, _| {
@@ -132,7 +138,16 @@ impl Server {
         usernames: Option<Value>,
         joins: Option<Value>,
     ) -> Self {
-        Self::configured(enabled, open, groups, other, usernames, joins, false).await
+        Self::configured(
+            enabled,
+            open,
+            groups,
+            other,
+            usernames,
+            joins,
+            DiscoveryOptions::default(),
+        )
+        .await
     }
 
     async fn configured(
@@ -142,7 +157,7 @@ impl Server {
         other: &[&str],
         usernames: Option<Value>,
         joins: Option<Value>,
-        discovery: bool,
+        discovery: DiscoveryOptions,
     ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config: HostedConfig = serde_json::from_value(json!({
@@ -155,7 +170,7 @@ impl Server {
         if enabled {
             config.set_group_send_key("x".repeat(32).into());
         }
-        if usernames.is_some() || discovery {
+        if usernames.is_some() || discovery.enabled {
             // Explicitly seeded tokens must outlast wall-clock jitter in the RPC accounting tests.
             config.rate_limiting.refill_rate = 0.001;
         }
@@ -169,8 +184,11 @@ impl Server {
         if let Some(groups) = joins {
             registration["clients"]["app"]["join_groups"] = groups;
         }
-        if discovery {
+        if discovery.enabled {
             registration["clients"]["app"]["membership_dialog_discovery"] = json!(true);
+        }
+        if discovery.diagnostics {
+            registration["clients"]["app"]["membership_discovery_diagnostics"] = json!(true);
         }
         let auth: TelegramAuthConfig = serde_json::from_value(registration).unwrap();
         let mut auth = success(auth.validate(&config, |name| {
@@ -915,6 +933,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "eligibility_reports_only_proven_matches_without_granting_anything",
             "memberships_reassigned_name_cannot_fall_back_to_a_cached_match",
             "memberships_discovery_rechecks_only_cold_pins_and_creates_no_access",
+            "memberships_revalidate_optional_diagnostics",
             "join_two_groups_and_concurrent_decisions_submit_each_once_without_writer_rights",
         ])
         .env("RUST_LOG", "trace")
@@ -928,7 +947,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
         .trim_end()
         .rsplit_once('\n')
         .expect("child test summary");
-    assert!(summary.starts_with("test result: ok. 9 passed;"));
+    assert!(summary.starts_with("test result: ok. 10 passed;"));
     assert!(
         stderr.contains(r#""event":"telegram_join_http""#),
         "missing join diagnostics"
@@ -936,6 +955,26 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
     assert!(
         stderr.contains(r#""stage":"resolution""#) && stderr.contains("target_mismatch"),
         "missing coarse locator outcome"
+    );
+    let details: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record.get("discovery").is_some())
+        .collect();
+    assert_eq!(
+        details,
+        [
+            json!({"event":"telegram_group_check","stage":"resolution","outcome":"unresolved_peer",
+            "discovery":{"main":"terminal","archive":"terminal","rows":[
+                {"ordinal":1,"stage":"recheck","outcome":"verified"},
+                {"ordinal":2,"stage":"not_seen","outcome":"unresolved_peer"}
+            ]}}),
+            json!({"event":"telegram_group_check","stage":"membership","outcome":"complete",
+            "discovery":{"main":"not_started","archive":"not_started","rows":[
+                {"ordinal":1,"stage":"alias","outcome":"verified"},
+                {"ordinal":2,"stage":"direct","outcome":"verified"}
+            ]}}),
+        ]
     );
     for text in [stderr.as_ref(), diagnostics] {
         for secret in [

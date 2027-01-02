@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex};
 use telegram_core::streams::StreamDiagnostics;
-use telegram_core::telegram::client::{HomeKeepalive, KeepaliveEvent};
+use telegram_core::telegram::client::{DiscoveryStage, FolderStop, HomeKeepalive, KeepaliveEvent};
 
 mod connection;
 #[cfg(test)]
@@ -123,11 +123,17 @@ impl Record {
                 "stage": route,
                 "status": status.as_u16(),
             })),
-            Self::GroupCheck(check) => serde_json::to_string(&serde_json::json!({
-                "event":"telegram_group_check",
-                "stage":check.stage,
-                "outcome":check.outcome,
-            })),
+            Self::GroupCheck(check) => {
+                let mut event = serde_json::json!({
+                    "event":"telegram_group_check",
+                    "stage":check.stage,
+                    "outcome":check.outcome,
+                });
+                if let Some(discovery) = &check.discovery {
+                    event["discovery"] = serde_json::to_value(discovery)?;
+                }
+                serde_json::to_string(&event)
+            }
             Self::Timing(sample) => serde_json::to_string(sample),
             Self::Connection(snapshot) => serde_json::to_string(snapshot),
             Self::Http429 {
@@ -173,6 +179,30 @@ pub(super) enum JoinRoute {
 pub(super) struct GroupCheck {
     stage: CheckStage,
     outcome: CheckOutcome,
+    discovery: Option<GroupDiscovery>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct GroupDiscovery {
+    pub main: FolderStop,
+    pub archive: FolderStop,
+    pub rows: Vec<DiscoveryRow>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct DiscoveryRow {
+    pub ordinal: usize,
+    pub stage: DiscoveryPath,
+    pub outcome: CheckOutcome,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DiscoveryPath {
+    Direct,
+    Alias,
+    #[serde(untagged)]
+    Dialog(DiscoveryStage),
 }
 
 #[derive(Clone, Copy, serde::Serialize)]
@@ -193,6 +223,7 @@ pub(super) enum CheckStage {
 #[serde(rename_all = "snake_case")]
 pub(super) enum CheckOutcome {
     Complete,
+    Verified,
     ConnectionRequired,
     Refused,
     RateLimited,
@@ -202,9 +233,17 @@ pub(super) enum CheckOutcome {
     Unresolved(crate::contracts::telegram_auth::MembershipReason),
 }
 
-pub(super) fn group_check(stage: CheckStage, outcome: CheckOutcome) {
+pub(super) fn group_check(
+    stage: CheckStage,
+    outcome: CheckOutcome,
+    discovery: Option<GroupDiscovery>,
+) {
     if let Some(tx) = STDERR.as_ref() {
-        let _ = tx.try_send(Record::GroupCheck(GroupCheck { stage, outcome }));
+        let _ = tx.try_send(Record::GroupCheck(GroupCheck {
+            stage,
+            outcome,
+            discovery,
+        }));
     }
 }
 

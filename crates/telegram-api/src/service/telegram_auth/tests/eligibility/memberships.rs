@@ -160,6 +160,56 @@ async fn memberships_discovery_only_spends_extra_tokens_when_needed() {
 }
 
 #[tokio::test]
+async fn memberships_revalidate_optional_diagnostics() {
+    let trace = || DiscoveryOptions {
+        enabled: true,
+        diagnostics: true,
+    };
+    let f = Fixture::with_options(
+        BOTH,
+        &[(42, true), (99, true)],
+        14,
+        None,
+        trace(),
+        cold_groups,
+    )
+    .await;
+    assert_eq!(
+        f.memberships().await,
+        json!({"status":"ok","complete":false,"groups":[
+            {"group_ref":"supergroup:42","membership":"member","join_action":"none"},
+            {"group_ref":"supergroup:43","membership":"unavailable","reason":"unresolved_peer","join_action":"manual"}
+        ]})
+    );
+    // A revoked binding must discard evidence, including from a completed recheck.
+    f.gate.arm();
+    let pending = tokio::spawn(f.membership_request().send());
+    tokio::time::timeout(Duration::from_secs(2), f.gate.entered.notified())
+        .await
+        .expect("recheck");
+    let hosted = success(f.server.state.hosted());
+    assert!(!success(
+        tokens::session_status(hosted, "app", "101", &f.binding, async |_, _, _| Ok(false)).await
+    ));
+    f.gate.release.notify_one();
+    assert_eq!(body(pending.await.unwrap().unwrap()).await, no_connection());
+    let warm = Fixture::with_options(
+        BOTH,
+        &[(42, true), (43, false)],
+        5,
+        Some(json!({"supergroup:42":"fixture_alias"})),
+        trace(),
+        name_groups,
+    )
+    .await;
+    assert_eq!(
+        warm.check().await,
+        json!({"status":"eligible","complete":true,"group_refs":["supergroup:42"]})
+    );
+    assert_no_writes(&warm).await;
+}
+
+#[tokio::test]
 async fn memberships_are_private_and_do_not_accept_target_parameters() {
     let f = Fixture::start(BOTH, &[(42, true), (43, false)], 4).await;
     for header in ["Origin", "Cookie", "Authorization"] {
@@ -224,6 +274,7 @@ async fn memberships_are_private_and_do_not_accept_target_parameters() {
     }
     for bad in [
         json!({"telegram_user_id":"101","session_binding":f.binding,"membership_dialog_discovery":true}),
+        json!({"telegram_user_id":"101","session_binding":f.binding,"membership_discovery_diagnostics":true}),
         json!(["101", fresh()]),
         json!({"telegram_user_id":"01"}),
         json!({"telegram_user_id":"101","session_binding":null}),
