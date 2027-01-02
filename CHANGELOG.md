@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.43.0] - 2027-01-02
+
+### Added
+
+- [Optional group discovery](https://github.com/nimec77/telegram-connector/blob/v0.43.0/docs/hosted-services.md#find-permitted-groups-in-the-retained-chat-list) helps verify membership when a retained Telegram login lacks a usable reference. Both private checks can look up permitted groups in the owner's main and archived chats and verify each exact match. Missing groups remain unknown. Discovery is off by default.
+
 ## [0.42.0] - 2027-01-02
 
 ### Added
