@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.43.1] - 2027-01-02
+
+### Fixed
+
+- [Group discovery](https://github.com/nimec77/telegram-connector/blob/v0.43.1/docs/hosted-services.md#find-permitted-groups-in-the-retained-chat-list) can continue past a missing last offset and use spare pages from the other folder. A rejected pagination cursor no longer prevents checking the other folder. Missing groups remain unknown.
+- **Review the consent notice before upgrading with discovery enabled.** The combined limit remains six pages of 100 dialogs. Either folder can now use up to five pages. Discovery and [temporary diagnostics](https://github.com/nimec77/telegram-connector/blob/v0.43.1/docs/hosted-services.md#diagnose-an-incomplete-check) are off by default.
+
 ## [0.43.0] - 2027-01-02
 
 ### Added
