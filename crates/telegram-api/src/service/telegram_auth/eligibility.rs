@@ -38,6 +38,7 @@ struct Target<'a> {
     name: &'a str,
     id: i64,
     username: Option<&'a Username>,
+    discover: bool,
 }
 
 fn candidates<'a>(
@@ -56,10 +57,12 @@ fn candidates<'a>(
             let Ok(GroupRef::Supergroup(id)) = name.parse() else {
                 return Err(ApiError::new(ErrorCode::Unavailable));
             };
+            let username = backend.group_usernames.get(name);
             groups.push(Target {
                 name,
                 id,
-                username: backend.group_usernames.get(name),
+                username,
+                discover: backend.membership_dialog_discovery && username.is_none(),
             });
         }
     }
@@ -259,10 +262,22 @@ async fn probe(
         return Ok(None);
     }
     let mut results = Vec::with_capacity(groups.len());
-    let mut first_issue = None;
+    let mut stages = Vec::with_capacity(groups.len());
+    let mut unresolved = Vec::new();
+    let client = &lease.client().client;
     for target in groups {
-        let client = &lease.client().client;
-        let evidence = if view == View::Aggregate && target.username.is_none() {
+        let evidence = if target.discover {
+            *stage = CheckStage::Membership;
+            budget.admit().await.map_err(from_telegram)?;
+            match client.probe_unmapped_supergroup(target.id).await {
+                Ok(None) => {
+                    unresolved.push(results.len());
+                    Ok(MembershipEvidence::UnresolvedPeer)
+                }
+                Ok(Some(row)) => Ok(row),
+                Err(error) => Err(error),
+            }
+        } else if view == View::Aggregate && target.username.is_none() {
             // Preserve the v0.40 aggregate classifier and its error semantics.
             *stage = CheckStage::Membership;
             budget.admit().await.map_err(from_telegram)?;
@@ -287,29 +302,101 @@ async fn probe(
                 })
                 .await
         };
-        let row = match evidence {
-            Ok(evidence) => row_from_evidence(target.name, evidence),
+        let Some(row) = probe_result(target.name, evidence, view)? else {
+            return Ok(None);
+        };
+        stages.push(*stage);
+        results.push(row);
+    }
+    if !unresolved.is_empty() {
+        *stage = CheckStage::Resolution;
+        let ids: Vec<_> = unresolved.iter().map(|&i| groups[i].id).collect();
+        let retry_cost =
+            cost + ids.len() + telegram_core::telegram::client::TelegramClient::MAX_DISCOVERY_PAGES;
+        // Spend unused reservations from skipped alias rechecks first, leaving
+        // one for the closing identity check. Admit later reads individually.
+        let discovered = client
+            .discover_group_memberships(&ids, || {
+                let prepaid = budget.remaining > 1 && !budget.batch.exhausted();
+                if prepaid {
+                    budget.batch.consume();
+                    budget.remaining -= 1;
+                }
+                async move {
+                    if !prepaid {
+                        admit_discovery(lease.limiter(), retry_cost).await?;
+                    }
+                    Ok(())
+                }
+            })
+            .await;
+        budget.remaining = 1;
+        let rows = match discovered {
+            Ok(rows) if rows.len() == ids.len() => rows,
+            Ok(_) => return Err(ApiError::new(ErrorCode::Unavailable)),
             Err(Error::Auth(_)) => return Ok(None),
-            Err(Error::Timeout { .. }) if view == View::PerGroup => {
-                unavailable(target.name, MembershipReason::Timeout)
-            }
-            Err(Error::TelegramApi(_)) if view == View::PerGroup => {
-                unavailable(target.name, MembershipReason::UpstreamUnavailable)
-            }
             Err(error) => return Err(from_telegram(error)),
         };
-        if row.reason.is_some() {
-            first_issue.get_or_insert(*stage);
+        for (index, evidence) in unresolved.into_iter().zip(rows) {
+            stages[index] = CheckStage::Resolution;
+            let Some(row) = probe_result(groups[index].name, evidence, view)? else {
+                return Ok(None);
+            };
+            results[index] = row;
         }
-        results.push(row);
     }
     *stage = CheckStage::Identity;
     budget.admit().await.map_err(from_telegram)?;
     if !owner::verify_admitted_owner(lease, subject).await? {
         return Ok(None);
     }
-    *stage = first_issue.unwrap_or(CheckStage::Membership);
+    *stage = results
+        .iter()
+        .zip(stages)
+        .find_map(|(row, stage)| row.reason.map(|_| stage))
+        .unwrap_or(CheckStage::Membership);
     Ok(Some(results))
+}
+
+async fn admit_discovery(limiter: &RateLimiter, retry_cost: usize) -> Result<(), Error> {
+    match ProbeTokens::reserve(limiter, 1, true, request_deadline()).await {
+        Ok(mut tokens) => tokens.consume(),
+        // A client starts over at the first identity probe. Waiting for just
+        // one token could starve the same late page on every new request.
+        Err(Error::RateLimit {
+            retry_after_seconds,
+            detail,
+        }) => {
+            let missing = ((retry_cost as f64).min(limiter.capacity())
+                - limiter.try_available_tokens()?)
+            .max(0.0);
+            let refill = (missing / limiter.refill_rate()).ceil() as u64;
+            return Err(Error::RateLimit {
+                retry_after_seconds: retry_after_seconds.max(refill),
+                detail,
+            });
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+fn probe_result(
+    name: &str,
+    evidence: Result<MembershipEvidence, Error>,
+    view: View,
+) -> Result<Option<MembershipRow>, ApiError> {
+    Ok(Some(match evidence {
+        Ok(evidence) => row_from_evidence(name, evidence),
+        Err(Error::Auth(_)) => return Ok(None),
+        Err(Error::Timeout { .. }) if view == View::PerGroup => {
+            unavailable(name, MembershipReason::Timeout)
+        }
+        Err(Error::TelegramApi(_)) if view == View::PerGroup => {
+            unavailable(name, MembershipReason::UpstreamUnavailable)
+        }
+        Err(error) => return Err(from_telegram(error)),
+    }))
 }
 
 fn row_from_evidence(name: &str, evidence: MembershipEvidence) -> MembershipRow {

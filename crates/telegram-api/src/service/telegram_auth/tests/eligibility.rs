@@ -55,6 +55,7 @@ async fn eligibility_is_private_and_never_selects_an_account_by_id_alone() {
         json!({"telegram_user_id":"101","session_binding":"short"}),
         json!({"telegram_user_id":"101","session_binding":fresh(),"group_refs":["supergroup:99"]}),
         json!({"telegram_user_id":"101","session_binding":fresh(),"client_id":"other"}),
+        json!({"telegram_user_id":"101","session_binding":fresh(),"membership_dialog_discovery":true}),
         json!(["101", fresh()]),
     ] {
         assert_eq!(
@@ -131,12 +132,25 @@ impl Fixture {
         usernames: Option<Value>,
         adjust: impl FnOnce(&mut MetadataFixture),
     ) -> Self {
+        Self::with_discovery(groups, memberships, tokens, usernames, false, adjust).await
+    }
+
+    async fn with_discovery(
+        groups: &[&str],
+        memberships: &[(i64, bool)],
+        tokens: u32,
+        usernames: Option<Value>,
+        discovery: bool,
+        adjust: impl FnOnce(&mut MetadataFixture),
+    ) -> Self {
         let server = Server::configured(
             true,
             |_, _| panic!("must not start a login"),
             groups,
             &["supergroup:42"],
             usernames,
+            None,
+            discovery,
         )
         .await;
         let hosted = success(server.state.hosted());

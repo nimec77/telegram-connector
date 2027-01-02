@@ -302,8 +302,8 @@
     }
     if (app && persistent) {
       write('rights', russian
-        ? 'Приложение получит ваш Telegram ID и сможет проверять, активен ли сеанс. Если для приложения включена отправка, оно также сможет узнать, в каких из поддерживаемых групп вы состоите. Вход выполняется без права отправлять сообщения.'
-        : 'The app will receive your Telegram ID and can check whether this session is active. If sending is enabled for the app, it can also check which supported groups you belong to. This grants no permission to send messages.');
+        ? 'Приложение получит ваш Telegram ID и сможет проверять, активен ли сеанс. Если для приложения включена отправка, оно также сможет узнать, в каких из поддерживаемых групп вы состоите. Для проверки коннектор может запросить список чатов, включая архив. Он отбрасывает содержимое сообщений и не передаёт приложению список чатов. Вход выполняется без права отправлять сообщения.'
+        : 'The app will receive your Telegram ID and can check whether this session is active. If sending is enabled for the app, it can also check which supported groups you belong to. Connector may check your chat list, including archived chats. It discards message content and keeps the list private from the app. This grants no permission to send messages.');
     }
     show('ready', view.step === 'ready');
     show('code-form', view.step === 'code');

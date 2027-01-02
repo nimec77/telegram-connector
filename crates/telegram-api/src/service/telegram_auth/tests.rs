@@ -121,7 +121,18 @@ impl Server {
         groups: &[&str],
         other: &[&str],
     ) -> Self {
-        Self::configured(enabled, open, groups, other, None).await
+        Self::options(enabled, open, groups, other, None, None).await
+    }
+
+    async fn options(
+        enabled: bool,
+        open: login::Open,
+        groups: &[&str],
+        other: &[&str],
+        usernames: Option<Value>,
+        joins: Option<Value>,
+    ) -> Self {
+        Self::configured(enabled, open, groups, other, usernames, joins, false).await
     }
 
     async fn configured(
@@ -130,16 +141,8 @@ impl Server {
         groups: &[&str],
         other: &[&str],
         usernames: Option<Value>,
-    ) -> Self {
-        Self::options(enabled, open, groups, other, usernames, None).await
-    }
-    async fn options(
-        enabled: bool,
-        open: login::Open,
-        groups: &[&str],
-        other: &[&str],
-        usernames: Option<Value>,
         joins: Option<Value>,
+        discovery: bool,
     ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut config: HostedConfig = serde_json::from_value(json!({
@@ -152,7 +155,7 @@ impl Server {
         if enabled {
             config.set_group_send_key("x".repeat(32).into());
         }
-        if usernames.is_some() {
+        if usernames.is_some() || discovery {
             // Explicitly seeded tokens must outlast wall-clock jitter in the RPC accounting tests.
             config.rate_limiting.refill_rate = 0.001;
         }
@@ -165,6 +168,9 @@ impl Server {
         }
         if let Some(groups) = joins {
             registration["clients"]["app"]["join_groups"] = groups;
+        }
+        if discovery {
+            registration["clients"]["app"]["membership_dialog_discovery"] = json!(true);
         }
         let auth: TelegramAuthConfig = serde_json::from_value(registration).unwrap();
         let mut auth = success(auth.validate(&config, |name| {
@@ -908,6 +914,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "persistent_login_requires_consent_and_follows_one_generation",
             "eligibility_reports_only_proven_matches_without_granting_anything",
             "memberships_reassigned_name_cannot_fall_back_to_a_cached_match",
+            "memberships_discovery_rechecks_only_cold_pins_and_creates_no_access",
             "join_two_groups_and_concurrent_decisions_submit_each_once_without_writer_rights",
         ])
         .env("RUST_LOG", "trace")
@@ -921,7 +928,7 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
         .trim_end()
         .rsplit_once('\n')
         .expect("child test summary");
-    assert!(summary.starts_with("test result: ok. 8 passed;"));
+    assert!(summary.starts_with("test result: ok. 9 passed;"));
     assert!(
         stderr.contains(r#""event":"telegram_join_http""#),
         "missing join diagnostics"

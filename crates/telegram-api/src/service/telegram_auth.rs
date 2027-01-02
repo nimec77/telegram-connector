@@ -51,6 +51,8 @@ struct Registration {
     #[serde(default, deserialize_with = "locators::group_usernames")]
     group_usernames: HashMap<String, Username>,
     #[serde(default)]
+    membership_dialog_discovery: bool,
+    #[serde(default)]
     join_groups: Vec<String>,
 }
 
@@ -82,6 +84,7 @@ struct Backend {
     redirect_uri: String,
     secret: SecretString,
     group_usernames: HashMap<String, Username>,
+    membership_dialog_discovery: bool,
     join_groups: Vec<String>,
 }
 
@@ -208,6 +211,7 @@ impl TelegramAuthConfig {
                     redirect_uri: reg.redirect_uri,
                     secret,
                     group_usernames: reg.group_usernames,
+                    membership_dialog_discovery: reg.membership_dialog_discovery,
                     join_groups: reg.join_groups,
                 },
             );

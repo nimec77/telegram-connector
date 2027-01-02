@@ -285,6 +285,16 @@ async fn group_membership_check_uses_only_the_same_session_and_exact_resolved_pe
             .await
             .unwrap()
     };
+    script.expect(
+        get(0),
+        Err(InvocationError::Rpc(RpcError {
+            code: 400,
+            name: "CHANNEL_INVALID".into(),
+            value: None,
+            caused_by: None,
+        })),
+    );
+    assert_eq!(read(None).await, Evidence::UnresolvedPeer);
     script.expect(get(0), absent());
     assert_eq!(read(None).await, Evidence::UnresolvedPeer);
     client
