@@ -73,13 +73,50 @@ impl TelegramClient {
                 Err(evidence) => return Ok(evidence),
             }
         } else {
-            self.session
-                .peer_ref(peer)
-                .await
-                .map_err(|_| Error::TelegramApi("Peer storage unavailable".into()))?
-                .unwrap_or_else(|| peer.to_ambient_ref())
+            self.group_reference(peer).await?
         };
         admit_membership().await?;
+        self.probe_reference(reference, username).await
+    }
+
+    /// Probe an unmapped supergroup before optional chat-list discovery.
+    /// The caller admits one read. Only an unresolved or inaccessible target
+    /// actually probed without an access hash returns `None` for discovery.
+    ///
+    /// # Errors
+    /// Returns invalid ID, session, upstream, rate or timeout errors.
+    pub async fn probe_unmapped_supergroup(
+        &self,
+        id: i64,
+    ) -> Result<Option<MembershipEvidence>, Error> {
+        let reference = self.group_reference(supergroup_id(id, None)?).await?;
+        let evidence = self.probe_reference(reference, None).await?;
+        // A concurrent owner list can populate the cache while the request
+        // is in flight. Base the choice on the actual outgoing reference.
+        Ok(match evidence {
+            MembershipEvidence::UnresolvedPeer | MembershipEvidence::AccessDenied
+                if reference.auth.hash() == 0 =>
+            {
+                None
+            }
+            other => Some(other),
+        })
+    }
+
+    async fn group_reference(&self, peer: PeerId) -> Result<PeerRef, Error> {
+        Ok(self
+            .session
+            .peer_ref(peer)
+            .await
+            .map_err(|_| Error::TelegramApi("Peer storage unavailable".into()))?
+            .unwrap_or_else(|| peer.to_ambient_ref()))
+    }
+
+    async fn probe_reference(
+        &self,
+        reference: PeerRef,
+        username: Option<&Username>,
+    ) -> Result<MembershipEvidence, Error> {
         let reply = with_timeout(
             "check_group_membership",
             self.timeouts.resolve_secs,
@@ -117,6 +154,19 @@ impl TelegramClient {
     ) -> Result<tl::enums::messages::Chats, InvocationError> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(fixture) = &self.metadata_fixture {
+            if target.auth.hash() == 0
+                && target
+                    .id
+                    .bare_id()
+                    .is_some_and(|id| fixture.cold_group_ids.contains(&id))
+            {
+                return Err(InvocationError::Rpc(grammers_mtsender::RpcError {
+                    code: 400,
+                    name: "CHANNEL_INVALID".into(),
+                    value: None,
+                    caused_by: None,
+                }));
+            }
             fixture.wait_for_group_probe().await;
             return Ok(fixture.group_rows(target.id));
         }

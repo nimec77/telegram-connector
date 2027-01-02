@@ -29,6 +29,7 @@ mod guard;
 mod lifecycle;
 #[cfg(feature = "image-preview")]
 mod ops_avatars;
+mod ops_group_discovery;
 mod ops_groups;
 mod ops_history;
 mod ops_history_range;

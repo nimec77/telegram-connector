@@ -85,6 +85,23 @@ mod tests {
     }
 
     #[test]
+    fn membership_dialog_discovery_requires_explicit_boolean_configuration() {
+        let mut auth = registrations();
+        for enabled in [false, true] {
+            auth["clients"]["first"]["membership_dialog_discovery"] = json!(enabled);
+            let Ok(direct) = validate(auth.clone()) else {
+                panic!("valid membership discovery configuration");
+            };
+            assert_eq!(direct.clients["first"].membership_dialog_discovery, enabled);
+            assert!(!direct.clients["second"].membership_dialog_discovery);
+        }
+        for invalid in [json!(1), json!("true"), Value::Null] {
+            auth["clients"]["first"]["membership_dialog_discovery"] = invalid;
+            assert!(serde_json::from_value::<TelegramAuthConfig>(auth.clone()).is_err());
+        }
+    }
+
+    #[test]
     fn accepts_optional_public_usernames_for_configured_supergroups() {
         let mut auth = registrations();
         assert!(validate(auth.clone()).is_ok());

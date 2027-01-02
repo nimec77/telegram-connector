@@ -140,6 +140,9 @@ paths:
         and binding from the backend's verified session. Never forward browser credentials.
         Only the authenticated client's configured supergroups within the deployment ceiling
         are checked, with a live personal identity check before and after the probes.
+        An operator may enable membership_dialog_discovery for this client. By default
+        the check uses only targeted reads. With discovery enabled ambiguous denials
+        stay unknown unless the same session can verify the exact peer and membership.
         This operation starts no handoff, grants no rights and sends no messages.
         Only eligible may lead to a separate writer handoff. Never treat unknown or an HTTP
         error as proof that the person belongs to no supported group.
@@ -199,6 +202,11 @@ paths:
         As for writer-eligibility, check the current binding, generation and live personal
         identity before and after the probes under one rate-limited request deadline.
         A configured public username must resolve to the pinned supergroup in this session.
+        For unresolved or inaccessible targets probed without a hash or username, the optional
+        registration field membership_dialog_discovery enables a bounded check of the
+        owner's main and archived dialogs. It is off by default and cannot be supplied
+        by the caller. Only exact permitted supergroups are rechecked. Incidental
+        message contents and unrelated peers are discarded. Absence is inconclusive.
         Failure to prove a target or access it never proves nonmembership.
         This read starts no login or handoff, grants no rights, joins no group and sends
         no message. Writer consent and delivery retain their independent live checks.

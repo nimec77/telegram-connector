@@ -16,6 +16,8 @@ use tokio::sync::Notify;
 pub struct MetadataFixture {
     pub personal_id: Option<Arc<AtomicI64>>,
     pub dialogs: Vec<tl::enums::Chat>,
+    /// These targets require a session-local access hash on the wire.
+    pub cold_group_ids: Vec<i64>,
     pub history: Option<tl::enums::messages::Messages>,
     pub full_info: Option<(String, u64)>,
     pub last_message_date: Option<crate::UtcTimestamp>,
@@ -43,6 +45,28 @@ impl GroupProbeGate {
 }
 
 impl MetadataFixture {
+    pub(super) fn group_dialogs(&self, folder: i32) -> tl::enums::messages::Dialogs {
+        let chats = if folder == 0 {
+            self.dialogs.clone()
+        } else {
+            vec![]
+        };
+        let dialogs = chats
+            .iter()
+            .filter_map(|row| match row {
+                tl::enums::Chat::Channel(c) => Some(group_dialog(c.id)),
+                _ => None,
+            })
+            .collect();
+        tl::types::messages::Dialogs {
+            dialogs,
+            chats,
+            messages: vec![],
+            users: vec![],
+        }
+        .into()
+    }
+
     pub(super) async fn wait_for_group_probe(&self) {
         if let Some(gate) = &self.group_probe
             && gate.armed.swap(false, Ordering::AcqRel)
@@ -52,6 +76,41 @@ impl MetadataFixture {
             release.await;
         }
     }
+}
+
+pub(super) fn group_dialog(id: i64) -> tl::enums::Dialog {
+    tl::types::Dialog {
+        peer: tl::types::PeerChannel { channel_id: id }.into(),
+        pinned: false,
+        unread_mark: false,
+        view_forum_as_messages: false,
+        top_message: 7,
+        read_inbox_max_id: 0,
+        read_outbox_max_id: 0,
+        unread_count: 0,
+        unread_mentions_count: 0,
+        unread_reactions_count: 0,
+        unread_poll_votes_count: 0,
+        notify_settings: tl::types::PeerNotifySettings {
+            show_previews: None,
+            silent: None,
+            mute_until: None,
+            ios_sound: None,
+            android_sound: None,
+            other_sound: None,
+            stories_muted: None,
+            stories_hide_sender: None,
+            stories_ios_sound: None,
+            stories_android_sound: None,
+            stories_other_sound: None,
+        }
+        .into(),
+        pts: Some(100),
+        draft: None,
+        folder_id: None,
+        ttl_period: None,
+    }
+    .into()
 }
 
 impl TelegramClient {

@@ -144,6 +144,8 @@ test('persistent login requires retention and allows denial without granting mes
   await f.reply(persistent);
   assert.equal(f.el('retention').hidden, false);
   assert.match(f.el('rights').textContent, /без права отправ/);
+  assert.match(f.el('rights').textContent, /список чатов.*архив/);
+  assert.match(f.el('rights').textContent, /содержимое сообщений/i);
   assert.match(f.el('rights').textContent, /групп.*состоите/);
   assert.match(f.el('consent-note').textContent, /Настройки.*Устройства/);
   assert.equal(f.el('approve').disabled, true);
@@ -159,6 +161,8 @@ test('persistent login requires retention and allows denial without granting mes
   const denied = fixture();
   await denied.reply(persistent);
   assert.match(denied.el('rights').textContent, /supported groups you belong to/);
+  assert.match(denied.el('rights').textContent, /chat list.*archive/);
+  assert.match(denied.el('rights').textContent, /discards message content/);
   assert.match(denied.el('rights').textContent, /no permission to send/);
   denied.el('deny').onclick();
   assert.deepEqual(denied.latest(decision,'POST','owner'), {approve:false});

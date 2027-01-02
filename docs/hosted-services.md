@@ -19,7 +19,7 @@ Choose one mode per API process. Omitting `auth_mode` or setting it to
 routes described below. Missing OIDC settings or failed discovery stop startup.
 A separate `"telegram"` instance serves the connector-owned sign-in page,
 optional [public group joins](#join-selected-public-supergroups) and
-personal supergroup writer. It has no discovery, token exchange with an issuer,
+personal supergroup writer. It has no public discovery, token exchange with an issuer,
 recording, broad API, upload or MCP routes. It can verify an identity while all
 sending is disabled. See the [OpenAPI operations](../crates/telegram-api/openapi/v1.yaml)
 and [executable consumer examples](fixtures/telegram-auth/README.md).
@@ -326,10 +326,11 @@ targeted lookup using that account's cached reference or, if absent, the
 pinned ID without a stored access hash.
 For `group-memberships`, an unresolved peer, inaccessible private group or
 ambiguous reply leaves membership unavailable. The older `writer-eligibility`
-route preserves its v0.40.0 aggregate behavior for unmapped targets, including
+route defaults to its v0.40.0 aggregate behavior for unmapped targets, including
 treating a private denial with a cached nonzero reference as ineligible. Use
-the new route for individual membership claims. Neither check scans dialogs,
-reads messages, imports invites or uses a bot or another account's access hash.
+the new route for individual membership claims. By default both routes use
+only targeted reads. Neither imports invites or uses a bot or another login's
+access hash.
 
 Both checks verify the current retained generation, binding and live personal
 identity before and after probing. Budget one account token per identity check
@@ -341,6 +342,53 @@ refill within the deadline. The bounded stderr queue emits best-effort
 result reports the first unresolved stage without identifying the target.
 Keep identifiers, group names, usernames, credentials,
 headers, request and response bodies and raw upstream errors out of telemetry.
+
+#### Find permitted groups in the retained chat list
+
+A new login may have no usable reference for a group even when the owner
+belongs to it. Telegram [scopes access hashes to a login](https://core.telegram.org/api/peers#access-hash).
+Starting in v0.43.0, the operator can enable a bounded fallback on the two
+private membership checks. It can find a joined private supergroup without
+a public username. It needs no observer account, link from the user, new
+proxy route, database migration or extra grant.
+
+**Off by default.** Upgrade the direct API first. After disclosing the list
+access to affected owners and obtaining approval, set
+`"membership_dialog_discovery": true` in the applicable
+`telegram_auth.clients.<id>` registration and restart the API.
+Omitting the field or setting it to `false` restores targeted-only checks.
+Remove it before returning to an older binary that rejects unknown fields.
+
+The backend cannot enable discovery in a request. Connector checks the
+registration's permitted IDs first. It shares one list traversal among
+unresolved or inaccessible IDs probed without a stored access hash or a
+configured username. A failed cached reference or reassigned username never
+falls back to the list. The opt-in also makes
+`writer-eligibility` treat ambiguous access denials as unknown.
+
+Telegram's [dialog pages](https://core.telegram.org/method/messages.getDialogs)
+include other peers and top messages. Connector discards their contents.
+It uses only the pagination coordinates needed to advance and the matching
+group references in memory. It does not populate a peer cache, update
+recording positions, call history or participant methods, or give the app
+the list. The normal and [archive folders](https://core.telegram.org/api/folders)
+each have a limit of three pages of 100 dialogs. The walk stops early when
+all targets have been found.
+
+Only an exact channel-namespace dialog with a full supergroup record and
+usable reference qualifies for a fresh `channels.getChannels` check in the
+same session. The two observations must agree. A missing dialog, incomplete
+walk, forbidden record or conflicting evidence cannot prove nonmembership.
+Keep `unavailable` rows separate from verified results, including for a
+private group outside the owner's list. A verified public username pinned
+to the same ID can support a separate targeted check for a nonmember.
+Membership alone grants no join or sending rights.
+
+Budget one additional token per list page and one per attempted recheck.
+Two unmapped targets cost four calls if the initial probes suffice, seven
+when both are found on the first page and up to twelve over both folders.
+The original HTTP deadline and shared rate limit still apply. Honor
+`Retry-After` on HTTP 429. Never treat a failed check as an empty list.
 
 #### Join selected public supergroups
 
