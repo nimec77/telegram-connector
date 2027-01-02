@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex};
 use telegram_core::streams::StreamDiagnostics;
-use telegram_core::telegram::client::{DiscoveryStage, FolderStop, HomeKeepalive, KeepaliveEvent};
+use telegram_core::telegram::client::{
+    DiscoveryStage, FolderStop, HomeKeepalive, KeepaliveEvent, ListCoverage,
+};
 
 mod connection;
 #[cfg(test)]
@@ -132,6 +134,9 @@ impl Record {
                 if let Some(discovery) = &check.discovery {
                     event["discovery"] = serde_json::to_value(discovery)?;
                 }
+                if let Some(coverage) = check.joined_list {
+                    event["joined_list"] = serde_json::to_value(coverage)?;
+                }
                 serde_json::to_string(&event)
             }
             Self::Timing(sample) => serde_json::to_string(sample),
@@ -180,6 +185,7 @@ pub(super) struct GroupCheck {
     stage: CheckStage,
     outcome: CheckOutcome,
     discovery: Option<GroupDiscovery>,
+    joined_list: Option<ListCoverage>,
 }
 
 #[derive(serde::Serialize)]
@@ -216,6 +222,7 @@ pub(super) enum CheckStage {
     Identity,
     Resolution,
     Membership,
+    JoinedList,
     Revalidation,
 }
 
@@ -237,12 +244,14 @@ pub(super) fn group_check(
     stage: CheckStage,
     outcome: CheckOutcome,
     discovery: Option<GroupDiscovery>,
+    joined_list: Option<ListCoverage>,
 ) {
     if let Some(tx) = STDERR.as_ref() {
         let _ = tx.try_send(Record::GroupCheck(GroupCheck {
             stage,
             outcome,
             discovery,
+            joined_list,
         }));
     }
 }

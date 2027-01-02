@@ -14,20 +14,26 @@ fn joined(id: i64) -> tl::types::Channel {
     row
 }
 
-fn terminal(folder: i32, ids: &[i64]) -> (i32, Dialogs) {
+// Client::iter_dialogs sends one unfiltered request per page. Folder
+// membership belongs to the returned dialog, never the request selector.
+fn terminal(regular: &[i64], archived: &[i64]) -> (Option<i32>, Dialogs) {
     let mut dialogs = Vec::new();
-    for &id in ids {
-        let tl::enums::Dialog::Dialog(mut d) = group_dialog(id) else {
-            unreachable!()
-        };
-        d.folder_id = Some(folder);
-        dialogs.push(d.into());
+    let mut chats = Vec::new();
+    for (folder, ids) in [(None, regular), (Some(1), archived)] {
+        for &id in ids {
+            let tl::enums::Dialog::Dialog(mut d) = group_dialog(id) else {
+                unreachable!()
+            };
+            d.folder_id = folder;
+            dialogs.push(d.into());
+            chats.push(joined(id).into());
+        }
     }
     (
-        folder,
+        None,
         tl::types::messages::Dialogs {
             dialogs,
-            chats: ids.iter().map(|&id| joined(id).into()).collect(),
+            chats,
             messages: vec![],
             users: vec![],
         }
@@ -35,9 +41,9 @@ fn terminal(folder: i32, ids: &[i64]) -> (i32, Dialogs) {
     )
 }
 
-fn regular_slice(start: i64) -> (i32, Dialogs) {
+fn regular_slice(start: i64, count: i32) -> (Option<i32>, Dialogs) {
     let mut page = tl::types::messages::DialogsSlice {
-        count: 701,
+        count,
         dialogs: vec![],
         messages: vec![],
         chats: vec![],
@@ -51,13 +57,23 @@ fn regular_slice(start: i64) -> (i32, Dialogs) {
             .push(raw_tl_message(7, 2_000_000_000 - id as i32, id));
         page.chats.push(other.into());
     }
-    (0, page.into())
+    (None, page.into())
+}
+
+fn first_page_with_match(count: i32) -> (Option<i32>, Dialogs) {
+    let (_, Dialogs::Slice(mut first)) = regular_slice(1000, count) else {
+        unreachable!()
+    };
+    first.dialogs[0] = group_dialog(42);
+    first.chats[0] = joined(42).into();
+    first.messages.remove(0);
+    (None, first.into())
 }
 
 async fn retained(
     groups: &[&str],
     tokens: u32,
-    pages: Vec<(i32, Dialogs)>,
+    pages: Vec<(Option<i32>, Dialogs)>,
 ) -> (Fixture, JoinedListPages) {
     let script: JoinedListPages = Arc::new(std::sync::Mutex::new(pages.into()));
     let f = Fixture::with_options(
@@ -103,11 +119,11 @@ async fn requires_backend_permission_even_with_fresh_consent() {
 
 #[tokio::test]
 async fn reaches_the_eighth_page_and_archive_without_extra_target_reads() {
-    let mut pages: Vec<_> = (0..7).map(|i| regular_slice(1000 + i * 100)).collect();
-    pages.push(terminal(0, &[43]));
-    pages.push(terminal(1, &[42]));
-    // Nine pages plus two identity checks consume the entire budget.
-    let (f, script) = retained(BOTH, 11, pages).await;
+    let mut pages: Vec<_> = (0..7).map(|i| regular_slice(1000 + i * 100, 702)).collect();
+    // Only an archived dialog can supply the first sorted pin.
+    pages.push(terminal(&[43], &[42]));
+    // Eight unfiltered SDK pages and two identity checks consume the entire budget.
+    let (f, script) = retained(BOTH, 10, pages).await;
     assert_eq!(
         list(&f).await,
         json!({"status":"ok","complete":true,"groups":[
@@ -122,8 +138,8 @@ async fn reaches_the_eighth_page_and_archive_without_extra_target_reads() {
 }
 
 #[tokio::test]
-async fn confirms_absence_only_after_both_folders_finish() {
-    let (f, script) = retained(BOTH, 4, vec![terminal(0, &[]), terminal(1, &[])]).await;
+async fn confirms_absence_only_after_trustworthy_sdk_completion() {
+    let (f, script) = retained(BOTH, 3, vec![terminal(&[], &[])]).await;
     assert_eq!(
         list(&f).await,
         json!({"status":"ok","complete":true,"groups":[
@@ -132,6 +148,27 @@ async fn confirms_absence_only_after_both_folders_finish() {
         ]})
     );
     assert!(script.lock().unwrap().is_empty());
+    let (_, Dialogs::Dialogs(mut page)) = terminal(&[99], &[42]) else {
+        unreachable!()
+    };
+    let tl::enums::Dialog::Dialog(pin) = &mut page.dialogs[1] else {
+        unreachable!()
+    };
+    pin.pinned = true;
+    let (f, script) = retained(BOTH, 3, vec![(None, page.into())]).await;
+    assert_eq!(
+        list(&f).await,
+        json!({"status":"ok","complete":true,"groups":[
+            {"group_ref":"supergroup:42","membership":"member","join_action":"none"},
+            {"group_ref":"supergroup:43","membership":"not_member","join_action":"manual"}
+        ]})
+    );
+    assert!(script.lock().unwrap().is_empty());
+    assert_no_writes(&f).await;
+}
+
+#[tokio::test]
+async fn a_short_sdk_slice_or_inconsistent_final_page_keeps_unseen_groups_unknown() {
     let truncated = tl::types::messages::DialogsSlice {
         count: 2,
         dialogs: vec![group_dialog(42)],
@@ -139,7 +176,33 @@ async fn confirms_absence_only_after_both_folders_finish() {
         messages: vec![],
         users: vec![],
     };
-    let (f, _) = retained(BOTH, 4, vec![(0, truncated.into()), terminal(1, &[])]).await;
+    for pages in [
+        vec![(None, truncated.into())],
+        // The first slice promised 102 dialogs, only 101 actually arrived.
+        vec![regular_slice(1000, 102), terminal(&[42], &[])],
+    ] {
+        let (f, script) = retained(BOTH, 4, pages).await;
+        assert_eq!(
+            list(&f).await,
+            json!({"status":"ok","complete":false,"groups":[
+                {"group_ref":"supergroup:42","membership":"member","join_action":"none"},
+                {"group_ref":"supergroup:43","membership":"unavailable","reason":"inconclusive","join_action":"manual"}
+            ]})
+        );
+        assert!(script.lock().unwrap().is_empty());
+        assert_no_writes(&f).await;
+    }
+}
+
+#[tokio::test]
+async fn an_unusable_second_page_preserves_only_the_confirmed_match() {
+    let not_modified = tl::types::messages::DialogsNotModified { count: 102 };
+    let (f, script) = retained(
+        BOTH,
+        4,
+        vec![first_page_with_match(102), (None, not_modified.into())],
+    )
+    .await;
     assert_eq!(
         list(&f).await,
         json!({"status":"ok","complete":false,"groups":[
@@ -147,18 +210,25 @@ async fn confirms_absence_only_after_both_folders_finish() {
             {"group_ref":"supergroup:43","membership":"unavailable","reason":"inconclusive","join_action":"manual"}
         ]})
     );
+    assert!(script.lock().unwrap().is_empty());
+    assert_no_writes(&f).await;
 }
 
 #[tokio::test]
 async fn a_conflicting_repeat_does_not_cancel_a_verified_match() {
-    let (folder, Dialogs::Dialogs(mut archive)) = terminal(1, &[42, 43]) else {
+    let (folder, Dialogs::Dialogs(mut archive)) = terminal(&[], &[42, 43]) else {
         unreachable!()
     };
     let tl::enums::Chat::Channel(changed) = &mut archive.chats[0] else {
         unreachable!()
     };
     changed.left = true;
-    let (f, _) = retained(BOTH, 4, vec![terminal(0, &[42]), (folder, archive.into())]).await;
+    let (f, _) = retained(
+        BOTH,
+        4,
+        vec![first_page_with_match(101), (folder, archive.into())],
+    )
+    .await;
     assert_eq!(
         list(&f).await,
         json!({"status":"ok","complete":false,"groups":[
@@ -173,7 +243,7 @@ async fn restricts_results_to_the_registration_and_operator_ceiling() {
     let (f, _) = retained(
         &["supergroup:42", "supergroup:99"],
         4,
-        vec![terminal(0, &[43, 99]), terminal(1, &[42])],
+        vec![terminal(&[43, 99], &[42])],
     )
     .await;
     assert_eq!(
@@ -187,7 +257,7 @@ async fn restricts_results_to_the_registration_and_operator_ceiling() {
 
 #[tokio::test]
 async fn only_the_explicit_versioned_membership_request_can_read_the_list() {
-    let (f, script) = retained(BOTH, 16, vec![terminal(0, &[42, 43]), terminal(1, &[])]).await;
+    let (f, script) = retained(BOTH, 16, vec![terminal(&[42, 43], &[])]).await;
     for marker in [
         Value::Null,
         json!(true),
@@ -243,14 +313,14 @@ async fn only_the_explicit_versioned_membership_request_can_read_the_list() {
     // Unmarked legacy requests still use the old fixture's unavailable evidence.
     assert_eq!(f.memberships().await["complete"], false);
     assert_eq!(f.check().await["status"], "unknown");
-    assert_eq!(script.lock().unwrap().len(), 2);
+    assert_eq!(script.lock().unwrap().len(), 1);
     assert_eq!(list(&f).await["complete"], true);
     assert!(script.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn wrong_owner_or_binding_cannot_consume_pages() {
-    let (f, script) = retained(BOTH, 8, vec![terminal(0, &[42]), terminal(1, &[43])]).await;
+    let (f, script) = retained(BOTH, 8, vec![terminal(&[42], &[43])]).await;
     for invalid in [
         json!({"telegram_user_id":"202","session_binding":f.binding,"joined_groups_consent":"v1"}),
         json!({"telegram_user_id":"101","session_binding":fresh(),"joined_groups_consent":"v1"}),
@@ -266,14 +336,14 @@ async fn wrong_owner_or_binding_cannot_consume_pages() {
     assert_eq!(other.json(&request(&f)).send().await.unwrap().status(), 403);
     f.owner.store(202, Ordering::SeqCst);
     assert_eq!(list(&f).await, no_connection());
-    assert_eq!(script.lock().unwrap().len(), 2);
+    assert_eq!(script.lock().unwrap().len(), 1);
     assert_no_writes(&f).await;
 }
 
 #[tokio::test]
 async fn retained_account_revalidation_discards_in_flight_membership() {
     for change in ["identity", "revocation", "replacement"] {
-        let (f, _) = retained(BOTH, 8, vec![terminal(0, &[42]), terminal(1, &[43])]).await;
+        let (f, _) = retained(BOTH, 8, vec![terminal(&[42], &[43])]).await;
         f.gate.arm();
         let pending = tokio::spawn(f.server.backend(MEMBERSHIPS).json(&request(&f)).send());
         tokio::time::timeout(Duration::from_secs(2), f.gate.entered.notified())
@@ -312,8 +382,12 @@ async fn retained_account_revalidation_discards_in_flight_membership() {
 #[tokio::test]
 async fn a_rate_limit_before_or_during_the_walk_withholds_all_rows() {
     for (budget, remaining) in [(1, 2), (3, 1)] {
-        let (f, script) =
-            retained(BOTH, budget, vec![terminal(0, &[42]), terminal(1, &[43])]).await;
+        let (f, script) = retained(
+            BOTH,
+            budget,
+            vec![regular_slice(1000, 102), terminal(&[42], &[43])],
+        )
+        .await;
         let response = post(&f, &request(&f)).await;
         assert_eq!(response.status(), 429);
         let retry = response.headers()["retry-after"]

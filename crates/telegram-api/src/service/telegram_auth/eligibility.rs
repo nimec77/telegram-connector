@@ -27,7 +27,7 @@ use telegram_core::error::Error;
 use telegram_core::operations::OperationContext;
 use telegram_core::rate_limiter::{RateLimiter, RateLimiterTrait as _};
 use telegram_core::telegram::client::{
-    DiscoveryTrace, FolderStop, GroupMembership, MembershipEvidence,
+    DiscoveryTrace, FolderStop, GroupMembership, ListCoverage, MembershipEvidence,
 };
 use telegram_core::telegram::types::Username;
 
@@ -53,6 +53,7 @@ struct Target<'a> {
 struct Observations {
     rows: Vec<MembershipRow>,
     discovery: Option<GroupDiscovery>,
+    joined_list: Option<ListCoverage>,
 }
 
 fn candidates<'a>(
@@ -130,9 +131,11 @@ async fn lookup(
     let mut stage = CheckStage::Authorization;
     let mut result = authorized_lookup(state, headers, body, view, &mut stage).await;
     let mut discovery = None;
+    let mut joined_list = None;
     let outcome = match &mut result {
         Ok(Some(observed)) => {
             discovery = observed.discovery.take();
+            joined_list = observed.joined_list;
             let reason = observed.rows.iter().find_map(|r| r.reason);
             reason.map_or(CheckOutcome::Complete, CheckOutcome::Unresolved)
         }
@@ -146,7 +149,7 @@ async fn lookup(
             _ => CheckOutcome::Unavailable,
         },
     };
-    diagnostics::group_check(stage, outcome, discovery);
+    diagnostics::group_check(stage, outcome, discovery, joined_list);
     Ok(match result? {
         None => GroupMemberships {
             status: MembershipStatus::ConnectionRequired,
@@ -294,19 +297,19 @@ async fn probe(
         return Ok(None);
     }
     let observed = if view == View::JoinedList {
-        *stage = CheckStage::Membership;
+        *stage = CheckStage::JoinedList;
         let ids: Vec<_> = groups.iter().map(|target| target.id).collect();
         let mut charged = cost;
         let result = lease
             .client()
             .client
-            .joined_group_memberships(&ids, || {
+            .joined_group_memberships_with_coverage(&ids, || {
                 charged += 1;
                 admit_discovery(lease.limiter(), charged)
             })
             .await;
-        let evidence = match result {
-            Ok(rows) if rows.len() == groups.len() => rows,
+        let (evidence, coverage) = match result {
+            Ok((rows, coverage)) if rows.len() == groups.len() => (rows, coverage),
             Ok(_) => return Err(ApiError::new(ErrorCode::Unavailable)),
             Err(Error::Auth(_)) => return Ok(None),
             Err(error) => return Err(from_telegram(error)),
@@ -318,6 +321,7 @@ async fn probe(
                 .map(|(target, row)| row_from_evidence(target.name, row))
                 .collect(),
             discovery: None,
+            joined_list: Some(coverage),
         }
     } else {
         let Some(rows) = targeted(lease, groups, view, stage, &mut budget, cost).await? else {
@@ -440,6 +444,7 @@ async fn targeted(
     Ok(Some(Observations {
         rows: results,
         discovery,
+        joined_list: None,
     }))
 }
 

@@ -317,7 +317,7 @@ impl<R: RateLimiterTrait> AccountOperations<TelegramClient, R> {
         .await
     }
 
-    /// List joined basic groups and supergroups in dialog order after one account charge.
+    /// List joined basic groups and supergroups in SDK order, charging each page.
     /// The offset and total count only groups whose current dialog confirms membership.
     ///
     /// # Errors
@@ -333,13 +333,13 @@ impl<R: RateLimiterTrait> AccountOperations<TelegramClient, R> {
                 "Group page limit must be 1 to 100".into(),
             ));
         }
-        self.channel_read(
-            context,
-            self.limits.history_timeout,
-            "list_groups",
-            self.client.get_joined_groups(limit, offset),
-        )
-        .await
+        let timing = context.bound(self.limits.history_timeout, "list_groups");
+        timing
+            .run(
+                self.client
+                    .get_joined_groups(limit, offset, || self.limiter.acquire(1)),
+            )
+            .await
     }
 
     /// Look up metadata for a current numeric channel after one account charge.

@@ -4,7 +4,7 @@
   "registries": [
     "registry+https://github.com/rust-lang/crates.io-index"
   ],
-  "grammers_mtsender_sha256": "7d557ccdd6a76d853922dedb846af679f5cce0c95e0dc111da1c26f973bc4d6e",
+  "grammers_mtsender_sha256": "47f6e3be5e1408e12f43c4de534310455f186e26eec10da934aa42dfedce37a0",
   "grammers_snapshot_sha256": "99049eb1b21f406db87103c4a5e44c411b8be9e7623fc7405c193b8534d1bf1f",
   "git_repositories": [
     "https://codeberg.org/Lonami/grammers"

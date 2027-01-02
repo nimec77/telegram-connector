@@ -939,6 +939,8 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
             "memberships_discovery_rechecks_only_cold_pins_and_creates_no_access",
             "memberships_revalidate_optional_diagnostics",
             "reaches_the_eighth_page_and_archive_without_extra_target_reads",
+            "an_unusable_second_page_preserves_only_the_confirmed_match",
+            "retained_account_revalidation_discards_in_flight_membership",
             "join_two_groups_and_concurrent_decisions_submit_each_once_without_writer_rights",
         ])
         .env("RUST_LOG", "trace")
@@ -952,7 +954,21 @@ fn trace_level_login_and_handoff_never_print_sensitive_data() {
         .trim_end()
         .rsplit_once('\n')
         .expect("child test summary");
-    assert!(summary.starts_with("test result: ok. 11 passed;"));
+    assert!(summary.starts_with("test result: ok. 13 passed;"));
+    let checks: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| record.get("joined_list").is_some())
+        .collect();
+    assert_eq!(
+        checks,
+        [
+            json!({"event":"telegram_group_check","stage":"joined_list","outcome":"inconclusive",
+               "joined_list":{"complete":false,"paginated":true,"stop":"invalid_page"}}),
+            json!({"event":"telegram_group_check","stage":"joined_list","outcome":"complete",
+               "joined_list":{"complete":true,"paginated":true,"stop":"exhausted"}}),
+        ]
+    );
     assert!(
         stderr.contains(r#""event":"telegram_join_http""#),
         "missing join diagnostics"

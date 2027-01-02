@@ -51,6 +51,7 @@ mod resolve;
 mod resolve_recipient;
 mod resolve_subscription;
 mod results;
+mod sdk_groups;
 mod search_budget;
 mod send_diagnostics;
 mod send_media;
@@ -108,6 +109,7 @@ pub use ops_joins::{JoinCheck, JoinResult, PublicJoin};
 pub use ops_memberships::MembershipEvidence;
 pub use qr_login::{DirectLogin, LoginStep};
 pub(crate) use resolve::username_to_resolve;
+pub use sdk_groups::{ListCoverage, ListStop};
 
 /// Telegram client wrapping grammers-client
 pub struct TelegramClient {

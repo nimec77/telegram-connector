@@ -19,6 +19,14 @@ reading membership. Do not wrap this RPC in another TL constructor. The
 loopback test `bad_message_recovery_never_resubmits_a_public_join` covers
 codes 16, 17 and 48 and checks ordinary read recovery on the same socket.
 
+The additive `SenderPoolHandle::dialog_requests` constructor creates a local
+request channel for one SDK dialog iterator. It starts no runner and opens no
+connection. Its receiver accepts only a typed `messages.getDialogs` request.
+Connector can therefore admit each SDK page on the account limiter and use
+the retained sender's one-shot read path. Dropping the traversal closes the
+channel. Existing pool construction, invocation, retry and connection handling
+remain unchanged. The SDK chooses the folder and pagination coordinates.
+
 ## Reviewing a refresh
 
 Export the approved commit into an empty temporary directory from a clean

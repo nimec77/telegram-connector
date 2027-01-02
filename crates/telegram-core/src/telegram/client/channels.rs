@@ -39,19 +39,53 @@ impl Listing {
 }
 
 impl TelegramClient {
-    // Both the owner directory and the read-only membership projection use
-    // the same peer conversion and the same joined-group listing rules.
-    pub(super) fn in_joined_group_list(&self, chat: &tl::enums::Chat) -> bool {
-        Listing::JoinedGroups.includes(&Peer::from_raw(&self.client, chat.clone()))
+    pub(super) fn in_joined_group_list(peer: &Peer) -> bool {
+        Listing::JoinedGroups.includes(peer)
     }
 
-    pub(crate) async fn get_joined_groups(
+    pub(crate) async fn get_joined_groups<F: Future<Output = Result<(), Error>>>(
         &self,
         limit: u32,
         offset: u32,
+        admit: impl FnMut() -> F,
     ) -> Result<crate::telegram::ChannelPage, Error> {
-        self.channels_page(limit, offset, |_| true, Listing::JoinedGroups)
-            .await
+        let mut builder = ChannelPageBuilder::new(offset, limit);
+        let coverage = self
+            .walk_group_list(admit, |entry| {
+                let super::sdk_groups::GroupEntry::Listed(dialog) = entry else {
+                    return;
+                };
+                let peer = dialog.peer();
+                if Self::in_joined_group_list(peer)
+                    && let Some(mut channel) = convert_peer_to_channel(peer)
+                {
+                    channel.last_message_date = dialog
+                        .last_message
+                        .as_ref()
+                        .filter(|m| m.peer_id() == peer.id())
+                        .and_then(message_timestamp);
+                    builder.admit(channel);
+                }
+            })
+            .await?;
+        match coverage.stop {
+            super::ListStop::Timeout => Err(Error::Timeout {
+                operation: "list_groups".into(),
+                secs: self.timeouts.history_secs,
+            }),
+            // A folder summary or collapsed community does not invalidate
+            // ordinary groups the SDK actually listed. Neither may establish
+            // absence for the separate membership projection.
+            super::ListStop::Exhausted => Ok(builder.finish()),
+            super::ListStop::ArchivePreview
+            | super::ListStop::CollapsedCommunity
+            | super::ListStop::UnsafeOffset
+                if builder.total > 0 =>
+            {
+                Ok(builder.finish())
+            }
+            _ => Err(Error::TelegramApi("Group list unavailable".into())),
+        }
     }
 
     pub(crate) async fn get_joined_conversations(
