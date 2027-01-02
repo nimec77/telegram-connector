@@ -73,6 +73,8 @@ pub(crate) struct EligibilityRequest {
     pub telegram_user_id: String,
     #[serde(default, deserialize_with = "present")]
     pub session_binding: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub joined_groups_consent: Option<String>,
 }
 
 #[derive(Deserialize)]

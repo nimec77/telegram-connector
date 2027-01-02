@@ -16,6 +16,8 @@ use tokio::sync::Notify;
 pub struct MetadataFixture {
     pub personal_id: Option<Arc<AtomicI64>>,
     pub dialogs: Vec<tl::enums::Chat>,
+    /// Strict, ordered folder pages for a temporary joined-list check.
+    pub joined_list: Option<JoinedListPages>,
     /// These targets require a session-local access hash on the wire.
     pub cold_group_ids: Vec<i64>,
     pub history: Option<tl::enums::messages::Messages>,
@@ -29,6 +31,9 @@ pub struct MetadataFixture {
     /// Flip the single target's next membership read to joined.
     pub joined_after: Option<Arc<AtomicBool>>,
 }
+
+/// Ordered (folder, reply) fixtures shared with the offline API harness.
+pub type JoinedListPages = Arc<Mutex<VecDeque<(i32, tl::enums::messages::Dialogs)>>>;
 
 /// Pause one membership response while a concurrent owner mutation completes.
 #[derive(Default)]
@@ -78,7 +83,8 @@ impl MetadataFixture {
     }
 }
 
-pub(super) fn group_dialog(id: i64) -> tl::enums::Dialog {
+/// Make an ordinary channel dialog with a synthetic top message ID.
+pub fn group_dialog(id: i64) -> tl::enums::Dialog {
     tl::types::Dialog {
         peer: tl::types::PeerChannel { channel_id: id }.into(),
         pinned: false,

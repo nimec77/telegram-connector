@@ -35,6 +35,7 @@ use telegram_core::telegram::types::Username;
 enum View {
     Aggregate,
     PerGroup,
+    JoinedList,
 }
 
 #[derive(PartialEq, Eq)]
@@ -43,6 +44,7 @@ struct Target<'a> {
     id: i64,
     username: Option<&'a Username>,
     discover: bool,
+    list_allowed: bool,
     diagnostics: bool,
 }
 
@@ -75,6 +77,7 @@ fn candidates<'a>(
                 id,
                 username,
                 discover: backend.membership_dialog_discovery && username.is_none(),
+                list_allowed: backend.membership_joined_groups,
                 diagnostics: backend.membership_discovery_diagnostics,
             });
         }
@@ -169,11 +172,19 @@ async fn authorized_lookup(
     let client = direct.authenticate(&headers)?;
     *stage = CheckStage::Request;
     let Json(request) = body.map_err(json_error)?;
+    let view = match (view, request.joined_groups_consent.as_deref()) {
+        (View::PerGroup, Some("v1")) => View::JoinedList,
+        (original, None) => original,
+        _ => return Err(invalid()),
+    };
     let subject = &request.telegram_user_id;
     positive_channel_id(subject).ok_or_else(invalid)?;
     *stage = CheckStage::Policy;
     let hosted = state.hosted()?;
     let groups = candidates(hosted, direct, &client)?;
+    if view == View::JoinedList && !groups.first().is_some_and(|group| group.list_allowed) {
+        return Err(forbidden());
+    }
     *stage = CheckStage::Request;
     if request
         .session_binding
@@ -261,7 +272,13 @@ async fn probe(
     view: View,
     stage: &mut CheckStage,
 ) -> Result<Option<Observations>, ApiError> {
-    let cost = 2 + groups.len() + groups.iter().filter(|g| g.username.is_some()).count();
+    // The full list has no per-target probes. Reserve both identity checks
+    // and admit pages individually under the same request deadline.
+    let cost = if view == View::JoinedList {
+        2
+    } else {
+        2 + groups.len() + groups.iter().filter(|g| g.username.is_some()).count()
+    };
     let count = cost.min(lease.limiter().capacity() as usize) as u32;
     let batch = ProbeTokens::reserve(lease.limiter(), count, false, request_deadline())
         .await
@@ -276,6 +293,56 @@ async fn probe(
     if !owner::verify_admitted_owner(lease, subject).await? {
         return Ok(None);
     }
+    let observed = if view == View::JoinedList {
+        *stage = CheckStage::Membership;
+        let ids: Vec<_> = groups.iter().map(|target| target.id).collect();
+        let mut charged = cost;
+        let result = lease
+            .client()
+            .client
+            .joined_group_memberships(&ids, || {
+                charged += 1;
+                admit_discovery(lease.limiter(), charged)
+            })
+            .await;
+        let evidence = match result {
+            Ok(rows) if rows.len() == groups.len() => rows,
+            Ok(_) => return Err(ApiError::new(ErrorCode::Unavailable)),
+            Err(Error::Auth(_)) => return Ok(None),
+            Err(error) => return Err(from_telegram(error)),
+        };
+        Observations {
+            rows: groups
+                .iter()
+                .zip(evidence)
+                .map(|(target, row)| row_from_evidence(target.name, row))
+                .collect(),
+            discovery: None,
+        }
+    } else {
+        let Some(rows) = targeted(lease, groups, view, stage, &mut budget, cost).await? else {
+            return Ok(None);
+        };
+        rows
+    };
+    let lookup_stage = *stage;
+    *stage = CheckStage::Identity;
+    budget.admit().await.map_err(from_telegram)?;
+    if !owner::verify_admitted_owner(lease, subject).await? {
+        return Ok(None);
+    }
+    *stage = lookup_stage;
+    Ok(Some(observed))
+}
+
+async fn targeted(
+    lease: &AccountLease<ActiveAccount>,
+    groups: &[Target<'_>],
+    view: View,
+    stage: &mut CheckStage,
+    budget: &mut Budget<'_>,
+    cost: usize,
+) -> Result<Option<Observations>, ApiError> {
     let mut results = Vec::with_capacity(groups.len());
     let mut stages = Vec::with_capacity(groups.len());
     let mut unresolved = Vec::new();
@@ -363,11 +430,6 @@ async fn probe(
             };
             results[index] = row;
         }
-    }
-    *stage = CheckStage::Identity;
-    budget.admit().await.map_err(from_telegram)?;
-    if !owner::verify_admitted_owner(lease, subject).await? {
-        return Ok(None);
     }
     *stage = results
         .iter()

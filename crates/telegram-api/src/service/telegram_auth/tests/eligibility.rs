@@ -150,7 +150,7 @@ impl Fixture {
             usernames,
             DiscoveryOptions {
                 enabled: discovery,
-                diagnostics: false,
+                ..DiscoveryOptions::default()
             },
             adjust,
         )
