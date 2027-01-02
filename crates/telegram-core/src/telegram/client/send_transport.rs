@@ -232,9 +232,10 @@ pub(super) async fn poll_gated<F>(
     mut future: std::pin::Pin<&mut F>,
     deadline: SendDeadline,
     gate: &dyn crate::telegram::sending::DispatchGate,
-) -> Result<std::task::Poll<Result<Vec<u8>, InvocationError>>, SendFailure>
+) -> Result<std::task::Poll<F::Output>, SendFailure>
 where
-    F: Future<Output = Result<Vec<u8>, InvocationError>> + Send,
+    F: Future + Send,
+    F::Output: Send,
 {
     let mut submitted = None;
     let result = deadline

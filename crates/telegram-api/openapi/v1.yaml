@@ -4,7 +4,8 @@ info:
   version: v1
   description: |
     Each instance selects exactly one auth_mode. OIDC is the default and exposes all operations
-    except /auth/telegram/start and /v1/telegram/*. Telegram mode serves those paths plus GET
+    except /auth/telegram/start, /account/join, /account/join.js and /v1/telegram/*.
+    Telegram mode serves those paths plus GET
     /readyz, GET /account and its /account.js and /account.css assets, GET and DELETE /v1/session,
     GET /v1/account, DELETE /v1/account/link,
     GET /v1/account/groups, GET and PUT /v1/account/group-send-grants/{client}, and the three
@@ -257,6 +258,223 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
               example: {error: {code: timeout}}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/telegram/group-join-intents:
+    post:
+      operationId: createTelegramGroupJoinIntent
+      summary: Reserve selected public supergroups for the owner's review
+      description: |
+        Telegram mode only, private backend over TLS. Require the same verified owner and
+        retained binding. Each selected reference must have a pinned public username and
+        independent permission in this client's join_groups within the enabled writer policy.
+        Omission or an empty allowlist disables joins. The backend cannot approve a join.
+        This creates no login, grant, token, Telegram membership or message.
+        Keep the operation ID, exact selection and fresh state in the initiating website
+        session. Never retry creation after a lost reply. Query group-join-status by ID.
+      security:
+        - TelegramBackend: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TelegramGroupJoinIntent'}
+      responses:
+        '201':
+          description: Open the one-use URL in the owner's browser within five minutes.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [authorization_url, expires_at]
+                properties:
+                  authorization_url:
+                    type: string
+                    format: uri
+                    pattern: '^https://[^/?#]+/account/join#[A-Za-z0-9_-]{43}$'
+                    description: Exact configured origin and join page with an opaque fragment.
+                  expires_at: {$ref: '#/components/schemas/TelegramGroupJoinExpiry'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/TelegramJoinForbidden'}
+        '409':
+          description: |
+            Reused operation ID, changed selection, reused state or overlapping work.
+            Pending approval and unknown delivery block overlapping targets even with a new ID.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+              example: {error: {code: conflict}}
+        '413': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '504': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /account/join:
+    get:
+      operationId: openTelegramGroupJoinReview
+      summary: Load the Connector's public review page in Telegram mode
+      description: |
+        This static page receives no query parameters. Its script removes the fragment from
+        history and uses the owner session for review. Loading the page never approves a join.
+      security: []
+      responses:
+        '200':
+          description: Same-origin HTML with no-store, no-referrer and framing disabled.
+          content:
+            text/html:
+              schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /account/join.js:
+    get:
+      operationId: loadTelegramGroupJoinScript
+      summary: Load the same-origin join review controller in Telegram mode
+      security: []
+      responses:
+        '200':
+          description: Static script for the review page.
+          content:
+            text/javascript:
+              schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/telegram/group-join-review:
+    post:
+      operationId: reviewTelegramGroupJoin
+      summary: Exchange the intent fragment for an owner-bound review
+      description: |
+        Telegram mode only. The Connector page uses GET /v1/session and the verified owner's
+        current CSRF token. Require the same retained account generation with no active
+        login handoff. Check live identity, resolve only the selected public pins and
+        display the exact app, account, targets and proposed actions. No joins occur.
+        After a throttled review, honor Retry-After and retain the original expiry.
+      security:
+        - TelegramOwner: []
+      parameters:
+        - {$ref: '#/components/parameters/TelegramOrigin'}
+        - {$ref: '#/components/parameters/TelegramCsrf'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [intent]
+              properties:
+                intent: {$ref: '#/components/schemas/TelegramSecret', writeOnly: true}
+      responses:
+        '200':
+          description: One-use confirmation tied to this owner session and the reviewed selection.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TelegramGroupJoinReview'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/TelegramJoinForbidden'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '504': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/telegram/group-join-decision:
+    post:
+      operationId: decideTelegramGroupJoin
+      summary: Confirm or decline the displayed joins and approval requests once
+      description: |
+        Telegram mode only. Require an explicit choice by the reviewing owner. Declining
+        submits nothing to Telegram. Approval requires at least one actionable group.
+        Revalidate account, policy and exact public target before each submission.
+        Never replay a decision, including after a timeout or disconnect. Use private
+        status to recover per-group outcomes. This issues no writer grant or token
+        and sends no messages.
+      security:
+        - TelegramOwner: []
+      parameters:
+        - {$ref: '#/components/parameters/TelegramOrigin'}
+        - {$ref: '#/components/parameters/TelegramCsrf'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [confirmation, approve]
+              properties:
+                confirmation: {$ref: '#/components/schemas/TelegramSecret', writeOnly: true}
+                approve: {type: boolean}
+      responses:
+        '200':
+          description: |
+            Registered HTTPS callback with original state and operation_id. Declines add
+            error=access_denied. Verify the browser session, state and ID once. A callback
+            conveys no proof of membership or authority to send.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [redirect_uri]
+                properties:
+                  redirect_uri: {type: string, format: uri}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/TelegramJoinForbidden'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '504': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/telegram/group-join-status:
+    post:
+      operationId: getTelegramGroupJoinStatus
+      summary: Read the original operation and reconcile membership without resubmitting
+      description: |
+        Telegram mode only, private backend over TLS. Use the original verified owner,
+        retained binding and operation ID under the same registration, generation and policy.
+        Only finished operations trigger live membership checks. Preserve each outcome
+        independently. A pending request or uncertain submission can become joined only
+        after a verified member result. An account cooldown returns 429 with Retry-After
+        when a live check is due. Never infer membership or retry permission from
+        a callback, a missing operation, a negative check or an HTTP error.
+      security:
+        - TelegramBackend: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TelegramGroupJoinStatusRequest'}
+      responses:
+        '200':
+          description: One row per originally selected group, ordered by group_ref.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TelegramGroupJoinStatus'}
+              example:
+                operation_id: '1798329600-6b8238aa3af34bbf9b04a1fa5851343c'
+                state: finished
+                expires_at: 1798329900
+                groups:
+                  - {group_ref: 'supergroup:42', outcome: joined, membership: member}
+                  - {group_ref: 'supergroup:43', outcome: pending_approval, membership: not_member}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/TelegramJoinForbidden'}
+        '404':
+          description: No retained operation is visible under the current scope.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+              example: {error: {code: unavailable_resource}}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Throttled'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+        '504': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /v1/telegram/transactions:
     post:
@@ -2793,6 +3011,12 @@ components:
       schema: {$ref: '#/components/schemas/TelegramSecret'}
       description: Use the latest token for this browser session, including after cookie rotation.
   responses:
+    TelegramJoinForbidden:
+      description: Owner, connection, browser proof, selection or enabled join policy did not match.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+          example: {error: {code: forbidden}}
     TelegramLogin:
       description: Current browser-bound step. Reuse the current challenge until it expires or changes.
       headers:
@@ -3028,6 +3252,140 @@ components:
             membership: {const: unavailable}
             join_action: {const: none}
             reason: {enum: [upstream_unavailable, timeout]}
+    TelegramGroupJoinIntent:
+      type: object
+      additionalProperties: false
+      required: [telegram_user_id, session_binding, operation_id, state, redirect_uri, group_refs]
+      properties:
+        telegram_user_id: {$ref: '#/components/schemas/TelegramUserId'}
+        session_binding:
+          $ref: '#/components/schemas/TelegramSecret'
+          writeOnly: true
+          description: Private binding from this backend's persistent sign-in for the same owner.
+        operation_id:
+          $ref: '#/components/schemas/GroupSendOperationId'
+          description: Fresh ID for this intent. Persist before creation and reuse only for status.
+        state:
+          $ref: '#/components/schemas/TelegramSecret'
+          description: Fresh random value bound to this operation and initiating browser session.
+        redirect_uri:
+          type: string
+          format: uri
+          pattern: '^https://[^?#]+$'
+          description: Exact registered HTTPS callback without user info, query or fragment.
+        group_refs:
+          $ref: '#/components/schemas/GroupSendRefs'
+          minItems: 1
+          description: Exact selection from the registered client's independent public join allowlist.
+    TelegramGroupJoinExpiry:
+      type: integer
+      minimum: 1
+      description: Unix seconds when confirmation expires. Status evidence has separate retention.
+    TelegramGroupJoinReview:
+      type: object
+      additionalProperties: false
+      required: [app, client_id, telegram_user_id, expires_at, confirmation, groups]
+      properties:
+        app: {type: string, minLength: 1, maxLength: 128}
+        client_id: {type: string, pattern: '^[A-Za-z0-9._-]+$'}
+        telegram_user_id: {$ref: '#/components/schemas/TelegramUserId'}
+        expires_at: {$ref: '#/components/schemas/TelegramGroupJoinExpiry'}
+        confirmation: {$ref: '#/components/schemas/TelegramSecret'}
+        groups:
+          type: array
+          description: One row per selected group_ref. Only join and request_approval can be confirmed.
+          minItems: 1
+          maxItems: 20
+          uniqueItems: true
+          items:
+            type: object
+            additionalProperties: false
+            required: [group_ref, title, username, action]
+            properties:
+              group_ref: {$ref: '#/components/schemas/GroupSendRef'}
+              title:
+                type: string
+                description: Display as untrusted text. May be empty for a group with no action.
+              username:
+                type: string
+                pattern: '^[A-Za-z_][A-Za-z0-9_]{0,31}$'
+                description: Operator pin. An unavailable row does not verify the username.
+              action: {type: string, enum: [join, request_approval, already_member, unavailable]}
+    TelegramGroupJoinStatusRequest:
+      type: object
+      additionalProperties: false
+      required: [telegram_user_id, session_binding, operation_id]
+      properties:
+        telegram_user_id: {$ref: '#/components/schemas/TelegramUserId'}
+        session_binding: {$ref: '#/components/schemas/TelegramSecret', writeOnly: true}
+        operation_id: {$ref: '#/components/schemas/GroupSendOperationId'}
+    TelegramGroupJoinStatus:
+      type: object
+      additionalProperties: false
+      required: [operation_id, expires_at, state, groups]
+      properties:
+        operation_id: {$ref: '#/components/schemas/GroupSendOperationId'}
+        expires_at: {$ref: '#/components/schemas/TelegramGroupJoinExpiry'}
+        state:
+          type: string
+          enum: [awaiting, approved, declined, expired, finished]
+          description: |
+            Approved means work may be in progress. Finished ends submissions for this operation
+            even when some groups remain pending, uncertain or unattempted.
+        groups:
+          type: array
+          minItems: 1
+          maxItems: 20
+          uniqueItems: true
+          items:
+            type: object
+            additionalProperties: false
+            required: [group_ref, outcome, membership]
+            properties:
+              group_ref: {$ref: '#/components/schemas/GroupSendRef'}
+              outcome:
+                type: string
+                enum:
+                  - not_attempted
+                  - dispatching
+                  - joined
+                  - already_member
+                  - pending_approval
+                  - manual_required
+                  - unavailable
+                  - refused
+                  - delivery_unknown
+                  - rate_limited
+                description: |
+                  Durable per-target result. INVITE_REQUEST_SENT means pending_approval.
+                  An accepted join without verified membership is delivery_unknown.
+                  Never retry dispatching, pending_approval or delivery_unknown under any ID.
+                  Joined may follow a later positive membership check.
+              membership:
+                type: string
+                enum: [not_checked, member, not_member, unavailable]
+                description: Current evidence independent of the recorded outcome and all sending rights.
+      oneOf:
+        - properties:
+            state: {enum: [awaiting, declined, expired]}
+            groups:
+              items:
+                properties:
+                  outcome: {const: not_attempted}
+                  membership: {const: not_checked}
+        - properties:
+            state: {const: approved}
+            groups:
+              items:
+                properties:
+                  membership: {const: not_checked}
+        - properties:
+            state: {const: finished}
+            groups:
+              items:
+                properties:
+                  outcome: {not: {const: dispatching}}
+                  membership: {enum: [member, not_member, unavailable]}
     TelegramRequestedScope:
       type: string
       enum: [identity, 'identity telegram.group_send']
@@ -3095,7 +3453,8 @@ components:
           description: |
             Only for approved persistent sign-in. Permits session_status and, for an enabled
             writer backend, scoped checks through /v1/telegram/writer-eligibility and
-            /v1/telegram/group-memberships.
+            /v1/telegram/group-memberships. With a separate join allowlist the backend can
+            create join intents and check their status. Only the owner may approve a join.
       examples:
         - {telegram_user_id: '101', scope: identity, group_refs: [], sending_enabled: false}
     TelegramWriterTokens:

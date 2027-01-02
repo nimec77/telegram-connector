@@ -2,6 +2,8 @@
 
 mod browser;
 mod eligibility;
+pub(super) mod join_ledger;
+mod joins;
 mod locators;
 mod login;
 mod owner;
@@ -28,6 +30,8 @@ use url::Url;
 const OWNER: &str = "telegram-owner";
 pub(super) const ELIGIBILITY_PATH: &str = "/v1/telegram/writer-eligibility";
 pub(super) const MEMBERSHIPS_PATH: &str = "/v1/telegram/group-memberships";
+pub(super) const JOIN_INTENTS_PATH: &str = "/v1/telegram/group-join-intents";
+pub(super) const JOIN_STATUS_PATH: &str = "/v1/telegram/group-join-status";
 
 /// Confidential backends and the canonical origin of the direct-mode account UI.
 #[derive(Deserialize)]
@@ -46,6 +50,8 @@ struct Registration {
     secret_env: String,
     #[serde(default, deserialize_with = "locators::group_usernames")]
     group_usernames: HashMap<String, Username>,
+    #[serde(default)]
+    join_groups: Vec<String>,
 }
 
 fn clients<'de, D: serde::Deserializer<'de>>(
@@ -76,6 +82,7 @@ struct Backend {
     redirect_uri: String,
     secret: SecretString,
     group_usernames: HashMap<String, Username>,
+    join_groups: Vec<String>,
 }
 
 pub(super) struct Direct {
@@ -184,6 +191,16 @@ impl TelegramAuthConfig {
             }
             reg.group_usernames
                 .retain(|target, _| config.group_send_allowed(&id, target));
+            reg.join_groups.sort_unstable();
+            if reg.join_groups.len() > 20
+                || reg.join_groups.windows(2).any(|pair| pair[0] == pair[1])
+                || reg
+                    .join_groups
+                    .iter()
+                    .any(|group| !reg.group_usernames.contains_key(group))
+            {
+                return Err(invalid());
+            }
             clients.insert(
                 id,
                 Backend {
@@ -191,6 +208,7 @@ impl TelegramAuthConfig {
                     redirect_uri: reg.redirect_uri,
                     secret,
                     group_usernames: reg.group_usernames,
+                    join_groups: reg.join_groups,
                 },
             );
         }
@@ -256,6 +274,23 @@ pub(super) fn router(state: Arc<ServiceState>) -> Router {
             }),
         )
         .route("/auth/telegram/start", get(transactions::start))
+        .route(
+            "/account/join",
+            get(|| async { axum::response::Html(include_str!("telegram_auth/join.html")) }),
+        )
+        .route(
+            "/account/join.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("telegram_auth/join.js"),
+                )
+            }),
+        )
+        .route(JOIN_INTENTS_PATH, post(joins::create))
+        .route(JOIN_STATUS_PATH, post(joins::status))
+        .route("/v1/telegram/group-join-review", post(joins::review))
+        .route("/v1/telegram/group-join-decision", post(joins::decide))
         .route("/v1/telegram/transactions", post(transactions::create))
         .route(ELIGIBILITY_PATH, post(eligibility::check))
         .route(MEMBERSHIPS_PATH, post(eligibility::memberships))

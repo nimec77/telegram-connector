@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.42.0] - 2027-01-02
+
+### Added
+
+- [Public supergroup join requests](https://github.com/nimec77/telegram-connector/blob/v0.42.0/docs/hosted-services.md#join-selected-public-supergroups) require a separate operator allowlist and explicit owner confirmation. Joining is off by default and grants no sending rights. The private status endpoint distinguishes pending administrator approval from uncertain delivery.
+
+### Changed
+
+- **Back up the entire direct-mode data root before upgrading.** First startup migrates schema 5 to 6 even with joining disabled. Older releases refuse the upgraded database. Follow the [migration and recovery guide](https://github.com/nimec77/telegram-connector/blob/v0.42.0/docs/hosted-services.md#upgrade-the-direct-account-database).
 ## [0.41.0] - 2027-01-01
 
 ### Added

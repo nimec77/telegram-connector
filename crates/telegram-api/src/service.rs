@@ -420,9 +420,24 @@ async fn private_response(
                 | "/v1/telegram/revoke"
                 | telegram_auth::ELIGIBILITY_PATH
                 | telegram_auth::MEMBERSHIPS_PATH
+                | telegram_auth::JOIN_INTENTS_PATH
+                | telegram_auth::JOIN_STATUS_PATH
         );
+    let join_route = match request.uri().path() {
+        telegram_auth::JOIN_INTENTS_PATH => Some(diagnostics::JoinRoute::Intent),
+        telegram_auth::JOIN_STATUS_PATH => Some(diagnostics::JoinRoute::Status),
+        "/v1/telegram/group-join-review" => Some(diagnostics::JoinRoute::Review),
+        "/v1/telegram/group-join-decision" => Some(diagnostics::JoinRoute::Decision),
+        _ => None,
+    };
     let stream_setup = request.method() == Method::GET && request.uri().path() == "/v1/events";
     let mut response = next.run(request).await;
+    if state.is_direct()
+        && let Some(route) = join_route
+        && let Some(tx) = diagnostics::STDERR.as_ref()
+    {
+        let _ = tx.try_send(diagnostics::Record::JoinHttp(route, response.status()));
+    }
     // Count the actual HTTP response, including admission failures and stored
     // outcomes. A Telegram wait may produce zero, one or multiple HTTP 429s.
     if response.status() == StatusCode::TOO_MANY_REQUESTS

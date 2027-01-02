@@ -75,6 +75,38 @@ pub(crate) struct EligibilityRequest {
     pub session_binding: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JoinIntentRequest {
+    pub telegram_user_id: String,
+    pub session_binding: String,
+    pub operation_id: String,
+    pub state: String,
+    pub redirect_uri: String,
+    pub group_refs: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JoinStatusRequest {
+    pub telegram_user_id: String,
+    pub session_binding: String,
+    pub operation_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JoinReview {
+    pub intent: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JoinDecision {
+    pub confirmation: String,
+    pub approve: bool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum EligibilityStatus {

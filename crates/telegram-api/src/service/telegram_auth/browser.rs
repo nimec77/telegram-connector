@@ -27,6 +27,9 @@ const SESSION: Duration = Duration::from_secs(900);
 
 #[derive(Default)]
 pub(super) struct Memory {
+    #[cfg(test)]
+    pub stop_join_after_mark: bool,
+    pub joins: HashMap<[u8; 32], super::joins::Ticket>,
     pub requests: HashMap<String, Handoff>,
     pub codes: HashMap<[u8; 32], Code>,
     pub states: HashMap<[u8; 32], Instant>,
@@ -104,6 +107,7 @@ impl Memory {
 
     fn purge(&mut self) {
         let now = Instant::now();
+        self.joins.retain(|_, ticket| ticket.expires() > now);
         self.unlinked.retain(|_, until| *until > now);
         self.waits.retain(|_, until| *until > now);
         self.requests.retain(|_, r| r.expires > now);
@@ -182,6 +186,7 @@ impl Memory {
     }
 
     pub fn invalidate(&mut self, subject: &str, except: Option<&Arc<Slot>>) {
+        self.joins.retain(|_, ticket| ticket.subject() != subject);
         self.unlinked
             .insert(subject.to_owned(), Instant::now() + WINDOW);
         let expected = subject.parse::<i64>().ok();

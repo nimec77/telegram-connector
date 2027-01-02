@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Join Telegram groups · Telegram MCP Connector</title>
+  <link rel="stylesheet" href="/account.css">
+  <script defer src="/account/join.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <svg viewBox="0 0 40 40" width="40" height="40" fill="none" aria-hidden="true">
+        <circle cx="20" cy="20" r="20" fill="#0878ba"/>
+        <path d="M8 19 31 9l-4 21-8-6-4 3-1-6Z" fill="white"/>
+        <path d="m14 21 13-9-10 11-2 4Z" fill="#8dcaf1"/>
+      </svg>
+      Telegram MCP Connector
+    </header>
+    <article>
+      <div id="request" hidden>
+        <span id="from">Request from</span>
+        <strong id="app" dir="auto"></strong>
+        <p><span id="client-label">App ID</span> <code id="client"></code></p>
+      </div>
+      <div class="content">
+        <h1 id="title" tabindex="-1" aria-describedby="request">Join Telegram groups</h1>
+        <p id="status" role="status">Checking your request…</p>
+        <noscript>Enable JavaScript to review this request.</noscript>
+        <section id="review" hidden>
+          <p class="identity"><span id="owner">Your Telegram user ID</span><strong id="identity"></strong></p>
+          <h2 id="selection">Selected groups</h2>
+          <ol id="targets" aria-labelledby="selection"></ol>
+          <p id="notice" class="note">Other people may see your membership or request. Joining gives this app no permission to send messages.</p>
+          <p id="expiry"></p>
+          <button type="button" id="approve" class="primary" disabled>Confirm</button>
+          <button type="button" id="deny" disabled>Cancel and return to app</button>
+        </section>
+        <p id="error" role="alert"></p>
+        <p id="signin" hidden>
+          <a id="account" href="/account" target="_blank" rel="noopener noreferrer">Open your account in a new tab</a>
+        </p>
+        <button type="button" id="retry" hidden disabled>Review again</button>
+      </div>
+    </article>
+  </main>
+</body>
+</html>
